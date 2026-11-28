@@ -258,6 +258,8 @@ type Server struct {
 	// extHost 扩展接口宿主（SetExtHost 登记，Start 前只写）。nil 表示未开启；
 	// StartWithContextReady 在全部监听建立后 Open 一次，成功才装配 sink 与关停排空。
 	extHost ExtHost
+	// trafficReporter 分钟流量采样器：装配点（ExtHost.Open 成功且开了计数）创建，之后只读。
+	trafficReporter *trafficReporter
 	// eventSink 事件接收端。只在 StartWithContextReady 的装配点（ExtHost.Open 成功后）
 	// 写一次，此后只读；写发生在任何会投递事件的协程启动之前，投递点的并发读无竞态。
 	eventSink EventSink

@@ -1,8 +1,13 @@
 package relay
 
 import (
+	"context"
 	"net"
+	"sync"
 	"sync/atomic"
+	"time"
+
+	"github.com/remote-assist/tool/pkg/relayext"
 )
 
 // 每会话中转流量计数。
@@ -96,6 +101,115 @@ func (s *Server) EnableTrafficCounters() {
 
 // findPeerTraffic 与 FindPeer 相同，在同一次加锁里额外返回会话的计数器（可能为 nil）与
 // 发送方是否为 share，供转发点记账用，不另起第二次查找。
+
+// trafficReporter 生成每分钟的流量样本，只带上自上次以来有变化的会话。last 记住每个
+// 会话上次采到的累计值；两次采样之间结束的会话由 SessionManager 留下最终值
+// （retiredTraffic），增量不丢。
+type trafficReporter struct {
+	mu   sync.Mutex
+	last map[string]relayext.TrafficBytes
+}
+
+func newTrafficReporter() *trafficReporter {
+	return &trafficReporter{last: map[string]relayext.TrafficBytes{}}
+}
+
+// collect 汇总各会话相对上次采样的增量作为这一分钟的全局流量，并列出有变化的会话。
+// now 是触发时刻：按分钟边界触发时增量属于刚结束的那一分钟，所以分钟起点取
+// floor((now-1)/60)*60。只读内存计数器，不加 sm.mu 以外的锁，可在任意 goroutine 调用。
+func (tr *trafficReporter) collect(s *Server, now time.Time) relayext.TrafficEventData {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	sample := relayext.TrafficEventData{Minute: (now.Unix() - 1) / 60 * 60}
+	current := map[string]relayext.TrafficBytes{}
+	s.sessions.mu.Lock()
+	for id, session := range s.sessions.sessions {
+		b := session.traffic.load()
+		current[id] = relayext.TrafficBytes{TCPUp: b.TCPUp, TCPDown: b.TCPDown, UDPUp: b.UDPUp, UDPDown: b.UDPDown}
+	}
+	retired := s.sessions.retiredTraffic
+	s.sessions.retiredTraffic = nil
+	s.sessions.mu.Unlock()
+	add := func(id string, bytes relayext.TrafficBytes) {
+		prev := tr.last[id]
+		if bytes == prev {
+			return
+		}
+		sample.Total.TCPUp += sub(bytes.TCPUp, prev.TCPUp)
+		sample.Total.TCPDown += sub(bytes.TCPDown, prev.TCPDown)
+		sample.Total.UDPUp += sub(bytes.UDPUp, prev.UDPUp)
+		sample.Total.UDPDown += sub(bytes.UDPDown, prev.UDPDown)
+		sample.Sessions = append(sample.Sessions, relayext.SessionTraffic{SessionID: id, Bytes: bytes})
+	}
+	for _, r := range retired {
+		add(r.SessionID, r.Bytes)
+		delete(tr.last, r.SessionID)
+	}
+	for id, bytes := range current {
+		add(id, bytes)
+	}
+	tr.last = current
+	return sample
+}
+
+// sub 是单调计数器的差值；不会出现倒退，防御性地按 0 处理。
+func sub(cur, prev uint64) uint64 {
+	if cur < prev {
+		return 0
+	}
+	return cur - prev
+}
+
+// trafficSampleEmpty 报告样本是否没有任何字节、也没有会话变化。
+func trafficSampleEmpty(sample *relayext.TrafficEventData) bool {
+	return sample.Total == relayext.TrafficBytes{} && len(sample.Sessions) == 0
+}
+
+// trafficLoop 在每个整分钟采样并投递一条流量事件；扩展接口未开启（或未装配采样器）时
+// 不运行。由 StartWithContextReady 在装配投递口之后启动，ctx 取消即退出。
+func (s *Server) trafficLoop(ctx context.Context) {
+	if s.eventSink == nil || s.trafficReporter == nil {
+		return
+	}
+	for {
+		now := time.Now()
+		next := now.Truncate(time.Minute).Add(time.Minute)
+		timer := time.NewTimer(next.Sub(now))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case t := <-timer.C:
+			s.flushTraffic(t)
+		}
+	}
+}
+
+// flushTraffic 采样一次并投递一条流量事件；没有变化就不发。关停流程的收尾另行用
+// collectFinalTraffic 把最后不足一分钟的增量并进 FinalBatch 直写，不走这里。
+func (s *Server) flushTraffic(now time.Time) {
+	if s.eventSink == nil || s.trafficReporter == nil {
+		return
+	}
+	sample := s.trafficReporter.collect(s, now)
+	if trafficSampleEmpty(&sample) {
+		return
+	}
+	s.eventSink.Traffic(sample)
+}
+
+// collectFinalTraffic 关停收尾用：取自上次采样以来的增量作为最后（不足一分钟的）流量
+// 样本，并入 FinalBatch 直写。没有变化时返回 nil。
+func (s *Server) collectFinalTraffic(now time.Time) *relayext.TrafficEventData {
+	if s.trafficReporter == nil {
+		return nil
+	}
+	sample := s.trafficReporter.collect(s, now)
+	if trafficSampleEmpty(&sample) {
+		return nil
+	}
+	return &sample
+}
 func (sm *SessionManager) findPeerTraffic(clientID string) (*ClientConn, *trafficCounters, bool) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()

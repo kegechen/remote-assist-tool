@@ -230,6 +230,12 @@ type SessionManager struct {
 	// 内构造、解锁后经它投递。由 NewServer 在 Start 前一次性装配，此后只读；nil 时不投递。
 	emitSession func(relayext.SessionEventData)
 
+	// retiredTraffic 收集两次采样之间结束的会话的最终累计值，供下一次流量采样并入全局
+	// 增量（见 trafficReporter.collect）。只在开启采样（trackRetired）时收集，避免无人
+	// 消费时无限增长。受 sm.mu 保护。
+	retiredTraffic []relayext.SessionTraffic
+	trackRetired   bool
+
 	// closing 关停排空进行中：Shutdown 置位后不再接受新会话与新 join，Server 的
 	// registerClient 也读它拒绝新登记。受 sm.mu 保护；正常服务期间恒为 false。
 	closing bool
@@ -941,6 +947,11 @@ func (sm *SessionManager) deleteSessionLocked(sessionID string, expected *Tunnel
 		}
 	}
 	delete(sm.sessions, sessionID)
+	if sm.trackRetired && session.traffic != nil {
+		b := session.traffic.load()
+		sm.retiredTraffic = append(sm.retiredTraffic, relayext.SessionTraffic{SessionID: session.ID,
+			Bytes: relayext.TrafficBytes{TCPUp: b.TCPUp, TCPDown: b.TCPDown, UDPUp: b.UDPUp, UDPDown: b.UDPDown}})
+	}
 	if sm.byCode[session.Code] == session {
 		delete(sm.byCode, session.Code)
 	}
