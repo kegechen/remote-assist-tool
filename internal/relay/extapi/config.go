@@ -21,6 +21,10 @@ const (
 	DefaultMetaInterval = time.Second
 	// DefaultKeepDropIntervals 是元数据里保留的丢弃区间条数，更早的合并成一段 partial 区间。
 	DefaultKeepDropIntervals = 64
+	// DefaultAckWait 是关停时封口之后等确认追到 head 的上限（只在最近有过读取时等）。
+	DefaultAckWait = 3 * time.Second
+	// DefaultRecentRead 是「最近有过读取」的判定时长：关停时据此决定要不要等确认。
+	DefaultRecentRead = 60 * time.Second
 )
 
 // Config 是事件日志的配置。BufferBytes / SpillBytes 对应 --ext-buffer-mb / --ext-spill-mb
@@ -44,6 +48,8 @@ type Config struct {
 	SegmentMax        int64
 	MetaInterval      time.Duration
 	KeepDropIntervals int
+	AckWait           time.Duration
+	RecentRead        time.Duration
 }
 
 // normalized 补齐零值字段。
@@ -74,6 +80,12 @@ func (c Config) normalized() Config {
 	}
 	if c.KeepDropIntervals <= 0 {
 		c.KeepDropIntervals = DefaultKeepDropIntervals
+	}
+	if c.AckWait <= 0 {
+		c.AckWait = DefaultAckWait
+	}
+	if c.RecentRead <= 0 {
+		c.RecentRead = DefaultRecentRead
 	}
 	return c
 }

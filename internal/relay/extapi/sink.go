@@ -81,10 +81,14 @@ func (l *EventLog) Seal(final relay.FinalBatch) {
 	l.sealed = true
 	l.sinkMu.Unlock()
 	done := make(chan struct{})
-	l.ctlCh <- sealMsg{final: final, done: done}
+	select {
+	case l.ctlCh <- sealMsg{final: final, done: done}:
+	case <-l.doneCh: // 写入者已退出（Close 之后再封口）：不再有新序号，直接返回
+		return
+	}
 	select {
 	case <-done:
-	case <-l.stopCh: // 写入者已退出（Close 之后再封口）：不再有新序号，直接返回
+	case <-l.doneCh:
 	}
 }
 
@@ -106,6 +110,11 @@ func (l *EventLog) handleCtl(c ctlMsg) bool {
 		if m.done != nil {
 			close(m.done)
 		}
+	case finishMsg:
+		l.finishWrites()
+		l.releaseDisk()
+		l.stopOnce.Do(func() { close(l.stopCh) }) // 挂起与之后的长轮询立即返回
+		return true
 	}
 	return false
 }

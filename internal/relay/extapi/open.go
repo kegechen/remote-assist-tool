@@ -18,8 +18,9 @@ import (
 // 运行）记 spill_state=locked；写 clean=false 失败记 spill_state=meta_error；两者都
 // 换新 log_id、序号从 1 起，本进程不再碰元数据与段文件。
 
-// initDisk 初始化磁盘侧并执行启动恢复。失败时 l.disk 保持 nil（纯内存）。
-func (l *EventLog) initDisk() {
+// initDisk 初始化磁盘侧并执行启动恢复。失败时 l.disk 保持 nil（纯内存）。hook 是测试
+// 注入点（生产为 nil），在拿到进程锁之后调用。
+func (l *EventLog) initDisk(hook func()) {
 	dir := filepath.Join(l.cfg.StateDir, extDirName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Printf("ext api: create event dir %s: %v (memory only)", dir, err)
@@ -35,6 +36,9 @@ func (l *EventLog) initDisk() {
 		return
 	}
 	l.disk = &diskState{dir: dir, spillOn: l.cfg.SpillBytes > 0, metaOK: true, lock: lk}
+	if hook != nil {
+		hook()
+	}
 
 	meta, metaErr := readMeta(metaPath(dir))
 	switch {

@@ -64,8 +64,8 @@ type snapshot struct {
 }
 
 // Events 读取 seq > after 的事件，最多 limit 条；没有新事件时最多挂起 wait 后返回
-// 空页。log_id 为空只在 after=0 时允许（消费方第一次启动、没有游标）。读取不改变
-// 任何状态（读者偏移缓存除外）。
+// 空页（关停收尾之后立即返回）。log_id 为空只在 after=0 时允许（消费方第一次启动、
+// 没有游标）。读取不改变日志状态（只更新读者偏移缓存与最近读取时刻）。
 func (l *EventLog) Events(logID string, after uint64, limit int, wait time.Duration) (relayext.EventsPage, error) {
 	if limit <= 0 || limit > maxPageEvents {
 		limit = maxPageEvents
@@ -80,6 +80,7 @@ func (l *EventLog) Events(logID string, after uint64, limit int, wait time.Durat
 			l.mu.Unlock()
 			return relayext.EventsPage{}, err
 		}
+		l.lastReadAt = l.now()
 		snap := l.snapshotLocked(after)
 		var wake <-chan struct{}
 		empty := snap.nextRun >= len(snap.runs) && snap.gap == nil
@@ -373,6 +374,8 @@ func (l *EventLog) applyAck(seq uint64) {
 		return
 	}
 	l.acked = seq
+	close(l.ackWake) // 唤醒关停时等确认的一方
+	l.ackWake = make(chan struct{})
 	if d := l.disk; d != nil && d.active != nil && d.activeInRuns && d.active.run.last <= seq {
 		// 轮换失败会进入落盘降级并关掉活动段，两种情况下它都不再是活动段。
 		_ = l.rotateSegment()

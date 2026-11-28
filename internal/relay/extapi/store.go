@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"sync"
@@ -105,7 +106,9 @@ type EventLog struct {
 	// failSeg 测试注入点（生产恒为 nil）：返回非 nil 时模拟一次段文件写失败。
 	failSeg atomic.Pointer[func() error]
 
-	wakeChs []chan struct{} // 挂起读者的唤醒通道，操作都在 l.mu 下
+	wakeChs    []chan struct{} // 挂起读者的唤醒通道，操作都在 l.mu 下
+	ackWake    chan struct{}   // 确认推进时关闭并换新（关停等确认用），在 l.mu 下
+	lastReadAt time.Time       // 最近一次读取的时刻（关停判断要不要等确认），在 l.mu 下
 
 	cacheMu     sync.Mutex // 保护读者偏移缓存（读者之间并发）
 	offsetCache map[offsetKey]offsetVal
@@ -133,27 +136,31 @@ type diskState struct {
 	metaOK       bool      // 本进程还写元数据与段文件（启动写元数据失败后转 false）
 }
 
+// initDiskHook 测试注入点（生产恒为 nil）：磁盘初始化拿到进程锁之后调用，模拟极慢
+// 的磁盘。Open 在启动初始化 goroutine 之前读取它。
+var initDiskHook func()
+
 // Open 打开事件日志。StateDir 为空时只用内存（不写任何文件，每次启动新 log_id）；
 // 非空时事件存储位于 <StateDir>/ext-events，启动流程见 initDisk（拿进程锁 → 读元数据
-// → 崩溃恢复 → 写 clean=false）。磁盘上的任何问题都不致命：初始化失败退化为纯内存并
-// 记日志。BufferBytes 必须 >0（配置校验属于调用方的职责）。
-func Open(_ context.Context, cfg Config) (*EventLog, error) {
+// → 崩溃恢复 → 写 clean=false）。磁盘上的任何问题都不致命：初始化失败或超过
+// cfg.OpenTimeout 时退化为纯内存并记日志（超时记 spill_state=meta_error）。ctx 结束
+// （启动被取消）时返回错误。BufferBytes 必须 >0（配置校验属于调用方的职责）。
+func Open(ctx context.Context, cfg Config) (*EventLog, error) {
 	cfg = cfg.normalized()
 	if cfg.BufferBytes <= 0 {
 		return nil, errors.New("extapi: buffer size must be positive")
 	}
-	l := &EventLog{
-		cfg:        cfg,
-		ch:         make(chan intakeMsg, cfg.QueueDepth),
-		ctlCh:      make(chan ctlMsg, 16),
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
-		nextSeq:    1,
-		spillState: relayext.SpillOK,
-		logID:      newLogID(),
-	}
+	l := newEventLog(cfg)
 	if cfg.StateDir != "" {
-		l.initDisk()
+		ok, err := l.initDiskWithin(ctx, initDiskHook)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			log.Printf("ext api: event storage init exceeded %v, memory only (new log id)", cfg.OpenTimeout)
+			l = newEventLog(cfg)
+			l.spillState = relayext.SpillMetaError
+		}
 	} else {
 		log.Printf("ext api: no state dir, event log is memory only (new log id per start)")
 	}
@@ -163,6 +170,53 @@ func Open(_ context.Context, cfg Config) (*EventLog, error) {
 	l.issueRelayStarted()
 	go l.writer()
 	return l, nil
+}
+
+// newEventLog 构造还没有打开存储的事件日志（纯内存初始状态）。
+func newEventLog(cfg Config) *EventLog {
+	return &EventLog{
+		cfg:        cfg,
+		ch:         make(chan intakeMsg, cfg.QueueDepth),
+		ctlCh:      make(chan ctlMsg, 16),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		ackWake:    make(chan struct{}),
+		nextSeq:    1,
+		spillState: relayext.SpillOK,
+		logID:      newLogID(),
+	}
+}
+
+// initDiskWithin 在 cfg.OpenTimeout 之内完成磁盘初始化。超时返回 false：调用方放弃这个
+// 事件日志、改用纯内存的新实例；被放弃的初始化在后台做完后释放它拿到的进程锁与段
+// 句柄，它的状态不再被使用（它写下的 clean=false 让下次启动按崩溃恢复，不会重用序号）。
+// ctx 结束时同样放弃并返回错误。
+func (l *EventLog) initDiskWithin(ctx context.Context, hook func()) (bool, error) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.initDisk(hook)
+	}()
+	timer := time.NewTimer(l.cfg.OpenTimeout)
+	defer timer.Stop()
+	var err error
+	select {
+	case <-done:
+		return true, nil
+	case <-timer.C:
+	case <-ctx.Done():
+		err = fmt.Errorf("extapi: open event log: %w", ctx.Err())
+	}
+	select {
+	case <-done: // 恰好同时完成：照常使用
+		return true, nil
+	default:
+	}
+	go func() {
+		<-done
+		l.releaseDisk()
+	}()
+	return false, err
 }
 
 // writer 是写入者 goroutine：串行执行全部状态变更。
@@ -727,8 +781,9 @@ func (l *EventLog) LogID() string {
 	return l.logID
 }
 
-// Close 停止写入者并释放磁盘资源（进程锁）。正常关停应走收尾接口（排空落盘并写
-// clean=true）；Close 供测试与非常规退出使用，不保证内存里的事件落盘。
+// Close 停止写入者并释放磁盘资源（进程锁）。正常关停应走 Shutdown（封口、落盘并写
+// clean=true）；Close 供测试与非常规退出使用，不保证内存里的事件落盘。Shutdown 之后
+// 再 Close 是无操作。
 func (l *EventLog) Close() {
 	l.stopOnce.Do(func() { close(l.stopCh) })
 	<-l.doneCh
