@@ -21,6 +21,7 @@ var (
 	ErrCodeInvalid      = errors.New("invalid code")
 	ErrSessionHasHelper = errors.New("session already has helper")
 	ErrCodeTaken        = errors.New("code already in use")
+	ErrSessionClosing   = errors.New("session manager is shutting down")
 )
 
 // helpDisconnectDebounce Help 断连去抖窗口：这段时间内重连回来的算网络抖动，不清 Help
@@ -192,6 +193,10 @@ type SessionManager struct {
 
 	// countTraffic 为 true 时，之后新建的会话各分配一组中转流量计数器（见 EnableTrafficCounters）。
 	countTraffic bool
+
+	// closing 关停排空进行中：Shutdown 置位后不再接受新会话与新 join，Server 的
+	// registerClient 也读它拒绝新登记。受 sm.mu 保护；正常服务期间恒为 false。
+	closing bool
 }
 
 // pastMaxAgeLocked 码是否已超过绝对寿命上限（仅 sticky 且 maxAge>0 时可能为真）。调用方须持 sm.mu。
@@ -279,6 +284,10 @@ func (sm *SessionManager) createSessionOpt(code string, share *ClientConn, ttl t
 func (sm *SessionManager) createSessionOptAt(code string, share *ClientConn, ttl time.Duration, clientID, shareIP string, maxPerIP, maxTotal int, shareReady, exact bool, createdAt time.Time) (*TunnelSession, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	if sm.closing {
+		return nil, ErrSessionClosing
+	}
 
 	if exact {
 		if prev, taken := sm.byCode[code]; taken {
@@ -578,6 +587,10 @@ func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessi
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
+	if sm.closing {
+		return nil, ErrSessionClosing
+	}
+
 	session, exists := sm.byCode[code]
 	if !exists {
 		return nil, ErrCodeInvalid
@@ -854,6 +867,36 @@ func (sm *SessionManager) CloseSession(sessionID string) {
 	if help != nil && help.Conn != nil {
 		help.Conn.Close()
 	}
+}
+
+// closingActive 报告是否处于关停排空：置位后不再接受新会话与新 join，Server 的
+// registerClient 以此拒绝新登记。
+func (sm *SessionManager) closingActive() bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.closing
+}
+
+// Shutdown 进入关停排空：置位 closing（此后新会话、新 join、新连接登记一律拒绝），
+// 返回仍在会话中的客户端连接，由调用方统一关闭。只应被 Server 的关停流程调用；
+// 未登记排空的关停不会走到这里，closing 恒为 false，对外行为与现在相同。
+//
+// 会话本身不在这里删除：连接被关闭后 serveConn 的清理路径（DisconnectClient 等）
+// 照常完成各自的记账与对端通知。
+func (sm *SessionManager) Shutdown() []*ClientConn {
+	sm.mu.Lock()
+	sm.closing = true
+	clients := make([]*ClientConn, 0, 2*len(sm.sessions))
+	for _, session := range sm.sessions {
+		if session.Share != nil {
+			clients = append(clients, session.Share)
+		}
+		if session.Help != nil {
+			clients = append(clients, session.Help)
+		}
+	}
+	sm.mu.Unlock()
+	return clients
 }
 
 // GetActiveSessions 获取活跃会话数

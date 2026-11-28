@@ -955,7 +955,13 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 
 	// 先登记再打日志：撞键时 registerClient 会换一个 ID，日志里必须是最终生效的那个，
 	// 否则运维拿着日志里的 ID 在 byConnID 里根本查不到这条连接。
-	clientID = s.registerClient(client)
+	clientID, ok := s.registerClient(client)
+	if !ok {
+		// 关停排空期拒绝：这条连接还没进任何会话，直接关闭，不占排空时间。
+		log.Printf("Connection rejected from %s: shutting down", clientIP)
+		conn.Close()
+		return
+	}
 
 	// 关闭手动封禁的竞态窗口：accept 处查表之后、登记进 clients 之前若被手动封禁，
 	// closeConnsFromIP 扫不到这条连接，这里登记后再查一次。
@@ -1695,18 +1701,27 @@ func generateClientID() string {
 	return "cli_" + time.Now().Format("20060102150405") + "_" + randomToken(idRandomBytes)
 }
 
-// registerClient 把连接登记进 clients 表，返回最终生效的连接 ID。
+// registerClient 把连接登记进 clients 表，返回最终生效的连接 ID；关停排空期间拒绝
+// 登记并返回 ok=false，调用方应关闭连接。
 //
 // 连接 ID 是 byConnID 的唯一路由键，撞键意味着两条互不相干的会话共用一条路由——A 的
 // tunnel_data / tool_resp 会被投给 B，任一方断开还会连带打掉另一方。所以唯一性在插入点
 // 兜住，而不是靠 ID 长度做概率论断言。
-func (s *Server) registerClient(client *ClientConn) string {
+//
+// closing 检查放在 clientsMu 之内与关停流程配对：关停先在 SessionManager 里置位
+// closing、随后才取 clients 列表关连接——先于检查完成登记的连接必然出现在那份列表
+// 里被关掉，读到 closing 的连接在这里被拒，两种交错都不会漏。锁序固定为 clientsMu
+// 之后再取 sm.mu 读锁；不存在反序（SessionManager 不持有 clientsMu）。
+func (s *Server) registerClient(client *ClientConn) (string, bool) {
 	s.clientsMu.Lock()
 	defer s.clientsMu.Unlock()
+	if s.sessions.closingActive() {
+		return "", false
+	}
 	for {
 		if _, taken := s.clients[client.ID]; !taken {
 			s.clients[client.ID] = client
-			return client.ID
+			return client.ID, true
 		}
 		log.Printf("Client ID collision on %s, regenerating", client.ID)
 		client.ID = generateClientID()

@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"path/filepath"
 	"testing"
@@ -166,5 +167,40 @@ func TestServeReturnsAfterQUICLoopExits(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("Serve 返回后 QUIC 监听仍未关闭")
 		}
+	}
+}
+
+// TestShutdownRejectsNewSessionsAndRegisters 排空期不接受新会话、新 join，也不接受
+// 新连接登记；closing=false 时登记与建会话照常。
+func TestShutdownRejectsNewSessionsAndRegisters(t *testing.T) {
+	srv, err := NewServer(&Config{CodeTTL: ttl, CodeLength: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 未关停：登记与建会话照常。
+	share := &ClientConn{ID: "share-1", Conn: &capturingConn{remoteAddr: "192.0.2.1:1000"}}
+	if _, err := srv.sessions.CreateSession("SHUTCODE01", share, ttl, "", "192.0.2.1", 10, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := srv.registerClient(&ClientConn{ID: "reg-ok", Send: make(chan []byte, 1)}); !ok {
+		t.Fatal("未关停时不应拒绝登记")
+	}
+
+	// 关停：返回仍在会话中的客户端连接。
+	clients := srv.sessions.Shutdown()
+	if len(clients) != 1 || clients[0] != share {
+		t.Fatalf("Shutdown 应返回会话中的连接，实际 %d 条", len(clients))
+	}
+
+	// 排空期：新会话、新 join、新登记一律拒绝。
+	_, err = srv.sessions.CreateSession("SHUTCODE02", &ClientConn{ID: "share-2", Conn: &capturingConn{remoteAddr: "192.0.2.2:1000"}}, ttl, "", "192.0.2.2", 10, 100)
+	if !errors.Is(err, ErrSessionClosing) {
+		t.Fatalf("排空期新建会话应返回 ErrSessionClosing，实际 %v", err)
+	}
+	if _, err := srv.sessions.JoinSession("SHUTCODE01", &ClientConn{ID: "help-1", Conn: &capturingConn{remoteAddr: "192.0.2.3:1000"}}); !errors.Is(err, ErrSessionClosing) {
+		t.Fatalf("排空期加入应返回 ErrSessionClosing，实际 %v", err)
+	}
+	if _, ok := srv.registerClient(&ClientConn{ID: "reg-late", Send: make(chan []byte, 1)}); ok {
+		t.Fatal("排空期新登记应被拒绝")
 	}
 }

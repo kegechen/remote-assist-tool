@@ -59,14 +59,17 @@ func TestIDsDoNotRepeat(t *testing.T) {
 // 而 defer 里的 delete(s.clients, clientID) 又会把后来者一并删掉——两条连接一起坏，
 // 且没有任何日志指向根因。
 func TestRegisterClientRejectsCollision(t *testing.T) {
-	s := &Server{clients: make(map[string]*ClientConn)}
+	s := &Server{clients: make(map[string]*ClientConn), sessions: NewSessionManager()}
 	const dup = "cli_20260903000000_collide"
 
 	first := &ClientConn{ID: dup, Send: make(chan []byte, 1)}
 	s.clients[dup] = first
 
 	second := &ClientConn{ID: dup, Send: make(chan []byte, 1)}
-	got := s.registerClient(second)
+	got, ok := s.registerClient(second)
+	if !ok {
+		t.Fatal("未关停时不应拒绝登记")
+	}
 
 	if got == dup {
 		t.Fatal("撞键的连接仍用了同一个 ID，先到的那条被覆盖")
