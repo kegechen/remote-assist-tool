@@ -51,8 +51,10 @@ type SessionView struct {
 
 	// ConnMode 是数据面的连接方式，取值见 ConnModeWaiting / ConnModeRelay / ConnModeP2P。
 	//
-	// ConnModeP2P 只表示有客户端上报了 P2P 打通，客户端之后仍可能继续经 relay 收发，P2P
-	// 失效回落到 relay 时也不会通知 relay。标为 P2P 而 RelayBytes 仍在增长，说明仍在中转。
+	// ConnModeP2P 表示 share 端持续上报 P2P 隧道存活：注册/心跳携带 p2p_alive，relay 据此维护
+	// 一个约两分钟到期的租约，relay 重启后由 share 重连上报恢复。租约只反映客户端一侧的直连
+	// 状态：客户端之后仍可能继续经 relay 收发，P2P 失效回落到 relay 时也不会通知 relay。标为
+	// P2P 而 RelayBytes 仍在增长，说明仍在中转。
 	ConnMode string `json:"conn_mode"`
 	// P2PSince 是 ConnMode 为 ConnModeP2P 时首次上报 P2P 打通的时刻（Unix 秒），其他时候为 0。
 	P2PSince int64 `json:"p2p_since,omitempty"`
