@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/remote-assist/tool/internal/proto"
 )
 
 var (
@@ -122,8 +124,11 @@ type TunnelSession struct {
 	// activeP2PTS 当前这对连接首次上报 P2P 打通的时刻（Unix 秒）；nil = 没上报。
 	// 随数据面换代清零（ActivateDataPlane 重新配对、断连、协助端更换、share 复用、回滚）。
 	activeP2PTS *int64
-	// activeP2PPath 客户端上报的 P2P 路径（proto.P2PPath*，旧客户端为空），随 activeP2PTS 一起清零。
+	// activeP2PPath 客户端上报的 P2P 路径（proto.P2PPath*，旧客户端为空）。activeP2PUDP 是首次
+	// 上报时该会话已经经 relay 中转的 UDP 字节，作为给旧客户端推断 UDP 中继的基线（见
+	// p2pPathLocked）。二者随 activeP2PTS 一起清零。
 	activeP2PPath string
+	activeP2PUDP  uint64
 
 	// traffic 是该会话经 relay 中转的累计字节。只在开启计数（EnableTrafficCounters）之后新建的
 	// 会话上分配，发布后不再改动；nil 表示不计数。转发热路径只对它做原子加。
@@ -484,6 +489,7 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	session.SharePublicGuessed, session.HelpPublicGuessed = false, false
 	session.activeP2PTS = nil
 	session.activeP2PPath = ""
+	session.activeP2PUDP = 0
 	session.shareReady = false
 	session.dataPlaneReady = false
 	sm.byConnID[newShare.ID] = session
@@ -600,6 +606,7 @@ func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessi
 	session.HelpPublicGuessed = false
 	session.activeP2PTS = nil
 	session.activeP2PPath = ""
+	session.activeP2PUDP = 0
 	sm.byConnID[help.ID] = session
 	// 新 Help 换代：数据面保持未就绪，待调用方失效旧 UDP entry 后再 ActivateDataPlane。
 	session.dataPlaneReady = false
@@ -646,6 +653,7 @@ func (sm *SessionManager) RollbackJoin(sessionID string, helpID string) {
 		session.dataPlaneReady = false
 		session.activeP2PTS = nil
 		session.activeP2PPath = ""
+		session.activeP2PUDP = 0
 	}
 }
 
@@ -673,6 +681,7 @@ func (sm *SessionManager) ActivateDataPlane(sessionID, expectedShareID, expected
 	// 重新配对：上一代连接的 P2P 上报不作数，等这一代重新上报。
 	session.activeP2PTS = nil
 	session.activeP2PPath = ""
+	session.activeP2PUDP = 0
 	return true
 }
 
@@ -871,6 +880,7 @@ func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 		// P2P 上报属于这一代连接：断开即作废，不留到下一次换代才清。
 		session.activeP2PTS = nil
 		session.activeP2PPath = ""
+		session.activeP2PUDP = 0
 		// 宽限必须在去抖开始时就生效：过了原 TTL 的会话码映射已删，若等去抖回调再恢复，
 		// 去抖本该兜住的秒级抖动反而用原码回不来。
 		if session.Share != nil {
@@ -1083,11 +1093,26 @@ func (sm *SessionManager) FindPeer(clientID string) *ClientConn {
 	return nil
 }
 
-// p2pPathLocked 返回当前 P2P 隧道的路径：客户端上报了就用上报值，否则未知（旧客户端不报，
-// 本仓库也不按流量推断）返回空。调用方持有 sm.mu。
+// p2pInferUDPBytes 旧客户端不报路径时，首次上报 P2P 之后 relay 又为该会话中转的 UDP 达到
+// 这个量就判为 UDP 中继。直连打通后两端不再经 relay 的 UDP 端口发包，上报之后只剩确认包和
+// 另一端收尾的少量中继测试包（远小于 4KB）；真走 UDP 中继时光保活几分钟就超过它，传点东西
+// 更是立刻超过。（打洞阶段在上报之前发的中继测试包可达十几 KB，但它们在基线 activeP2PUDP
+// 里，不计入。）
+const p2pInferUDPBytes = 4 * 1024
+
+// p2pPathLocked 返回当前 P2P 隧道的路径：客户端上报了就用上报值，否则按 relay 自己中转的 UDP
+// 推断（见 p2pInferUDPBytes）；无法判断返回空。调用方持有 sm.mu。
 func (session *TunnelSession) p2pPathLocked() string {
 	if session.activeP2PPath != "" {
 		return session.activeP2PPath
+	}
+	// 当前这对连接还没上报 p2p_connected 就没有基线：会话累计的 UDP（如上一代打洞时的中继
+	// 测试包）不能拿来推断。没开启计数时累计恒为 0，不会推断。
+	if session.activeP2PTS == nil {
+		return ""
+	}
+	if session.traffic.load().udpTotal() >= session.activeP2PUDP+p2pInferUDPBytes {
+		return proto.P2PPathUDPRelay
 	}
 	return ""
 }
@@ -1115,6 +1140,8 @@ func (sm *SessionManager) MarkP2PConnected(clientID string, now int64, path stri
 	} else {
 		session.activeP2PTS = &now
 		session.activeP2PPath = path
+		// 推断基线：上报之前已中转的 UDP（打洞阶段的中继测试包）不计入；没有计数器时为 0。
+		session.activeP2PUDP = session.traffic.load().udpTotal()
 	}
 }
 
