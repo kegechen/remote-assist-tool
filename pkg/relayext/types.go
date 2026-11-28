@@ -194,3 +194,39 @@ type BlocklistActionResponse struct {
 	Warning string          `json:"warning,omitempty"`
 	Entry   json.RawMessage `json:"entry,omitempty"`
 }
+
+// 证书状态的固定原因（CertificateState.Reason）。取值是人可读的固定短语，不含服务器
+// 文件路径：读不到证书时只报原因，不把内部布局透露给外部工具。
+const (
+	CertReasonNoTLS       = "TLS not enabled"                        // 未启用 TLS（明文监听）
+	CertReasonNotSet      = "no TLS certificate configured"          // 启用了 TLS 但没有配置证书文件
+	CertReasonUnreadable  = "certificate file unreadable"            // 证书/私钥文件读不到
+	CertReasonBadFormat   = "certificate format invalid"             // 文件在，但不是一对可用的证书与私钥
+	CertReasonNoNodeMode  = "node mode not enabled"                  // 未开启节点模式，没有节点证书
+	CertReasonNodeUnknown = "local certificate not in the node list" // 节点模式已开，但列表里暂时没有本机证书
+)
+
+// CertificateState 是一张证书的展示状态。Available=false 时只有 Reason 有意义，
+// 其余字段为空。
+type CertificateState struct {
+	Available    bool     `json:"available"`
+	Reason       string   `json:"reason,omitempty"`      // 取值见 CertReason* 常量
+	Fingerprint  string   `json:"fingerprint,omitempty"` // 叶子证书 DER 的 sha256 小写 hex
+	SANs         []string `json:"sans,omitempty"`        // 只列 DNS:<name> 与 IP:<addr>
+	NotAfter     string   `json:"not_after,omitempty"`   // RFC 3339（UTC）
+	Expired      bool     `json:"expired"`
+	ExpiringSoon bool     `json:"expiring_soon"` // 未过期且剩余不超过 30 天
+}
+
+// NodeCertificateState 是节点证书在节点列表里的展示状态：除证书本身外还带节点前缀与序号。
+type NodeCertificateState struct {
+	CertificateState
+	Prefix string `json:"prefix,omitempty"` // 协助码首位字符
+	Serial uint64 `json:"serial,omitempty"`
+}
+
+// Certificates 是 GET /v1/certificates 的响应：本机 TLS 证书与节点证书各一份。
+type Certificates struct {
+	TLS  CertificateState     `json:"tls"`
+	Node NodeCertificateState `json:"node"`
+}

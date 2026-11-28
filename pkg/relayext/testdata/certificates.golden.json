@@ -1,0 +1,41 @@
+{
+  "full": {
+    "tls": {
+      "available": true,
+      "reason": "certificate format invalid",
+      "fingerprint": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "sans": [
+        "DNS:relay.example.test",
+        "IP:192.0.2.1"
+      ],
+      "not_after": "2027-01-02T03:04:05Z",
+      "expired": true,
+      "expiring_soon": true
+    },
+    "node": {
+      "available": true,
+      "reason": "local certificate not in the node list",
+      "fingerprint": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "sans": [
+        "DNS:relay.example.test"
+      ],
+      "not_after": "2027-01-02T03:04:05Z",
+      "expired": true,
+      "expiring_soon": true,
+      "prefix": "A",
+      "serial": 7
+    }
+  },
+  "zero": {
+    "tls": {
+      "available": false,
+      "expired": false,
+      "expiring_soon": false
+    },
+    "node": {
+      "available": false,
+      "expired": false,
+      "expiring_soon": false
+    }
+  }
+}

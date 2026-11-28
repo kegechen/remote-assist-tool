@@ -30,6 +30,9 @@ const (
 	sampleLogID = "9f2c4e6a8b0d1f3e5a7c9e1b3d5f7a9c"
 )
 
+// dirtestStyleFP 是 64 位小写 hex，形状与 crypto.CertFingerprint 的输出一致。
+const dirtestStyleFP = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
 // goldenCases 列出所有线上类型。金样只验序列化，取值不必彼此自洽（如 tls 与 plain 同为 true）。
 func goldenCases() []goldenCase {
 	return []goldenCase{
@@ -113,6 +116,37 @@ func goldenCases() []goldenCase {
 			Sessions:    []SessionView{fullSessionView()},
 			Away:        []SessionView{fullSessionView()},
 		}, SessionsResponse{}},
+		{"certificates", Certificates{
+			TLS: CertificateState{
+				Available: true, Reason: CertReasonBadFormat, Fingerprint: dirtestStyleFP,
+				SANs:     []string{"DNS:relay.example.test", "IP:192.0.2.1"},
+				NotAfter: "2027-01-02T03:04:05Z", Expired: true, ExpiringSoon: true,
+			},
+			Node: NodeCertificateState{
+				CertificateState: CertificateState{
+					Available: true, Reason: CertReasonNodeUnknown, Fingerprint: dirtestStyleFP,
+					SANs:     []string{"DNS:relay.example.test"},
+					NotAfter: "2027-01-02T03:04:05Z", Expired: true, ExpiringSoon: true,
+				},
+				Prefix: "A", Serial: 7,
+			},
+		}, Certificates{}},
+	}
+}
+
+// TestCertificatesUnavailableShape 固定「读不到证书」时的线上形状：只带 available=false 与固定
+// 原因，证书细节全部省略（外部工具据此区分「没有证书」与「证书细节为空」）。
+func TestCertificatesUnavailableShape(t *testing.T) {
+	got, err := json.Marshal(Certificates{
+		TLS:  CertificateState{Reason: CertReasonUnreadable},
+		Node: NodeCertificateState{CertificateState: CertificateState{Reason: CertReasonNoNodeMode}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"tls":{"available":false,"reason":"certificate file unreadable","expired":false,"expiring_soon":false},"node":{"available":false,"reason":"node mode not enabled","expired":false,"expiring_soon":false}}`
+	if !sameJSON(t, got, []byte(want)) {
+		t.Fatalf("不可用状态的线上形状不对\n得到 %s\n期望 %s", got, want)
 	}
 }
 
@@ -257,6 +291,9 @@ func TestWireConstants(t *testing.T) {
 		{PathBlocklistAllow, "/v1/blocklist/allow"}, {PathBlocklistDisallow, "/v1/blocklist/disallow"},
 		{PathJoins, "/v1/joins"}, {PathJoinsPause, "/v1/joins/pause"}, {PathJoinsResume, "/v1/joins/resume"},
 		{PathEvents, "/v1/events"}, {PathEventsAck, "/v1/events/ack"},
+		{CertReasonNoTLS, "TLS not enabled"}, {CertReasonNotSet, "no TLS certificate configured"},
+		{CertReasonUnreadable, "certificate file unreadable"}, {CertReasonBadFormat, "certificate format invalid"},
+		{CertReasonNoNodeMode, "node mode not enabled"}, {CertReasonNodeUnknown, "local certificate not in the node list"},
 	}
 	for _, p := range pairs {
 		if p[0] != p[1] {
