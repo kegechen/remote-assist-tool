@@ -93,12 +93,15 @@ type EventLog struct {
 	disk           *diskState
 	degraded       bool
 	spillAt        time.Time // 上次落盘失败时刻（降级重试间隔的起点）
-	reserveBlocked bool      // 预留失败停发期（随元数据提交接入）
+	reserveBlocked bool      // 预留失败停发期（随序号预留提交接入）
 	reserveAt      time.Time
-	reserveOn      bool // 磁盘日志的序号预留（随元数据提交接入）
+	reserveOn      bool // 磁盘日志的序号预留（随序号预留提交接入）
 	clean          bool // 元数据 clean 标记：打开后 false，关停收尾置 true
 	metaAt         time.Time
 	metaWrites     int
+
+	// failMeta 测试注入点（生产恒为 nil）：返回非 nil 时模拟一次元数据写失败。
+	failMeta func() error
 
 	wakeChs []chan struct{} // 挂起读者的唤醒通道，操作都在 l.mu 下
 
@@ -144,6 +147,16 @@ func Open(_ context.Context, cfg Config) (*EventLog, error) {
 	}
 	if cfg.StateDir != "" {
 		l.initDisk()
+		if l.disk != nil {
+			// 打开日志后立即持久化 clean=false 并 fsync：它成功之前不发任何事件，
+			// 否则再崩溃一次会被当成上次正常关停而重用序号。写失败时本进程不再碰
+			// 元数据与段文件（完整的纯内存退化随启动恢复提交接入）。
+			l.clean = false
+			if err := l.persistMeta(true); err != nil {
+				log.Printf("ext api: persist clean=false meta: %v (no more disk writes this process)", err)
+				l.disk.metaOK = false
+			}
+		}
 	}
 	go l.writer()
 	return l, nil
@@ -193,10 +206,57 @@ func (l *EventLog) drainIntake() {
 	}
 }
 
-// afterBatch 每轮处理的收尾。
+// afterBatch 每轮处理的收尾：补发 dropped、限频写元数据、唤醒等待的读者。
 func (l *EventLog) afterBatch() {
 	l.flushProducerDrops()
+	if err := l.persistMeta(false); err != nil {
+		log.Printf("ext api: write meta: %v", err)
+	}
 	l.wakeReaders()
+}
+
+// persistMeta 把当前元数据写盘。immediate 为 true 跳过限频并 fsync；常规写至多每
+// cfg.MetaInterval 一次。先在锁下取快照并记账，文件写在锁外。
+func (l *EventLog) persistMeta(immediate bool) error {
+	if l.disk == nil || !l.disk.metaOK {
+		return nil
+	}
+	now := l.now()
+	l.mu.Lock()
+	if !immediate && now.Sub(l.metaAt) < l.cfg.MetaInterval {
+		l.mu.Unlock()
+		return nil
+	}
+	l.metaAt = now
+	m := metaFile{
+		Format:        metaFormat,
+		LogID:         l.logID,
+		ReservedUntil: l.reserved,
+		Acked:         l.acked,
+		Clean:         l.clean,
+		NextSeq:       l.nextSeq,
+		LastTsMs:      l.lastTsMs,
+		Drops:         dropsSnapshot(l.drops),
+	}
+	l.dropMu.Lock()
+	m.LateDrops = l.late
+	l.dropMu.Unlock()
+	l.metaWrites++
+	l.mu.Unlock()
+	if l.failMeta != nil {
+		if err := l.failMeta(); err != nil {
+			return err
+		}
+	}
+	return writeMetaAtomic(metaPath(l.disk.dir), &m, immediate)
+}
+
+// dropsSnapshot 拷贝丢弃区间表。
+func dropsSnapshot(drops []dropInterval) []dropInterval {
+	if len(drops) == 0 {
+		return nil
+	}
+	return append([]dropInterval(nil), drops...)
 }
 
 // issue 发出一条事件：预留序号、编码、入内存队列、执行内存上限。发不出（停发期）
