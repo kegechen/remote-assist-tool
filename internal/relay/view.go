@@ -91,7 +91,11 @@ func (sm *SessionManager) snapshotLocked() []SessionView {
 			SampledAtMS: sampledAt,
 			ConnMode:    ConnModeWaiting,
 		}
-		// RelayBytes 本仓库尚不计数，恒为零值。
+		// 只做原子读取，不碰转发热路径；四项之间不保证同一时刻。没开启计数（traffic 为 nil）或
+		// 还没有流量时保持零值。
+		if tb := session.traffic.load(); !tb.isZero() {
+			v.RelayBytes = tb.view()
+		}
 		if v.HelpOnline {
 			v.ConnMode = ConnModeRelay
 			if session.activeP2PTS != nil {

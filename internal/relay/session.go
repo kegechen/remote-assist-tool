@@ -125,6 +125,10 @@ type TunnelSession struct {
 	// activeP2PPath 客户端上报的 P2P 路径（proto.P2PPath*，旧客户端为空），随 activeP2PTS 一起清零。
 	activeP2PPath string
 
+	// traffic 是该会话经 relay 中转的累计字节。只在开启计数（EnableTrafficCounters）之后新建的
+	// 会话上分配，发布后不再改动；nil 表示不计数。转发热路径只对它做原子加。
+	traffic *trafficCounters
+
 	closed     bool
 	mu         sync.Mutex
 	shareReady bool // RegisterResponse 已发送后才允许 Help Join，防 SessionReady 抢在注册响应前到达
@@ -170,6 +174,9 @@ type SessionManager struct {
 	// 由 NewServer 在 Start 前装配，此后只读。
 	sticky bool
 	maxAge time.Duration
+
+	// countTraffic 为 true 时，之后新建的会话各分配一组中转流量计数器（见 EnableTrafficCounters）。
+	countTraffic bool
 }
 
 // pastMaxAgeLocked 码是否已超过绝对寿命上限（仅 sticky 且 maxAge>0 时可能为真）。调用方须持 sm.mu。
@@ -311,6 +318,9 @@ func (sm *SessionManager) createSessionOptAt(code string, share *ClientConn, ttl
 		CreatorIP:   shareIP,
 		countedByIP: shareIP != "" && maxPerIP > 0,
 		shareReady:  shareReady,
+	}
+	if sm.countTraffic {
+		session.traffic = &trafficCounters{}
 	}
 
 	sm.sessions[session.ID] = session

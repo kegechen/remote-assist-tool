@@ -1131,9 +1131,10 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 
 // forwardToPeer 把整条消息原样转给会话对端（用于工具通道：内容已 AEAD，relay 看不见也不需要看）
 func (s *Server) forwardToPeer(client *ClientConn, msg *proto.Message) {
-	target := s.sessions.FindPeer(client.ID)
+	target, ctr, fromShare := s.sessions.findPeerTraffic(client.ID)
 	if target != nil {
 		sendMsg(target, msg)
+		ctr.addTCP(fromShare, len(msg.Payload))
 	}
 }
 
@@ -1571,11 +1572,12 @@ func (s *Server) sendPeerAddrReady(client *ClientConn, publicAddr, privateAddr s
 
 // handleTunnelData 处理隧道数据
 func (s *Server) handleTunnelData(client *ClientConn, payload json.RawMessage) {
-	target := s.sessions.FindPeer(client.ID)
+	target, ctr, fromShare := s.sessions.findPeerTraffic(client.ID)
 	if target != nil {
 		msg, _ := proto.NewMessage(proto.MsgTunnelData, nil)
 		msg.Payload = payload
 		sendMsg(target, msg)
+		ctr.addTCP(fromShare, len(payload))
 	}
 }
 
