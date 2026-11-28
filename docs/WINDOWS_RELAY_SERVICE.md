@@ -65,6 +65,8 @@ Windows 版本的 relay 同时支持前台模式和原生 Windows 服务模式�
 
 可选字段包括 `cert`、`key`、`stun`、`advertise_stun`、`limits_file`、`directory_url`、`directory_refresh` 和 `state_dir`。`advertise_stun` 是逗号分隔的 `host:port`（单播 IPv4 或域名，最多 4 个；回环、IPv6 字面量、localhost 等客户端会丢弃的值启动时直接报错），本机 UDP 3478 对外不通时用它让客户端改用别处的 STUN。旧版 relay.exe 不认识这个字段，配置加载会因未知字段失败：回滚到旧版本前先删掉它。
 
+`ext_listen` / `ext_key_file` / `ext_buffer_mb` / `ext_spill_mb` 对应 relay 的 `--ext-listen` / `--ext-key-file` / `--ext-buffer-mb` / `--ext-spill-mb`，开启只监听本机回环地址的扩展接口，供同一台机器上的外部工具读取会话快照、事件流等（见[部署说明](DEPLOYMENT.md#扩展接口本机工具)）。四个字段都是可选的，生成的配置里不带：只有写了 `ext_listen`（如 `"127.0.0.1:18444"`）才开启，其余三个字段只在开启时生效（取值范围照样校验）。`ext_key_file` 省略时为 `state_dir` 下的 `ext-api.key`（首次启动自动生成，继承数据目录的访问控制），显式指定时必须是绝对路径，放在数据目录以外时由管理员自行限制访问权限；事件落盘在 `state_dir` 下的 `ext-events`。`ext_buffer_mb`（1–256）、`ext_spill_mb`（0 为不落盘，否则 16–65536）省略时分别为 8 和 256，写了就原样使用，包括 `"ext_spill_mb": 0`；`service install --config` 导入配置时保留写了的值，不会补出没写的字段。旧版 relay.exe 不认识这些字段，配置加载会因未知字段失败、服务无法启动：写了 `ext_*` 字段的配置回滚到旧版本前先删掉它们（或连配置一起恢复到旧版本时的备份）。
+
 `directory_url` / `directory_refresh` 让 relay 进入节点模式：前者是签名节点列表的 https 地址（官方列表是 `https://relay-list.ifly.qzz.io/v1/directory`），后者是拉取间隔（默认 `5m`，不小于 `1m`）。`state_dir` 保存节点列表（`directory.json`）和协助码复用密钥，节点模式必须配置；服务默认的数据目录已可用，见上文的 `config.json` 生成方式。节点模式还要求 TLS 证书/私钥和长度 12 的协助码，不能与 `no_auth` 同用；节点按自己证书的指纹在列表里认出自己。入网流程见[部署说明](DEPLOYMENT.md#节点模式加入节点列表)。旧版 relay.exe 同样不认识这两个字段（`state_dir`、`code_max_age` 在 v1.2.3 之前的版本里也没有），回滚前删掉。修改配置后需要重启服务：
 
 ```powershell

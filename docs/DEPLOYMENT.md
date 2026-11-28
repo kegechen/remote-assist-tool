@@ -59,6 +59,32 @@ remote-assist-relay-linux-amd64 run \
 
 换证书的顺序：先把新证书传进管理页并发布列表，再重启 relay 用新证书。反过来先换 relay 会让列表里的指纹对不上，自动模式的客户端会跳过这个地址。节点排空时不再接新的 share，已经在上面的会话不受影响；停用或移出列表后，没有协助端连着的 share 会自动迁到别的节点。
 
+## 扩展接口（本机工具）
+
+relay 可以在本机回环地址上开一个扩展接口，供同一台机器上的外部工具读取会话快照、事件流与进程状态，或在维护窗口暂停新加入。默认关闭；不开启时 relay 不监听额外端口、不生成任何新文件，行为与没有这个功能时相同。接口、鉴权与事件格式见 [relay 扩展接口设计](design/specs/2026-11-29-relay-ext-api-design.md)。
+
+```bash
+remote-assist-relay-linux-amd64 run \
+  --listen :8443 --certs-dir /opt/remote-assist/certs \
+  --state-dir /opt/remote-assist/state \
+  --ext-listen 127.0.0.1:18444
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--ext-listen` | 空（关闭） | 回环 IP 字面量加端口，如 `127.0.0.1:18444`、`[::1]:18444`，端口 1–65535。格式或端口错误时 relay 启动报错；主机不是回环 IP 字面量时扩展接口不开启、只记日志，relay 照常服务 |
+| `--ext-key-file` | `<state-dir>/ext-api.key` | 共享密钥文件，不存在时自动生成；既没有 `--state-dir` 又没给它时扩展接口不开启 |
+| `--ext-buffer-mb` | 8 | 事件内存缓冲上限，1–256 MiB |
+| `--ext-spill-mb` | 256 | 事件落盘上限，0 为不落盘，否则 16–65536 MiB；落盘目录 `<state-dir>/ext-events`，没有 `--state-dir` 时事件只在内存里 |
+
+- 外部工具用同一份密钥文件签名请求（Go 程序可直接用 `pkg/relayext`），密钥不在线路上传输。换密钥只需改写文件（64 个十六进制字符），relay 1 秒内生效，不用重启。
+- Linux 上密钥文件的属主必须是运行 relay 的用户，属组最多只读、其他用户无任何权限（如 `0600`、`0640`），否则视为无效。要让另一个系统用户读取密钥时，用 `--ext-key-file` 把它放到单独的目录（如目录 `0750`、文件 `0640`，属组为该用户），事件目录仍留在 `0700` 的状态目录里。
+- 端口被占用、密钥文件不合格、事件目录不可写都不会让 relay 退出：端口在后台重试，密钥问题导致所有请求被拒直到修好，事件退化为只在内存里；原因都写进日志。
+- 启动日志先出现 `Extension API enabled on 127.0.0.1:18444`，开始监听后出现 `ext api listening on 127.0.0.1:18444`（端口被占用时是 `listen on … failed, retrying in background`）；`ss -ltnp | grep 18444` 应只看到回环地址。
+- 同一台机器跑多个 relay 时，各自使用不同的 `--ext-listen` 端口与 `--state-dir`。
+- 判断某个 relay 程序是否支持扩展接口：`--version` 输出的第二行是 `capabilities: relay-ext-capable`；不运行程序时，在程序文件里搜索字面量 `relay-ext-capable`。
+- 回滚到不支持扩展接口的旧版本前，先从启动命令里去掉 `--ext-*` 参数（旧版本不认识它们，会启动失败）。状态目录里的 `ext-api.key` 与 `ext-events/` 旧版本不会读取，可以保留。Windows 服务配置的回滚见 [Windows Relay 服务部署](WINDOWS_RELAY_SERVICE.md#服务配置)。
+
 ## 连接测试
 
 在被协助端运行 share：
