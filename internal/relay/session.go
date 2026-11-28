@@ -989,25 +989,34 @@ func (sm *SessionManager) closingActive() bool {
 }
 
 // Shutdown 进入关停排空：置位 closing（此后新会话、新 join、新连接登记一律拒绝），
-// 返回仍在会话中的客户端连接，由调用方统一关闭。只应被 Server 的关停流程调用；
-// 未登记排空的关停不会走到这里，closing 恒为 false，对外行为与现在相同。
-//
-// 会话本身不在这里删除：连接被关闭后 serveConn 的清理路径（DisconnectClient 等）
-// 照常完成各自的记账与对端通知。
-func (sm *SessionManager) Shutdown() []*ClientConn {
+// 并结束、删除所有会话——各产出一条 closed（close_reason="shutdown"）的最终事件
+// （由调用方随 FinalBatch 直写）、摘除码映射、停掉断连计时器、留下流量最终值。返回
+// 仍在会话中的客户端连接（由调用方统一关闭）与被删除的会话 ID（调用方据此失效
+// UDP relay entry）。只应被 Server 的关停流程调用；未登记排空的关停不会走到这里，
+// closing 恒为 false，对外行为与现在相同。会话已删，连接关闭后 serveConn 的清理
+// 路径查不到会话，自然跳过各自的记账。
+func (sm *SessionManager) Shutdown(now int64) (clients []*ClientConn, sessionIDs []string, finalEvents []relayext.SessionEventData) {
 	sm.mu.Lock()
 	sm.closing = true
-	clients := make([]*ClientConn, 0, 2*len(sm.sessions))
-	for _, session := range sm.sessions {
-		if session.Share != nil {
-			clients = append(clients, session.Share)
+	clients = make([]*ClientConn, 0, 2*len(sm.sessions))
+	sessionIDs = make([]string, 0, len(sm.sessions))
+	finalEvents = make([]relayext.SessionEventData, 0, len(sm.sessions))
+	for id, session := range sm.sessions {
+		share, help, event, deleted := sm.deleteSessionLocked(id, session, "shutdown", now)
+		if !deleted {
+			continue
 		}
-		if session.Help != nil {
-			clients = append(clients, session.Help)
+		sessionIDs = append(sessionIDs, id)
+		finalEvents = append(finalEvents, *event)
+		if share != nil {
+			clients = append(clients, share)
+		}
+		if help != nil {
+			clients = append(clients, help)
 		}
 	}
 	sm.mu.Unlock()
-	return clients
+	return clients, sessionIDs, finalEvents
 }
 
 // GetActiveSessions 获取活跃会话数

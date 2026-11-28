@@ -192,8 +192,8 @@ func TestShutdownRejectsNewSessionsAndRegisters(t *testing.T) {
 		t.Fatal("未关停时不应拒绝登记")
 	}
 
-	// 关停：返回仍在会话中的客户端连接。
-	clients := srv.sessions.Shutdown()
+	// 关停：结束所有会话，返回仍在会话中的客户端连接。
+	clients, _, _ := srv.sessions.Shutdown(time.Now().Unix())
 	if len(clients) != 1 || clients[0] != share {
 		t.Fatalf("Shutdown 应返回会话中的连接，实际 %d 条", len(clients))
 	}
@@ -276,7 +276,7 @@ func waitHookAndServe(t *testing.T, hookDone <-chan struct{}, stopped <-chan str
 func TestShutdownDrainCompletesBeforeHook(t *testing.T) {
 	hookDone := make(chan struct{})
 	var srv *Server
-	hook := func(ctx context.Context) {
+	hook := func(ctx context.Context, final FinalBatch) {
 		srv.clientsMu.RLock()
 		n := len(srv.clients)
 		srv.clientsMu.RUnlock()
@@ -292,7 +292,7 @@ func TestShutdownDrainCompletesBeforeHook(t *testing.T) {
 		}
 		close(hookDone)
 	}
-	srv, _, cancel, stopped := startRelayForShutdown(t, nil, func(x *Server) { x.setShutdownForTest(hook) })
+	srv, _, cancel, stopped := startRelayForShutdown(t, nil, func(x *Server) { x.setShutdownHook(hook) })
 
 	// 三条连接挂在读循环上（不发注册，让 serveConn 停在等输入）。
 	for i := 0; i < 3; i++ {
@@ -319,7 +319,7 @@ func TestShutdownDrainCompletesBeforeHook(t *testing.T) {
 func TestShutdownStopsQUICBeforeHook(t *testing.T) {
 	hookDone := make(chan struct{})
 	var quicAddr string
-	hook := func(ctx context.Context) {
+	hook := func(ctx context.Context, final FinalBatch) {
 		if err := dialQUICRawForTest(quicAddr); err == nil {
 			t.Error("关停钩子执行时 QUIC 监听仍然可连")
 		}
@@ -335,7 +335,7 @@ func TestShutdownStopsQUICBeforeHook(t *testing.T) {
 		cfg.UseTLS = true
 		cfg.TLSCertFile = cert
 		cfg.TLSKeyFile = key
-	}, func(x *Server) { x.setShutdownForTest(hook) })
+	}, func(x *Server) { x.setShutdownHook(hook) })
 	quicAddr = srv.QUICAddr().String()
 
 	// cancel 前后台持续拨 QUIC 连接，让 accept 循环与接入协程真实在跑。
@@ -367,7 +367,7 @@ func TestShutdownStopsQUICBeforeHook(t *testing.T) {
 func TestShutdownDrainUnderConcurrentConns(t *testing.T) {
 	hookDone := make(chan struct{})
 	var srv *Server
-	hook := func(ctx context.Context) {
+	hook := func(ctx context.Context, final FinalBatch) {
 		srv.clientsMu.RLock()
 		n := len(srv.clients)
 		srv.clientsMu.RUnlock()
@@ -383,7 +383,7 @@ func TestShutdownDrainUnderConcurrentConns(t *testing.T) {
 		}
 		close(hookDone)
 	}
-	srv, addr, cancel, stopped := startRelayForShutdown(t, nil, func(x *Server) { x.setShutdownForTest(hook) })
+	srv, addr, cancel, stopped := startRelayForShutdown(t, nil, func(x *Server) { x.setShutdownHook(hook) })
 
 	// 持续接入并保持连接，制造与排空并发的 Add/Done 流量；cancel 后统一关闭。
 	var mu sync.Mutex
@@ -434,7 +434,7 @@ func TestShutdownDrainUnderConcurrentConns(t *testing.T) {
 func TestShutdownDrainWithBlockedConns(t *testing.T) {
 	hookDone := make(chan struct{})
 	var srv *Server
-	hook := func(ctx context.Context) {
+	hook := func(ctx context.Context, final FinalBatch) {
 		if n := len(srv.blockedNotice); n != 0 {
 			t.Errorf("关停钩子执行时仍有 %d 个回 alert 协程在途", n)
 		}
@@ -449,7 +449,7 @@ func TestShutdownDrainWithBlockedConns(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.Blocklist = bannedLocalhost(t)
-	}, func(x *Server) { srv = x; x.setShutdownForTest(hook) })
+	}, func(x *Server) { srv = x; x.setShutdownHook(hook) })
 
 	// 被封连接不发数据：回 alert 协程停在等 ClientHello（1 秒上限），稳定在途。
 	var held []net.Conn

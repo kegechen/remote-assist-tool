@@ -263,9 +263,10 @@ type Server struct {
 	// eventSink 事件接收端。只在 StartWithContextReady 的装配点（ExtHost.Open 成功后）
 	// 写一次，此后只读；写发生在任何会投递事件的协程启动之前，投递点的并发读无竞态。
 	eventSink EventSink
-	// shutdownHook 关停排空入口，扩展接口 Open 成功后由装配登记（生产）或测试登记；
-	// nil 表示未启用，Serve 收尾不排空，行为与现在相同。Start 前或装配点写、之后只读。
-	shutdownHook func(context.Context)
+	// shutdownHook 关停排空入口，扩展接口 Open 成功后由装配点登记（生产）或测试登记
+	// （setShutdownHook）；nil 表示未启用，Serve 收尾不排空，行为与现在相同。final 是
+	// 关停时构造的最终事件批次。装配点写、之后只读。
+	shutdownHook func(context.Context, FinalBatch)
 	// directory 节点模式的列表（--directory-url）；nil 表示未开启，行为与没有这个功能时一样。NewServer 装配后只读。
 	directory *nodeDirectory
 }
@@ -441,6 +442,7 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 	defer s.shutdown()
 
 	var qln *quicListener
+	var quicDone chan struct{}
 	if s.config.QUICListenAddr != "" {
 		qln, err = s.listenQUIC(tlsConfig)
 		if err != nil {
@@ -449,17 +451,38 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 		}
 		s.quicAddr.Store(qln.Addr())
 		log.Printf("QUIC listening on %s (udp)", qln.Addr())
-		quicDone := make(chan struct{})
-		go func() {
-			defer close(quicDone)
-			s.serveQUIC(ctx, qln)
-		}()
+		quicDone = make(chan struct{})
 		// defer 后进先出：Accept 循环退出后先关 QUIC 并等 serveQUIC 退出，再做后续收尾
-		// （关停排空的 connWG.Wait 在后续步骤接入）。serveQUIC 会 connWG.Add，不能让它
-		// 与排空并发。
+		// （shutdown 里的 connWG 排空）。serveQUIC 会 connWG.Add，不能让它与排空并发。
 		defer func() {
 			qln.Close()
 			<-quicDone
+		}()
+	}
+
+	// 扩展接口装配：TCP 与 QUIC 监听全部成功之后、开始接受任何连接（TCP accept 循环
+	// 与 QUIC 的 serveQUIC 都在其后）之前 Open 一次——事件要先于连接产生。Open 成功
+	// 才装 sink、启动分钟流量采样并登记关停收尾；未登记宿主或 Open 失败时保持关闭：
+	// 不装 sink、不登记关停，行为与没有扩展接口时完全相同。
+	if s.extHost != nil {
+		if err := s.extHost.Open(ctx); err != nil {
+			log.Printf("ext api disabled: %v", err)
+		} else {
+			s.eventSink = s.extHost.Sink()
+			// EnableTrafficCounters 必须 Start 前调用：这里开了计数才装配采样器，之后
+			// 新建会话都带计数器。
+			if s.sessions.trafficCountersEnabled() {
+				s.trafficReporter = newTrafficReporter()
+				s.sessions.trackRetired = true
+				go s.trafficLoop(ctx)
+			}
+			s.setShutdownHook(s.extShutdown)
+		}
+	}
+	if quicDone != nil {
+		go func() {
+			defer close(quicDone)
+			s.serveQUIC(ctx, qln)
 		}()
 	}
 
@@ -498,20 +521,21 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 }
 
 // shutdownTotalDeadline 关停排空的总预算：排空、事件收尾与扩展接口停止的全部工作都要
-// 在它之内完成，剩余时间留给进程退出前的名单保存等动作。后续步骤接入真实收尾时再
-// 细分各阶段的预算。
-const shutdownTotalDeadline = 20 * time.Second
+// 在它之内完成，剩余时间留给进程退出前的名单保存等动作。用 var 只为让测试临时调短；
+// 运行期不改。
+var shutdownTotalDeadline = 20 * time.Second
 
 // shutdown 在 Accept 循环退出后执行（StartWithContextReady 的 defer，晚于 QUIC 收尾）。
 // 未登记关停排空时不做任何事：扩展接口关闭时关停就是「关监听、Serve 返回」，与现在
 // 完全相同。
 //
-// 登记了排空时按固定顺序收尾：
-//  1. 置 closing（拒绝新会话、新 join、新登记），关闭所有客户端连接；
+// 登记了排空时按固定顺序收尾（任何一步超时都不跳过后续收尾）：
+//  1. 置 closing（拒绝新会话、新 join、新登记），结束并删除所有会话（产出各会话的
+//     最终事件），失效 UDP relay entry，关闭所有客户端连接；
 //  2. 带 deadline 排空 connWG，等在途连接处理协程退出；
-//  3. 最终事件投递（后续步骤接入）；
-//  4. 排空超时后残留协程的迟到投递补记（后续步骤接入）；
-//  5. 关停钩子（扩展接口收尾，当前仅测试登记）。
+//  3. 构造 FinalBatch（各会话最终事件 + 最后不足一分钟的流量样本）交给关停钩子：
+//     宿主封口常规投递、排空队列、直写 final、补 dropped、追加 relay_stopping；
+//     排空超时后残留协程的迟到投递由宿主按「已封口」计数，不再产生序号。
 func (s *Server) shutdown() {
 	if s.shutdownHook == nil {
 		return
@@ -519,13 +543,17 @@ func (s *Server) shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTotalDeadline)
 	defer cancel()
 
-	clients := s.sessions.Shutdown()
-	s.closeAllClients(clients)
+	sessions, sessionIDs, finalEvents := s.sessions.Shutdown(time.Now().Unix())
+	if s.stunServer != nil {
+		for _, id := range sessionIDs {
+			s.stunServer.InvalidateRelaySession(id)
+		}
+	}
+	s.closeAllClients(sessions)
 	s.drainConnWG(ctx)
-	// 最终事件投递在后续步骤接入。
-	// 排空超时后残留协程的迟到投递在后续步骤补记。
-	// 扩展接口停止在后续步骤接入。
-	s.shutdownHook(ctx)
+	// 最后不足一分钟的流量样本并入 FinalBatch：直写路径，不占常规投递的队列。
+	final := FinalBatch{Sessions: finalEvents, Traffic: s.collectFinalTraffic(time.Now())}
+	s.shutdownHook(ctx, final)
 }
 
 // closeAllClients 关闭已登记的客户端连接与会话中的连接（两者有交集，重复关闭无害）。
@@ -559,10 +587,10 @@ func (s *Server) drainConnWG(ctx context.Context) {
 	}
 }
 
-// setShutdownForTest 登记关停排空钩子，仅测试使用（生产装配在后续步骤接入）。必须
-// 在 Start 之前调用；登记后 Accept 循环退出的收尾会执行关停排空骨架，未登记则完全
-// 不排空。
-func (s *Server) setShutdownForTest(hook func(context.Context)) {
+// setShutdownHook 登记关停排空钩子：生产在装配点（扩展接口 Open 成功）登记，测试
+// 直接登记。必须 Start 前或在装配点（Accept 循环开始前）调用；登记后 Accept 循环退出的
+// 收尾会执行关停排空，未登记则完全不排空。
+func (s *Server) setShutdownHook(hook func(context.Context, FinalBatch)) {
 	s.shutdownHook = hook
 }
 

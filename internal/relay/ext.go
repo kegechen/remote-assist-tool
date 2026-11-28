@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"log"
 
 	"github.com/remote-assist/tool/pkg/relayext"
 )
@@ -54,6 +55,15 @@ type ExtHost interface {
 // 登记关停排空）发生在 StartWithContextReady 内、全部监听建立之后。必须 Start 前调用。
 func (s *Server) SetExtHost(h ExtHost) {
 	s.extHost = h
+}
+
+// extShutdown 关停收尾：把 FinalBatch 交给宿主（封口常规投递、排空队列、直写 final、
+// 按丢弃计数补 dropped、追加 relay_stopping）。排空超时同样被调用：宿主实现不得因
+// ctx 超时跳过后续收尾。只在装配点（Open 成功）登记，之后只读。
+func (s *Server) extShutdown(ctx context.Context, final FinalBatch) {
+	if err := s.extHost.Shutdown(ctx, final); err != nil {
+		log.Printf("ext api shutdown failed: %v", err)
+	}
 }
 
 // 连接结果的优先级：一条连接断开时只产生一条连接事件，取该连接上出现过的最高级结果。
