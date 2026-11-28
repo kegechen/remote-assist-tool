@@ -19,6 +19,7 @@ import (
 	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/relay"
 	"github.com/remote-assist/tool/internal/relay/blocklist"
+	"github.com/remote-assist/tool/internal/relay/extapi"
 	"github.com/remote-assist/tool/internal/update"
 	"github.com/remote-assist/tool/internal/version"
 	"github.com/remote-assist/tool/pkg/relayext"
@@ -68,6 +69,12 @@ type relayOptions struct {
 	// 节点模式（--directory-url），见 relay.Config.DirectoryURL。
 	directoryURL     string
 	directoryRefresh time.Duration
+
+	// 扩展接口（--ext-*），见 extHostConfig。
+	extListen   string
+	extKeyFile  string
+	extBufferMB int
+	extSpillMB  int
 }
 
 func main() {
@@ -196,6 +203,13 @@ func runRelayWithReady(ctx context.Context, args []string, stdout, stderr io.Wri
 	if opts.plain {
 		log.Printf("WARNING: Running in plain mode (INSECURE - for development only)")
 	}
+	if hc, ok := extHostConfig(opts); ok {
+		if _, err := extapi.Install(server, hc); err != nil {
+			log.Printf("WARNING: extension API disabled: %v", err)
+		} else {
+			log.Printf("Extension API enabled on %s (key file: %s)", hc.Listen, hc.KeyFile)
+		}
+	}
 	if err := server.StartWithContextReady(ctx, onReady); err != nil {
 		return fmt.Errorf("server: %w", err)
 	}
@@ -241,6 +255,8 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 		downloadURL:      update.DefaultDownloadURL,
 		releasePage:      update.DefaultReleasePage,
 		directoryRefresh: relay.DefaultDirectoryRefresh,
+		extBufferMB:      extapi.DefaultBufferMB,
+		extSpillMB:       extapi.DefaultSpillMB,
 	}
 	bd := blocklist.DefaultConfig()
 	opts.blocklistEnabled = true
@@ -290,6 +306,10 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	fs.StringVar(&opts.blocklistAllowSpec, "blocklist-allow", "", "Comma-separated IPs or CIDRs that are never auto-banned, rejected or manually banned (e.g. your office NAT); bans already on file inside the range are lifted at startup")
 	fs.StringVar(&opts.directoryURL, "directory-url", "", "Node mode: https URL of the signed relay node directory. The relay finds itself in it by its TLS certificate fingerprint, issues codes starting with its node prefix, enforces its node status and forwards the directory to new clients. Requires --state-dir and TLS (empty: disabled)")
 	fs.DurationVar(&opts.directoryRefresh, "directory-refresh", opts.directoryRefresh, "Node mode: how often to fetch --directory-url (at least 1m)")
+	fs.StringVar(&opts.extListen, "ext-listen", "", "Extension API for local tools: listen address, a loopback IP literal with a port such as 127.0.0.1:18444 (empty: disabled; any other host keeps it disabled and logs why)")
+	fs.StringVar(&opts.extKeyFile, "ext-key-file", "", "Extension API shared key file, generated on first start if missing (default <state-dir>/"+extapi.DefaultKeyFileName+"; without --state-dir the extension API stays disabled unless this is given)")
+	fs.IntVar(&opts.extBufferMB, "ext-buffer-mb", opts.extBufferMB, fmt.Sprintf("Extension API: in-memory event buffer limit in MiB (%d-%d)", extapi.MinBufferMB, extapi.MaxBufferMB))
+	fs.IntVar(&opts.extSpillMB, "ext-spill-mb", opts.extSpillMB, fmt.Sprintf("Extension API: on-disk event limit in MiB under <state-dir>/ext-events (0 = memory only, otherwise %d-%d; without --state-dir events stay in memory)", extapi.MinSpillMB, extapi.MaxSpillMB))
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Remote Assist Relay Server %s\n\n", version.Info())
 		fmt.Fprintf(stderr, "Usage:\n  %s run [options]\n  %s [options]\n  %s node-request [options]   (generate a node enrollment request; see node-request -h)\n\nOptions:\n", os.Args[0], os.Args[0], os.Args[0])
@@ -349,7 +369,75 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	}); err != nil {
 		return relayOptions{}, fmt.Errorf("--directory-url: %w", err)
 	}
+	if err := validateExtOptions(opts); err != nil {
+		return relayOptions{}, err
+	}
 	return opts, nil
+}
+
+// validateExtOptions 校验 --ext-*。监听地址格式错、端口不在 1–65535，缓冲或落盘上限越界，都是
+// 配置错误：启动时报错退出（不论是否开启扩展接口）。监听地址格式正确但主机不是 loopback IP
+// 字面量不算错误：运行时不开启扩展接口、记日志，relay 照常服务（见 extHostConfig）。
+func validateExtOptions(opts relayOptions) error {
+	if opts.extListen != "" {
+		if err := extapi.CheckListen(opts.extListen); err != nil && !errors.Is(err, extapi.ErrListenNotLoopback) {
+			return fmt.Errorf("--ext-listen: %w", err)
+		}
+	}
+	if err := extapi.CheckBufferMB(opts.extBufferMB); err != nil {
+		return fmt.Errorf("--ext-buffer-mb: %w", err)
+	}
+	if err := extapi.CheckSpillMB(opts.extSpillMB); err != nil {
+		return fmt.Errorf("--ext-spill-mb: %w", err)
+	}
+	return nil
+}
+
+// extHostConfig 由 --ext-* 推导扩展接口宿主的配置；第二个返回值为 false 表示不开启（原因已
+// 记日志）。不开启的情形：--ext-listen 为空（默认）；主机不是 loopback IP 字面量；既没有
+// --state-dir 又没显式给 --ext-key-file（密钥文件无处可放）。
+//
+// 密钥文件默认 <state-dir>/ext-api.key；事件日志放在 <state-dir>/ext-events，没有 --state-dir
+// 时只用内存。ListenInfo / NodeMode 取当前的监听参数与节点模式，原样出现在 /v1/info（仅供显示）。
+func extHostConfig(opts relayOptions) (extapi.HostConfig, bool) {
+	if opts.extListen == "" {
+		return extapi.HostConfig{}, false
+	}
+	if err := extapi.CheckListen(opts.extListen); err != nil {
+		log.Printf("WARNING: extension API disabled: %v", err)
+		return extapi.HostConfig{}, false
+	}
+	keyFile := opts.extKeyFile
+	if keyFile == "" {
+		if opts.stateDir == "" {
+			log.Printf("WARNING: extension API disabled: no place for its key file, set --state-dir (key file <state-dir>/%s) or --ext-key-file", extapi.DefaultKeyFileName)
+			return extapi.HostConfig{}, false
+		}
+		keyFile = filepath.Join(opts.stateDir, extapi.DefaultKeyFileName)
+	}
+	events := extapi.Config{
+		StateDir:    opts.stateDir,
+		BufferBytes: int64(opts.extBufferMB) << 20,
+		SpillBytes:  int64(opts.extSpillMB) << 20,
+	}
+	if opts.stateDir == "" {
+		events.SpillBytes = 0
+		log.Printf("Extension API: no --state-dir, events are kept in memory only")
+	}
+	listen := relayext.ListenInfo{
+		TCP:   opts.listenAddr,
+		TLS:   !opts.plain,
+		QUIC:  opts.quicAddr,
+		STUN:  opts.stunAddr,
+		Plain: opts.plain,
+	}
+	return extapi.HostConfig{
+		Listen:     opts.extListen,
+		KeyFile:    keyFile,
+		Events:     events,
+		ListenInfo: listen,
+		NodeMode:   opts.directoryURL != "",
+	}, true
 }
 
 // resolveUpdateInfo 决定下发的新版本提示。未显式指定时用 relay 自身版本——relay 与客户端
