@@ -25,6 +25,7 @@ import (
 	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/ratelimit"
 	"github.com/remote-assist/tool/internal/relay/blocklist"
+	"github.com/remote-assist/tool/pkg/relayext"
 )
 
 // 服务端加固默认值（防资源耗尽型 DoS / slowloris / 超大消息）
@@ -258,8 +259,8 @@ type Server struct {
 	// StartWithContextReady 在全部监听建立后 Open 一次，成功才装配 sink 与关停排空。
 	extHost ExtHost
 	// eventSink 事件接收端。只在 StartWithContextReady 的装配点（ExtHost.Open 成功后）
-	// 写一次，此后只读；写发生在任何会投递事件的协程启动之前。
-	eventSink atomic.Pointer[EventSink]
+	// 写一次，此后只读；写发生在任何会投递事件的协程启动之前，投递点的并发读无竞态。
+	eventSink EventSink
 	// shutdownHook 关停排空入口，扩展接口 Open 成功后由装配登记（生产）或测试登记；
 	// nil 表示未启用，Serve 收尾不排空，行为与现在相同。Start 前或装配点写、之后只读。
 	shutdownHook func(context.Context)
@@ -608,8 +609,9 @@ func (s *Server) rejectBlocked(conn net.Conn) {
 	}
 }
 
-// recordBlocked 记一次黑名单拒绝（采样日志），TCP 与 QUIC 共用。
+// recordBlocked 记一次黑名单拒绝（连接结果事件 + 采样日志），TCP 与 QUIC 共用。
 func (s *Server) recordBlocked(host string) {
+	s.emitConn(host, relayext.ConnOutcomeRejected, "blocked")
 	n := atomic.AddUint64(&s.blockedSampleCtr, 1)
 	if sampleHit(n, s.limits.RejectAuditSampleEvery) {
 		log.Printf("Connection rejected from %s: IP is blocklisted (blocked_sample_total=%d, sample_every=%d)", host, n, s.limits.RejectAuditSampleEvery)
@@ -835,17 +837,24 @@ func isRemoteAlert(err error, msg string) bool {
 
 // acquireConnSlot 连接准入：未超限则占一个名额并返回 true；超限返回 false，调用方应关闭连接。
 func (s *Server) acquireConnSlot(ip string) bool {
+	ok, _ := s.acquireConnSlotWithReason(ip)
+	return ok
+}
+
+// acquireConnSlotWithReason 与 acquireConnSlot 相同，拒绝时附带原因（rate_limited_global /
+// rate_limited_ip），供连接结果事件区分拒绝来源。
+func (s *Server) acquireConnSlotWithReason(ip string) (bool, string) {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	if s.connTotal >= s.limits.MaxConnectionsTotal {
-		return false
+		return false, "rate_limited_global"
 	}
 	if !s.sourceIPLimitsDisabled() && s.connPerIP[ip] >= s.limits.MaxConnectionsPerIP {
-		return false
+		return false, "rate_limited_ip"
 	}
 	s.connTotal++
 	s.connPerIP[ip]++
-	return true
+	return true, ""
 }
 
 // sourceIPLimitsDisabled 保持 Server 零值安全：nil config 与配置零值都表示启用限制。
@@ -998,7 +1007,8 @@ func (s *Server) admitConn(clientIP string) (string, bool) {
 	if err != nil {
 		host = clientIP
 	}
-	if !s.acquireConnSlot(host) {
+	if acquired, rejectDetail := s.acquireConnSlotWithReason(host); !acquired {
+		s.emitConn(host, relayext.ConnOutcomeRejected, rejectDetail)
 		log.Printf("Connection rejected from %s: too many connections", clientIP)
 		return host, false
 	}
@@ -1027,11 +1037,13 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 	wrapped := &connWrapper{Conn: conn}
 
 	client := &ClientConn{
-		ID:          clientID,
-		Conn:        wrapped,
-		Send:        make(chan []byte, 100),
-		remoteIP:    host,
-		ConnectedAt: time.Now(),
+		ID:       clientID,
+		Conn:     wrapped,
+		Send:     make(chan []byte, 100),
+		remoteIP: host,
+		// 连接接入即算「被扫描过」：之后的失败/成功点按优先级推进，断开时投递最终结果。
+		eventOutcome: relayext.ConnOutcomeScanned,
+		ConnectedAt:  time.Now(),
 	}
 
 	// 先登记再打日志：撞键时 registerClient 会换一个 ID，日志里必须是最终生效的那个，
@@ -1073,6 +1085,8 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 			}
 		}
 		conn.Close()
+		// 连接结果事件：取这条连接上出现过的最高级结果（读写都在读循环 goroutine，无锁）。
+		s.emitConn(client.remoteIP, client.eventOutcome, client.eventDetail)
 		log.Printf("Connection closed: %s", clientID)
 	}()
 
@@ -1111,6 +1125,7 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 		}
 		var msg proto.Message
 		if err := json.Unmarshal(line, &msg); err != nil {
+			client.setConnOutcome(relayext.ConnOutcomeFailed, "proto_decode")
 			s.flagViolation(client, blocklist.KindProtoDecode, "bad_json")
 			log.Printf("Invalid message from %s: %v", clientID, err)
 			return
@@ -1128,12 +1143,14 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 	case proto.MsgRegisterRequest:
 		// register 只能在 new 状态执行一次
 		if client.Type != connStateNew {
+			client.setConnOutcome(relayext.ConnOutcomeFailed, "proto_state")
 			s.flagViolation(client, blocklist.KindProtoState, "register_after_"+client.Type)
 			log.Printf("Protocol error: register after %s from %s", client.Type, client.ID)
 			return true
 		}
 		var req proto.RegisterRequest
 		if err := proto.DecodePayload(msg, &req); err != nil {
+			client.setConnOutcome(relayext.ConnOutcomeFailed, "proto_decode")
 			s.flagViolation(client, blocklist.KindProtoDecode, "register_payload")
 			// register payload 解码失败立即关闭
 			log.Printf("Malformed register payload from %s: PROTO_DECODE", client.ID)
@@ -1162,12 +1179,14 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 	case proto.MsgJoinRequest:
 		// join 只能在 new 状态执行一次
 		if client.Type != connStateNew {
+			client.setConnOutcome(relayext.ConnOutcomeFailed, "proto_state")
 			s.flagViolation(client, blocklist.KindProtoState, "join_after_"+client.Type)
 			log.Printf("Protocol error: join after %s from %s", client.Type, client.ID)
 			return true
 		}
 		var req proto.JoinRequest
 		if err := proto.DecodePayload(msg, &req); err != nil {
+			client.setConnOutcome(relayext.ConnOutcomeFailed, "proto_decode")
 			s.flagViolation(client, blocklist.KindProtoDecode, "join_payload")
 			// 畸形 payload 不走 rejectJoin：按状态机直接关闭连接。
 			log.Printf("Malformed join payload from %s: PROTO_DECODE", client.ID)
@@ -1183,6 +1202,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 		proto.MsgToolStream, proto.MsgToolCancel:
 		// 业务消息必须在注册后(share 或 help)
 		if client.Type == connStateNew {
+			client.setConnOutcome(relayext.ConnOutcomeFailed, "proto_state")
 			// 老客户端（0.0.7 等）断线重连时会先发几次心跳再注册：心跳无害，只关连接不计分，
 			// 否则同一 NAT 后面的几台老客户端一次重连就能把整个出口 IP 封掉。
 			if msg.Type != proto.MsgHeartbeat {
@@ -1242,6 +1262,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 			s.forwardToPeer(client, msg)
 		}
 	default:
+		client.setConnOutcome(relayext.ConnOutcomeFailed, "unknown_message")
 		// 已完成注册/加入的连接发来未知类型，多半是新版客户端连旧 relay（前向兼容），不计分。
 		if client.Type == connStateNew {
 			s.flagViolation(client, blocklist.KindUnknownMessage, sanitizePeerString(string(msg.Type)))
@@ -1268,11 +1289,13 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 
 	// per-IP create 限流（可旁路）
 	if !s.sourceIPLimitsDisabled() && s.createLimiterPerIP != nil && !s.createLimiterPerIP.Allow(host) {
+		client.setConnOutcome(relayext.ConnOutcomeFailed, "create_rate_limited_ip")
 		s.sendError(client, "RATE_LIMITED", "too many create attempts")
 		return true
 	}
 	// 全局 create 限流兜底
 	if s.createLimiterGlobal != nil && !s.createLimiterGlobal.Allow() {
+		client.setConnOutcome(relayext.ConnOutcomeFailed, "create_rate_limited_global")
 		s.sendError(client, "RATE_LIMITED", "server busy")
 		return true
 	}
@@ -1282,6 +1305,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 	view := s.nodeView()
 	if view.self != nil && view.self.Status == directory.StatusDisabled {
 		log.Printf("Share register rejected (node %s disabled) client_fp=%s (version: %s)", view.self.Prefix, logger.CodeFingerprint(client.ClientID), client.Version)
+		client.setConnOutcome(relayext.ConnOutcomeFailed, "node_disabled")
 		s.sendError(client, proto.ErrCodeNodeDisabled, "该节点已停用，请升级客户端")
 		return true
 	}
@@ -1303,6 +1327,8 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 			// 不能落到下面「另建会话」：那会让两个进程各占一个协助码继续抢，还白占配额。
 			log.Printf("Share register rejected (client_id conflict) client_fp=%s (version: %s, host: %s); online share version: %s",
 				logger.CodeFingerprint(client.ClientID), client.Version, client.Host, result.OnlineVersion)
+			// 不标记就会停在接入时的 scanned：外部工具看到的像是该出口 IP 在持续扫描，掩盖真因。
+			client.setConnOutcome(relayext.ConnOutcomeFailed, "client_id_conflict")
 			s.sendError(client, proto.ErrCodeClientIDConflict, fmt.Sprintf(
 				"另一个使用同一身份的被协助端进程已在线（版本 %s，%s），两者正在互相顶替；请先停止其中一个进程",
 				result.OnlineVersion, result.OnlineHost))
@@ -1345,6 +1371,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 			if err == nil {
 				code = client.requestCode
 			} else if !errors.Is(err, ErrCodeTaken) {
+				client.setConnOutcome(relayext.ConnOutcomeFailed, "session_limit")
 				s.sendError(client, "SESSION_LIMIT", err.Error())
 				return true
 			} else {
@@ -1355,6 +1382,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 		if session == nil {
 			if draining {
 				log.Printf("Share register rejected (node %s draining) client_fp=%s (version: %s)", view.self.Prefix, logger.CodeFingerprint(client.ClientID), client.Version)
+				client.setConnOutcome(relayext.ConnOutcomeFailed, "node_draining")
 				s.sendError(client, proto.ErrCodeNodeDraining, "该节点正在排空，请改选其他节点")
 				return true
 			}
@@ -1362,12 +1390,14 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 				// --no-auth 模式：使用固定 code，省掉 code 交换
 				code = proto.NoAuthCode
 			} else if code, err = s.codes.GenerateWithPrefix(view.prefix()); err != nil {
+				client.setConnOutcome(relayext.ConnOutcomeFailed, "code_generation_failed")
 				s.sendError(client, "CODE_GEN_FAILED", err.Error())
 				return true
 			}
 			session, err = s.sessions.createPendingSession(code, client, s.config.CodeTTL, client.ClientID, host, maxPerIP, s.limits.MaxActiveSessionsTotal)
 		}
 		if err != nil {
+			client.setConnOutcome(relayext.ConnOutcomeFailed, "session_limit")
 			s.sendError(client, "SESSION_LIMIT", err.Error())
 			return true
 		}
@@ -1404,8 +1434,10 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 	msg, _ := proto.NewMessage(proto.MsgRegisterResponse, resp)
 	sendMsg(client, msg)
 	if !s.sessions.MarkShareReady(sessionID, client.ID) {
+		client.setConnOutcome(relayext.ConnOutcomeFailed, "publish_failed")
 		return true
 	}
+	client.setConnOutcome(relayext.ConnOutcomeRegistered, "")
 	s.observeClient(client, connStateShare, false)
 
 	if reuseResult != nil && reuseResult.KeptHelp != nil {
@@ -1493,6 +1525,7 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 	// 只有真正 Join 成功才清零失败计数并进入 help 角色。
 	client.joinFailures = 0
 	client.Type = connStateHelp
+	client.setConnOutcome(relayext.ConnOutcomeActivated, "")
 	s.observeClient(client, connStateHelp, false)
 	s.scheduleVerifyPairing(joinResult.SessionID, joinResult.Share, client)
 
@@ -1538,6 +1571,7 @@ func (s *Server) rejectJoin(client *ClientConn, code, reason string, _ bool) (cl
 // 状态的场景（例如同源地址重复加入）；其余调用方一律走 rejectJoin。
 func (s *Server) rejectJoinWithMessage(client *ClientConn, code, reason, publicErr string) (closeConn bool) {
 	client.joinFailures++
+	client.setConnOutcome(relayext.ConnOutcomeFailed, reason)
 	// 只有协助码本身不对才计分；限流拒绝、has_helper、activate_failed 都不是对端的异常行为。
 	switch reason {
 	case "code_invalid", "code_expired", "not_found":

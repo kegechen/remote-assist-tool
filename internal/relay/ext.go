@@ -55,3 +55,34 @@ type ExtHost interface {
 func (s *Server) SetExtHost(h ExtHost) {
 	s.extHost = h
 }
+
+// 连接结果的优先级：一条连接断开时只产生一条连接事件，取该连接上出现过的最高级结果。
+// registered/joined/activated 属正常推进，不携带 detail。
+var connOutcomeRank = map[string]int{
+	relayext.ConnOutcomeScanned:    0,
+	relayext.ConnOutcomeFailed:     1,
+	relayext.ConnOutcomeRegistered: 2,
+	relayext.ConnOutcomeJoined:     2,
+	relayext.ConnOutcomeActivated:  3,
+	relayext.ConnOutcomeRejected:   4,
+}
+
+// setConnOutcome 记录这条连接的最新结果：优先级低于当前值的调用被忽略。只由该连接的
+// 读循环 goroutine 在 serveConn 生命周期内调用，断开时的投递也在同一个 goroutine，无锁。
+func (c *ClientConn) setConnOutcome(outcome, detail string) {
+	if connOutcomeRank[outcome] < connOutcomeRank[c.eventOutcome] {
+		return
+	}
+	c.eventOutcome = outcome
+	c.eventDetail = detail
+	if outcome == relayext.ConnOutcomeRegistered || outcome == relayext.ConnOutcomeJoined || outcome == relayext.ConnOutcomeActivated {
+		c.eventDetail = ""
+	}
+}
+
+// emitConn 投递一条连接结果事件。扩展接口未开启时只多一次 nil 判断。
+func (s *Server) emitConn(ip, outcome, detail string) {
+	if s.eventSink != nil {
+		s.eventSink.Conn(relayext.ConnEventData{IP: ip, Outcome: outcome, Detail: detail})
+	}
+}

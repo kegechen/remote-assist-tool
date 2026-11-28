@@ -85,6 +85,11 @@ type ClientConn struct {
 	// 只由读循环 goroutine 访问。
 	deviceKey string
 
+	// eventOutcome/eventDetail 是这条连接截至断开的最高级结果（见 setConnOutcome）。只由读
+	// 循环 goroutine 在 serveConn 生命周期内读写，断开投递也在同一个 goroutine，无锁。
+	eventOutcome string
+	eventDetail  string
+
 	// keepHelp register 首帧写入：share 声明 P2P 直连在它掉线期间一直通着的那个协助端连接
 	// （proto.RegisterRequest.KeepHelp，即对方的 helpTag），复用会话时据此保留配对。
 	keepHelp string

@@ -14,6 +14,7 @@ import (
 
 	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/relay/blocklist"
+	"github.com/remote-assist/tool/pkg/relayext"
 )
 
 // maxJoinClientIDLen join 里 client_id 的长度上限（help 发的是 "hd1_" 加 32 位十六进制）。超长的整体
@@ -49,6 +50,8 @@ func (s *Server) joinDeviceKey(client *ClientConn, clientID string) string {
 
 // rejectBlockedDevice 被封设备的 join：回「访问受限」后断开。不计失败、不计分（拒绝本身已在 CheckAccept 里计数）。
 func (s *Server) rejectBlockedDevice(client *ClientConn) (closeConn bool) {
+	// 与 IP 黑名单拒绝（rejected/blocked）同类；不记就会停在接入时的 scanned，被当成扫描。
+	client.setConnOutcome(relayext.ConnOutcomeRejected, "device_blocked")
 	n := atomic.AddUint64(&s.blockedSampleCtr, 1)
 	if sampleHit(n, s.limits.RejectAuditSampleEvery) {
 		log.Printf("Join rejected from %s: device %s is blocklisted (blocked_sample_total=%d, sample_every=%d)", clientIP(client), client.deviceKey, n, s.limits.RejectAuditSampleEvery)
