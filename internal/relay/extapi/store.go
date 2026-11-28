@@ -103,6 +103,8 @@ type EventLog struct {
 
 	// failMeta 测试注入点（生产恒为 nil）：返回非 nil 时模拟一次元数据写失败。
 	failMeta atomic.Pointer[func() error]
+	// failSeg 测试注入点（生产恒为 nil）：返回非 nil 时模拟一次段文件写失败。
+	failSeg atomic.Pointer[func() error]
 
 	wakeChs []chan struct{} // 挂起读者的唤醒通道，操作都在 l.mu 下
 
@@ -193,13 +195,64 @@ func (l *EventLog) drainIntake() {
 	}
 }
 
-// afterBatch 每轮处理的收尾：补发 dropped、限频写元数据、唤醒等待的读者。
+// afterBatch 每轮处理的收尾：补发 dropped、按落盘上限删最旧段、限频写元数据、唤醒
+// 等新事件的读者。
 func (l *EventLog) afterBatch() {
 	l.flushProducerDrops()
+	l.enforceDiskCap()
 	if err := l.persistMeta(false); err != nil {
 		log.Printf("ext api: write meta: %v", err)
 	}
 	l.wakeReaders()
+}
+
+// enforceDiskCap 磁盘占用超过落盘上限时删除最旧的段：事件序号只能向前删，删除前
+// 按类别精确记账（记入丢弃区间）。最老的段若是活动段先轮换（Windows 上打开的写句柄
+// 会挡住删除），之后由引用计数处理仍在读它的读者。调用方不在 l.mu 下。
+func (l *EventLog) enforceDiskCap() {
+	for {
+		if l.disk == nil || !l.disk.metaOK || l.cfg.SpillBytes <= 0 {
+			return
+		}
+		l.mu.Lock()
+		if l.spillBytes <= l.cfg.SpillBytes {
+			l.mu.Unlock()
+			return
+		}
+		idx := -1
+		var sr *segRun
+		isActive := false
+		for i := range l.runs {
+			if l.runs[i].kind == runSeg {
+				idx, sr = i, l.runs[i].seg
+				isActive = l.disk.active != nil && l.disk.active.run == sr
+				break
+			}
+		}
+		if idx < 0 {
+			l.mu.Unlock()
+			return
+		}
+		l.mu.Unlock()
+		if isActive {
+			// 轮换在锁外做：写入者只有本 goroutine 改 runs，idx 不会失效。
+			if err := l.rotateSegment(); err != nil {
+				return // 轮换失败已进入落盘降级，本轮不再删段
+			}
+		}
+		l.mu.Lock()
+		l.runs = append(l.runs[:idx], l.runs[idx+1:]...)
+		l.spillBytes -= sr.size
+		l.addDrop(dropInterval{
+			From:     sr.first,
+			To:       sr.last,
+			Counts:   sr.counts,
+			FromTsMs: sr.fromTsMs,
+			ToTsMs:   sr.toTsMs,
+		})
+		l.mu.Unlock()
+		sr.markDelete()
+	}
 }
 
 // persistMeta 把当前元数据写盘。immediate 为 true 跳过限频并 fsync；常规写至多每
@@ -339,10 +392,17 @@ func (l *EventLog) enforceBuffer() {
 	}
 }
 
-// canSpill 报告当前是否能把事件移进磁盘段：落盘开启、磁盘侧可用且不在降级状态。
+// canSpill 报告当前是否能把事件移进磁盘段：落盘开启且磁盘侧可用；降级状态下要等
+// 到重试点过后才允许再次落盘（appendToDisk 里先清降级标记再写，再失败重新降级）。
 // 调用方持有 l.mu。
 func (l *EventLog) canSpill() bool {
-	return l.disk != nil && l.disk.spillOn && l.disk.metaOK && !l.degraded
+	if l.disk == nil || !l.disk.spillOn || !l.disk.metaOK {
+		return false
+	}
+	if l.degraded && l.now().Sub(l.spillAt) < l.cfg.SpillRetry {
+		return false
+	}
+	return true
 }
 
 // spillOldestRun 把最旧内存块的开头若干条移进磁盘段，直到内存回到上限以内或移空。
@@ -425,6 +485,12 @@ func (l *EventLog) appendToDisk(e entry) error {
 		l.degraded = false
 		l.spillState = relayext.SpillOK
 		log.Printf("ext api: retrying event spill after previous failure")
+	}
+	if fail := l.failSeg.Load(); fail != nil {
+		if err := (*fail)(); err != nil {
+			l.degradeDisk(err)
+			return err
+		}
 	}
 	d := l.disk
 	if d.active != nil && d.active.run.size+int64(len(e.line)) > l.cfg.SegmentMax {
