@@ -11,6 +11,7 @@ import (
 
 	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/relay"
+	"github.com/remote-assist/tool/internal/version"
 )
 
 func TestParseRelayOptionsDefaults(t *testing.T) {
@@ -132,8 +133,10 @@ func TestRunRelayVersionDoesNotStartListener(t *testing.T) {
 	if err := runRelay(context.Background(), []string{"--version"}, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
-	if stdout.Len() == 0 || stderr.Len() != 0 {
-		t.Fatalf("stdout=%q stderr=%q", stdout.String(), stderr.String())
+	// 第一行格式不变（外部工具按它取版本号）；第二行引用能力标记。
+	want := "relay-server " + version.Info() + "\ncapabilities: " + extCapabilityMarker + "\n"
+	if stdout.String() != want || stderr.Len() != 0 {
+		t.Fatalf("stdout=%q stderr=%q，stdout 应为 %q", stdout.String(), stderr.String(), want)
 	}
 }
 

@@ -133,6 +133,7 @@ func runRelayWithReady(ctx context.Context, args []string, stdout, stderr io.Wri
 	}
 	if opts.showVersion {
 		fmt.Fprintf(stdout, "relay-server %s\n", version.Info())
+		fmt.Fprintf(stdout, "capabilities: %s\n", extCapabilityMarker)
 		return nil
 	}
 	if opts.printLimits {
