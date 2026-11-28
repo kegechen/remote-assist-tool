@@ -3,6 +3,7 @@ package extapi
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -35,10 +36,13 @@ func (e *ResetError) Error() string {
 	return fmt.Sprintf("extapi: log reset (current log_id=%s first=%d head=%d)", e.LogID, e.First, e.Head)
 }
 
+// msgLogReset 是 409 log_reset 响应的 error 文本。
+const msgLogReset = "log reset"
+
 // Response 把 ResetError 转成线上响应体。
 func (e *ResetError) Response() relayext.LogResetResponse {
 	return relayext.LogResetResponse{
-		ErrorResponse: relayext.ErrorResponse{Error: relayext.CodeLogReset},
+		ErrorResponse: relayext.ErrorResponse{Error: msgLogReset, Code: relayext.CodeLogReset},
 		LogID:         e.LogID,
 		First:         e.First,
 		Head:          e.Head,
@@ -67,6 +71,11 @@ type snapshot struct {
 // 空页（关停收尾之后立即返回）。log_id 为空只在 after=0 时允许（消费方第一次启动、
 // 没有游标）。读取不改变日志状态（只更新读者偏移缓存与最近读取时刻）。
 func (l *EventLog) Events(logID string, after uint64, limit int, wait time.Duration) (relayext.EventsPage, error) {
+	return l.EventsContext(context.Background(), logID, after, limit, wait)
+}
+
+// EventsContext 同 Events；挂起期间 ctx 结束（调用方已断开）时立即返回空页，不占到 wait。
+func (l *EventLog) EventsContext(ctx context.Context, logID string, after uint64, limit int, wait time.Duration) (relayext.EventsPage, error) {
 	if limit <= 0 || limit > maxPageEvents {
 		limit = maxPageEvents
 	}
@@ -110,6 +119,9 @@ func (l *EventLog) Events(logID string, after uint64, limit int, wait time.Durat
 		case <-timer.C:
 			return l.pageOf(snap, []relayext.Event{}), nil
 		case <-l.stopCh:
+			timer.Stop()
+			return l.pageOf(snap, []relayext.Event{}), nil
+		case <-ctx.Done():
 			timer.Stop()
 			return l.pageOf(snap, []relayext.Event{}), nil
 		}

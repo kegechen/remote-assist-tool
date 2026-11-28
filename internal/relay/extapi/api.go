@@ -34,7 +34,7 @@ const (
 // apiOptions 是处理器的配置。
 type apiOptions struct {
 	Backend     Backend
-	Events      *EventLog
+	Events      *EventLog // nil = 不提供：能力列表不报 events，读取与确认接口不存在
 	Version     string
 	BootID      string
 	StartedAtMs int64
@@ -78,6 +78,7 @@ func newAPI(opt apiOptions) *api {
 	a.caps = append(a.caps, relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates)
 	a.registerBlocklist()
 	a.registerJoins()
+	a.registerEvents()
 	return a
 }
 
@@ -102,6 +103,10 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // handleInfo GET /v1/info：版本、能力、启动标识、启动时间、监听配置与事件日志状态。
 func (a *api) handleInfo(w http.ResponseWriter, r *http.Request) {
+	var events relayext.EventLogInfo
+	if a.opt.Events != nil {
+		events = a.opt.Events.Info()
+	}
 	writeJSON(w, http.StatusOK, relayext.Info{
 		API:          relayext.APIVersion,
 		RelayVersion: a.opt.Version,
@@ -110,7 +115,7 @@ func (a *api) handleInfo(w http.ResponseWriter, r *http.Request) {
 		Capabilities: a.caps,
 		Listen:       a.opt.Listen,
 		NodeMode:     a.opt.NodeMode,
-		Events:       a.opt.Events.Info(),
+		Events:       events,
 	})
 }
 

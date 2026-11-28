@@ -64,7 +64,7 @@ func TestAPIInfoBlocklistCapabilities(t *testing.T) {
 	var info relayext.Info
 	decodeInto(t, f.do(http.MethodGet, relayext.PathInfo, ""), &info)
 	want := []string{relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates,
-		relayext.CapBlocklist, relayext.CapBlocklistManage}
+		relayext.CapBlocklist, relayext.CapBlocklistManage, relayext.CapEvents}
 	if strings.Join(info.Capabilities, ",") != strings.Join(want, ",") {
 		t.Fatalf("capabilities = %v，应为 %v", info.Capabilities, want)
 	}

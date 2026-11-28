@@ -129,7 +129,7 @@ func TestAPIInfo(t *testing.T) {
 	}
 	var info relayext.Info
 	decodeInto(t, w, &info)
-	want := []string{relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates}
+	want := []string{relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates, relayext.CapEvents}
 	if !reflect.DeepEqual(info.Capabilities, want) {
 		t.Errorf("capabilities = %v，应为 %v", info.Capabilities, want)
 	}

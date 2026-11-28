@@ -50,7 +50,7 @@ func TestAPIJoinsCapability(t *testing.T) {
 	f := newJoinsFixture(t)
 	var info relayext.Info
 	decodeInto(t, f.do(http.MethodGet, relayext.PathInfo, ""), &info)
-	want := []string{relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates, relayext.CapJoinsPause}
+	want := []string{relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates, relayext.CapJoinsPause, relayext.CapEvents}
 	if !reflect.DeepEqual(info.Capabilities, want) {
 		t.Fatalf("capabilities = %v，应为 %v", info.Capabilities, want)
 	}
