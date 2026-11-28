@@ -21,6 +21,7 @@ import (
 	"github.com/remote-assist/tool/internal/relay/blocklist"
 	"github.com/remote-assist/tool/internal/update"
 	"github.com/remote-assist/tool/internal/version"
+	"github.com/remote-assist/tool/pkg/relayext"
 )
 
 // defaultCodeMaxAge 协助码绝对寿命默认上限：固定码在 share 在线期间不按 TTL 过期，没有上限时
@@ -214,7 +215,7 @@ func newRelayConfig(opts relayOptions, limits relay.Limits, updateInfo proto.Upd
 
 func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	opts := relayOptions{
-		listenAddr:       ":8443",
+		listenAddr:       relayext.DefaultListenAddr,
 		codeTTL:          30 * time.Minute,
 		codeMaxAge:       defaultCodeMaxAge,
 		codeLength:       12,
@@ -247,11 +248,11 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	fs.BoolVar(&opts.legacyExpiry, "legacy-code-expiry", false, "Restore the old hard --ttl expiry; disables fixed codes across share/help reconnects")
 	fs.IntVar(&opts.codeLength, "length", opts.codeLength, "Assist code length")
 	fs.StringVar(&opts.auditLog, "audit", opts.auditLog, "Audit log file")
-	fs.BoolVar(&opts.plain, "plain", false, "Use plain TCP (insecure, for dev only)")
+	fs.BoolVar(&opts.plain, "plain", relayext.DefaultPlain, "Use plain TCP (insecure, for dev only)")
 	fs.BoolVar(&opts.genCerts, "gen-certs", false, "Generate self-signed certs and exit")
 	fs.StringVar(&opts.certsDir, "certs-dir", opts.certsDir, "Directory for generated certs")
-	fs.StringVar(&opts.stunAddr, "stun", "", "STUN server listen address (empty to disable, e.g. ':3478' to enable)")
-	fs.StringVar(&opts.quicAddr, "quic-listen", "", "Also accept clients over QUIC/UDP on this address (empty to disable, e.g. ':8443'); requires TLS. New clients fall back to it when TCP to the relay is blocked")
+	fs.StringVar(&opts.stunAddr, "stun", relayext.DefaultSTUNAddr, "STUN server listen address (empty to disable, e.g. ':3478' to enable)")
+	fs.StringVar(&opts.quicAddr, "quic-listen", relayext.DefaultQUICAddr, "Also accept clients over QUIC/UDP on this address (empty to disable, e.g. ':8443'); requires TLS. New clients fall back to it when TCP to the relay is blocked")
 	fs.BoolVar(&opts.trustSourceIP, "trust-source-ip", opts.trustSourceIP, "Trust direct peer IP for per-IP limits; set false behind an SNAT load balancer")
 	fs.StringVar(&opts.limitsFile, "limits-file", opts.limitsFile, "JSON rate-limit config file (or REMOTE_RELAY_LIMITS_FILE)")
 	fs.BoolVar(&opts.printLimits, "print-default-limits", false, "Print default rate-limit JSON and exit")

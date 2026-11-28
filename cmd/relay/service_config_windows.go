@@ -15,6 +15,7 @@ import (
 
 	"github.com/remote-assist/tool/internal/relay"
 	"github.com/remote-assist/tool/internal/update"
+	"github.com/remote-assist/tool/pkg/relayext"
 )
 
 const (
@@ -102,7 +103,10 @@ func defaultWindowsServiceConfig(paths windowsServicePaths) windowsServiceConfig
 		updateInfoFile = filepath.Join(filepath.Dir(paths.configFile), "update-info.json")
 	}
 	return windowsServiceConfig{
-		ListenAddr:       ":8443",
+		ListenAddr:       relayext.DefaultListenAddr,
+		Plain:            relayext.DefaultPlain,
+		STUNAddr:         relayext.DefaultSTUNAddr,
+		QUICAddr:         relayext.DefaultQUICAddr,
 		CodeTTL:          "30m",
 		CodeLength:       12,
 		CodeMaxAge:       "24h",
