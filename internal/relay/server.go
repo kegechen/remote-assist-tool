@@ -250,6 +250,10 @@ type Server struct {
 	verifyByConn         map[string]string         // 连接 ID -> 其参与的待验证会话
 	listenAddr           atomic.Value              // net.Addr，accept 循环开始前写入
 	blockedNotice        chan struct{}             // 给被封 TCP 连接回 alert 的协程名额，见 noticeBlocked
+	// connWG 计数在途的连接处理协程：TCP accept 进来的（dispatchConn）、QUIC 接入的
+	// （acceptQUICConn）、给被封连接回 alert 的（noticeBlocked）。关停排空时等它们全部
+	// 退出，保证之后不再有协程写客户端连接。
+	connWG sync.WaitGroup
 	// directory 节点模式的列表（--directory-url）；nil 表示未开启，行为与没有这个功能时一样。NewServer 装配后只读。
 	directory *nodeDirectory
 }
@@ -429,7 +433,18 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 		}
 		s.quicAddr.Store(qln.Addr())
 		log.Printf("QUIC listening on %s (udp)", qln.Addr())
-		go s.serveQUIC(ctx, qln)
+		quicDone := make(chan struct{})
+		go func() {
+			defer close(quicDone)
+			s.serveQUIC(ctx, qln)
+		}()
+		// defer 后进先出：Accept 循环退出后先关 QUIC 并等 serveQUIC 退出，再做后续收尾
+		// （关停排空的 connWG.Wait 在后续步骤接入）。serveQUIC 会 connWG.Add，不能让它
+		// 与排空并发。
+		defer func() {
+			qln.Close()
+			<-quicDone
+		}()
 	}
 
 	s.listenAddr.Store(listener.Addr())
@@ -439,14 +454,12 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 	go s.updateInfoLoop(ctx)
 	go s.directoryLoop(ctx)
 
-	// Close listener when context is cancelled
+	// Close listener when context is cancelled。QUIC 监听由上面的收尾 defer 统一关闭：
+	// 它还承担「等 serveQUIC 退出」的职责，不在这里提前关掉了事。
 	go func() {
 		<-ctx.Done()
 		log.Printf("Shutting down server...")
 		listener.Close()
-		if qln != nil {
-			qln.Close()
-		}
 	}()
 	if onReady != nil {
 		onReady()
@@ -477,7 +490,13 @@ func (s *Server) dispatchConn(conn net.Conn) {
 		s.rejectBlocked(conn)
 		return
 	}
-	go s.handleConn(conn)
+	// Add 在 accept 循环（父协程）里做，Done 在连接处理退出时做；Accept 循环退出后不再
+	// 有 Add，关停排空的 Wait 才安全。
+	s.connWG.Add(1)
+	go func() {
+		defer s.connWG.Done()
+		s.handleConn(conn)
+	}()
 }
 
 // QUICAddr 返回 QUIC 实际监听地址（未开启或尚未启动时为 nil），供测试拿到随机端口。

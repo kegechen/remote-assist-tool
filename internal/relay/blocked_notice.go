@@ -40,7 +40,11 @@ func (s *Server) noticeBlocked(conn net.Conn) bool {
 	default:
 		return false
 	}
+	// Add 在 accept 循环（父协程）里做：noticeBlocked 只被它同步调用，Accept 循环退出
+	// 后不再有 Add，关停排空的 Wait 安全。
+	s.connWG.Add(1)
 	go func() {
+		defer s.connWG.Done()
 		defer func() { <-s.blockedNotice }()
 		sendAccessDenied(raw)
 	}()

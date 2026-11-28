@@ -74,7 +74,13 @@ func (s *Server) serveQUIC(ctx context.Context, ln *quicListener) {
 			}
 			return
 		}
-		go s.acceptQUICConn(ctx, qc)
+		// Add 在 serveQUIC（父协程）里做；Serve 收尾先等本循环退出再排空 connWG，
+		// 这里的 Add 不会与排空的 Wait 并发。
+		s.connWG.Add(1)
+		go func() {
+			defer s.connWG.Done()
+			s.acceptQUICConn(ctx, qc)
+		}()
 	}
 }
 
