@@ -41,6 +41,11 @@ type apiOptions struct {
 	Listen      relayext.ListenInfo // /v1/info 的 listen：只报配置值，仅供显示
 	NodeMode    bool
 	Clock       func() time.Time // 墙钟；nil = time.Now
+	// Blocklist 是黑名单查询与处置；nil = 黑名单关闭（能力列表不报，接口 404
+	// blocklist_disabled）。
+	Blocklist BlocklistBackend
+	// Audit 写一条写操作审计；nil = writeAudit（ext_request，经 internal/logger）。
+	Audit func(auditRecord)
 }
 
 // api 是扩展接口的路由与处理器。
@@ -59,6 +64,9 @@ func newAPI(opt apiOptions) *api {
 	if opt.Clock == nil {
 		opt.Clock = time.Now
 	}
+	if opt.Audit == nil {
+		opt.Audit = writeAudit
+	}
 	a := &api{opt: opt, routes: make(map[string]route)}
 	// 能力按 /v1/info 示例的顺序列出，与注册的路由一一对应。
 	a.handle(http.MethodGet, relayext.PathInfo, a.handleInfo)
@@ -66,6 +74,7 @@ func newAPI(opt apiOptions) *api {
 	a.handle(http.MethodGet, relayext.PathSessions, a.handleSessions)
 	a.handle(http.MethodGet, relayext.PathCertificates, a.handleCertificates)
 	a.caps = append(a.caps, relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates)
+	a.registerBlocklist()
 	return a
 }
 
