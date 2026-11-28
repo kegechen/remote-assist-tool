@@ -42,6 +42,8 @@ func TestClassifyReconnectError(t *testing.T) {
 		{"context deadline exceeded", reasonTimeout, true},
 		{"join failed: invalid code", reasonBadCode, true},
 		{"relay connect failed: failed to connect: 访问受限，请联系管理员。", reasonBlocked, true},
+		// 服务暂停：重连失败也要报成「稍后重试」，而不是协助码错误。
+		{"join failed: 服务暂时不可用，请稍后重试", reasonUnavailable, true},
 		{"something weird", "", false},
 	}
 	for _, c := range cases {
@@ -56,7 +58,7 @@ func TestClassifyReconnectError(t *testing.T) {
 func TestDropByCodeTexts(t *testing.T) {
 	seen := map[string]string{}
 	for _, code := range []string{dropPeerGone, dropPeerRestarted, dropTunnelLost, dropLocalExit, dropGeneric,
-		reasonUnreach, reasonRefused, reasonTimeout, reasonBadCode, reasonRejected, reasonPeerLegacy, reasonBlocked} {
+		reasonUnreach, reasonRefused, reasonTimeout, reasonBadCode, reasonRejected, reasonPeerLegacy, reasonBlocked, reasonUnavailable} {
 		i := dropByCode(code)
 		if i.Code != code || i.Text == "" || i.Hint == "" {
 			t.Errorf("%s 文案不全: %+v", code, i)

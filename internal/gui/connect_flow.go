@@ -24,6 +24,10 @@ const (
 	// reasonAlreadyConnected：relay 明确告知「已有协助端且来自同一地址」。与 bad_code
 	// 区分开，提示用户先断开已有的协助端（常见是本机 webui 没关又用 CLI 连）。
 	reasonAlreadyConnected = "already_connected"
+	// reasonUnavailable：中转服务暂时不接受新的加入（暂停期间对所有 join 一律回同一标记，
+	// 见 proto.ErrJoinUnavailable）。与 refused / timeout 区分开——不是地址或网络问题；
+	// 与 bad_code 区分开——与协助码对错无关，提示稍后重试即可。
+	reasonUnavailable = "relay_unavailable"
 )
 
 // classifyConnectError 把 connect 的原始错误归一为（原因码, 人话）。
@@ -31,6 +35,8 @@ const (
 // 其后「握手被对端拒绝」要排在 join 之前，免得对端回传的文本干扰分类。
 // 「被 relay 封禁」紧随其后、排在所有网络类之前：错误经 MCP 传来时只剩文本，里面常带
 // "relay connect failed" / "join failed"，不先截住就会被误报成网络不通或协助码错误。
+// 「服务暂时不可用」（服务暂停接受新的加入）同样赶在 refused / timeout / join failed
+// 之前截住，按「稍后重试」提示，而不是网络问题或协助码错误。
 func classifyConnectError(err error) (code, reason string) {
 	if err == nil {
 		return "", ""
@@ -47,6 +53,10 @@ func classifyConnectError(err error) (code, reason string) {
 		return reasonRejected, "被对端拒绝（握手未通过）"
 	case errors.Is(err, proto.ErrBlocked) || strings.Contains(msg, proto.BlockedMessage):
 		return reasonBlocked, proto.BlockedMessage
+	case errors.Is(err, client.ErrJoinUnavailable) || strings.Contains(msg, "服务暂时不可用"):
+		// 服务暂停：对所有 join 一律回同一句话（见 proto.ErrJoinUnavailable），经 MCP
+		// 传来时也常带着 join failed / connect failed 前缀。
+		return reasonUnavailable, client.ErrJoinUnavailable.Error()
 	case strings.Contains(msg, client.RelaySilentMarker):
 		// 中转服务收不到回应（下行被干扰、静默超时）：归为超时类。它经 MCP 传来时常带着
 		// "join failed" 前缀，不先截住会落到 join failed 被说成协助码错误，把排查引向核对协助码。

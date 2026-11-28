@@ -142,6 +142,11 @@ func TestClassifyConnectError(t *testing.T) {
 		{fmt.Errorf("x: %w", proto.ErrBlocked), reasonBlocked},
 		// 对端回传的拒绝原因里即使带着这句话，也是对端拒绝，不是 relay 封禁。
 		{errors.New("handshake failed: 对端拒绝工具通道握手：访问受限，请联系管理员。"), reasonRejected},
+		// 服务暂停：经 MCP 传来时常带着 join failed / connect failed 前缀，必须先于
+		// refused / timeout / join failed 各分支截住，按「稍后重试」提示。
+		{client.ErrJoinUnavailable, reasonUnavailable},
+		{errors.New("join failed: " + client.ErrJoinUnavailable.Error()), reasonUnavailable},
+		{errors.New("connect failed: " + client.ErrJoinUnavailable.Error()), reasonUnavailable},
 	}
 	for _, c := range cases {
 		if got, _ := classifyConnectError(c.err); got != c.code {
