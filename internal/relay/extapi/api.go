@@ -44,6 +44,8 @@ type apiOptions struct {
 	// Blocklist 是黑名单查询与处置；nil = 黑名单关闭（能力列表不报，接口 404
 	// blocklist_disabled）。
 	Blocklist BlocklistBackend
+	// Joins 是暂停新 join；nil = 不提供（能力列表不报，接口不存在）。
+	Joins JoinsBackend
 	// Audit 写一条写操作审计；nil = writeAudit（ext_request，经 internal/logger）。
 	Audit func(auditRecord)
 }
@@ -75,6 +77,7 @@ func newAPI(opt apiOptions) *api {
 	a.handle(http.MethodGet, relayext.PathCertificates, a.handleCertificates)
 	a.caps = append(a.caps, relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates)
 	a.registerBlocklist()
+	a.registerJoins()
 	return a
 }
 
