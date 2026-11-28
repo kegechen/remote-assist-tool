@@ -24,7 +24,8 @@
         "addr": "198.51.100.20:50005",
         "connected_at": 1732770030
       },
-      "conn_mode": "",
+      "conn_mode": "p2p",
+      "p2p_since": 1732770050,
       "relay_bytes": {
         "up": 0,
         "down": 0,

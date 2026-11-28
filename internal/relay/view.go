@@ -96,8 +96,20 @@ func (sm *SessionManager) snapshotLocked() []SessionView {
 		if tb := session.traffic.load(); !tb.isZero() {
 			v.RelayBytes = tb.view()
 		}
-		if v.HelpOnline {
+		// P2P 租约优先：租约有效时，即使协助端到 relay 的连接已不在（relay 重启后协助端
+		// 不重连），快照仍显示 P2P。否则回落到按协助端连接判断的旧逻辑。
+		// sampledAt 是毫秒、p2pLeaseExp 是 Unix 秒：直接比较时租约分支永远不成立。
+		if session.p2pAlive && sampledAt/1000 <= session.p2pLeaseExp {
+			v.ConnMode = ConnModeP2P
+			v.P2PSince = session.p2pSince
+			// 当前这对连接上报过 p2p_connected 时以上报时刻为准：更早，且属于这一代连接。
+			// 只有租约、没有上报（relay 重启后）时路径未知——存活位不区分直连与 UDP 中继。
+			if session.activeP2PTS != nil {
+				v.P2PSince = *session.activeP2PTS
+			}
+		} else if v.HelpOnline {
 			v.ConnMode = ConnModeRelay
+			// 旧逻辑：activeP2PTS 在数据面就绪且未失效时非 nil
 			if session.activeP2PTS != nil {
 				v.ConnMode = ConnModeP2P
 				v.P2PSince = *session.activeP2PTS
@@ -151,21 +163,31 @@ func (sm *SessionManager) snapshotLocked() []SessionView {
 // （share 不在线，没有 share 信息）。调用方持有 sm.mu。
 func (sm *SessionManager) shareAwayLocked() []SessionView {
 	sampledAt := time.Now().UnixMilli()
+	nowSec := sampledAt / 1000
 	var views []SessionView
 	for _, session := range sm.sessions {
-		if session.Share != nil || session.closed || session.Help == nil {
+		if session.Share != nil || session.closed {
+			continue
+		}
+		// share 掉线前报过的 P2P 租约未过期：协助端不在 relay 上也算仍在用
+		// （relay 重启后两端都没回 relay、P2P 直连还通的会话不能丢）。
+		p2pLease := session.p2pAlive && nowSec <= session.p2pLeaseExp
+		if session.Help == nil && !p2pLease {
 			continue
 		}
 		v := SessionView{
-			SessionID:        session.ID,
-			Code:             session.Code,
-			HelpOnline:       session.pendingHelpID == "",
-			HelpReconnecting: session.pendingHelpID != "",
-			CreatedAt:        session.CreatedAt.Unix(),
-			ExpiresAt:        session.ExpiresAt.Unix(),
-			SampledAtMS:      sampledAt,
+			SessionID:   session.ID,
+			Code:        session.Code,
+			CreatedAt:   session.CreatedAt.Unix(),
+			ExpiresAt:   session.ExpiresAt.Unix(),
+			SampledAtMS: sampledAt,
+		}
+		if p2pLease {
+			v.ConnMode, v.P2PSince = ConnModeP2P, session.p2pSince
 		}
 		if help := session.Help; help != nil {
+			v.HelpOnline = session.pendingHelpID == ""
+			v.HelpReconnecting = session.pendingHelpID != ""
 			v.HelpVersion = help.Version
 			v.HelpHost = help.Host
 			if help.Conn != nil {
