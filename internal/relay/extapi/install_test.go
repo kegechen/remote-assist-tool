@@ -63,7 +63,7 @@ func TestInstallRejectsBadConfigWithoutTouchingServer(t *testing.T) {
 
 // TestInstallRegistersHostAndEnablesTrafficCounters Install 之后：relay 启动时打开扩展接口
 // （HTTP 服务起来、事件日志可读），并给会话分配中转流量计数器（会话快照的 relay_bytes 随
-// 转发增长）。
+// 转发增长）。relay 先把数据转给对端、再计数，对端收到数据时计数可能还没加上，所以要等。
 func TestInstallRegistersHostAndEnablesTrafficCounters(t *testing.T) {
 	srv := newTestServer(t, &relay.Config{ListenAddr: "127.0.0.1:0", CodeTTL: time.Hour, CodeLength: 10})
 	h, err := Install(srv, testHostConfig(t))
@@ -79,10 +79,10 @@ func TestInstallRegistersHostAndEnablesTrafficCounters(t *testing.T) {
 
 	share, help, _ := pairOverRelay(t, relayAddr)
 	relayTunnelData(t, help, share, []byte("hello"))
-	v := srv.SessionsSnapshot()
-	if len(v) != 1 || v[0].RelayBytes.Down == 0 {
-		t.Fatalf("会话快照 = %+v，help→share 的中转字节应已计入 relay_bytes.down", v)
-	}
+	waitFor(t, func() bool {
+		v := srv.SessionsSnapshot()
+		return len(v) == 1 && v[0].RelayBytes.Down > 0
+	}, "help→share 的中转字节应计入会话快照的 relay_bytes.down")
 }
 
 // startInstalledRelay 在 loopback 随机端口上启动 srv，返回监听地址与停止函数（等 relay 结束）。

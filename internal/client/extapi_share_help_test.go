@@ -211,9 +211,11 @@ func TestExtAPIWithoutStateDirWritesOnlyKeyFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("工具调用：%v", err)
 	}
-	if v := w.snapshot(ctx, sid); !v.HelpOnline || v.RelayBytes.Up == 0 || v.RelayBytes.Down == 0 {
-		t.Fatalf("工具调用后的会话快照 = %+v", v)
-	}
+	// relay 先转发、再计数：协助端收到响应时上行计数可能还没加上，所以要等。
+	waitUntil(t, 5*time.Second, "工具调用后会话快照里的两个方向的中转字节", func() bool {
+		v := w.snapshot(ctx, sid)
+		return v.HelpOnline && v.RelayBytes.Up > 0 && v.RelayBytes.Down > 0
+	})
 
 	teardownHelp(help)
 	stopShare()
