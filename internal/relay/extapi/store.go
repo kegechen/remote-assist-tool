@@ -1,0 +1,563 @@
+package extapi
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/remote-assist/tool/pkg/relayext"
+)
+
+// extDirName 是状态目录下事件存储子目录的名字。
+const extDirName = "ext-events"
+
+// run 是一段连续序号的存储位置：内存块或磁盘段。段块在前、内存块在后（事件只会从
+// 内存块的最旧端移进段）；run 之间是缺口。调用方持有 l.mu。
+type runKind uint8
+
+const (
+	runMem runKind = iota
+	runSeg
+)
+
+type run struct {
+	kind runKind
+	// runMem：连续的内存条目。
+	entries  []entry
+	memBytes int64
+	// runSeg：磁盘段（活动段或已封存的段）。
+	seg *segRun
+}
+
+func (r *run) firstSeq() uint64 {
+	if r.kind == runMem {
+		return r.entries[0].seq
+	}
+	return r.seg.first
+}
+
+func (r *run) lastSeq() uint64 {
+	if r.kind == runMem {
+		return r.entries[len(r.entries)-1].seq
+	}
+	return r.seg.last
+}
+
+// ctlMsg 是发给写入者 goroutine 的控制消息（封口、收尾、坏行记账、确认释放等，
+// 随后续提交接入）。
+type ctlMsg interface{ isCtl() }
+
+// handleCtl 处理一条控制消息；返回 true 表示写入者应退出。
+func (l *EventLog) handleCtl(c ctlMsg) bool {
+	_ = c
+	return false
+}
+
+// EventLog 是扩展接口的事件日志：生产端通道、写入者 goroutine、内存队列、磁盘段、
+// 元数据与读取确认的存储层。所有状态变更（追加、落盘、删段、写元数据）都由一个写入者
+// goroutine 串行执行；读者只在 l.mu 下拿只读视图。
+type EventLog struct {
+	cfg Config
+
+	// 封口：常规投递持读锁检查，关停收尾持写锁置位（封口之后的投递不进通道、按类
+	// 计入迟到丢弃）。随封口提交接入。
+	sinkMu sync.RWMutex
+	sealed bool
+
+	ch       chan intakeMsg // 常规投递；满了由投递方丢弃并按类计数
+	ctlCh    chan ctlMsg
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	doneCh   chan struct{}
+
+	mu         sync.Mutex // 保护以下状态：写入者写、读者读
+	runs       []run
+	drops      []dropInterval
+	head       uint64 // 本日志内已发出的最大序号（0 = 还没发过）
+	acked      uint64
+	nextSeq    uint64
+	reserved   uint64 // reserved_until：已持久化的预留上界（不含）
+	lastTsMs   int64
+	memBytes   int64
+	spillBytes int64
+	spillState string
+	logID      string
+
+	// 以下字段只在写入者 goroutine 里访问（Open 初始化期间还没有并发）。
+	disk           *diskState
+	degraded       bool
+	spillAt        time.Time // 上次落盘失败时刻（降级重试间隔的起点）
+	reserveBlocked bool      // 预留失败停发期（随元数据提交接入）
+	reserveAt      time.Time
+	reserveOn      bool // 磁盘日志的序号预留（随元数据提交接入）
+	clean          bool // 元数据 clean 标记：打开后 false，关停收尾置 true
+	metaAt         time.Time
+	metaWrites     int
+
+	wakeChs []chan struct{} // 挂起读者的唤醒通道，操作都在 l.mu 下
+
+	dropMu           sync.Mutex // 保护生产端丢弃与迟到丢弃计数（投递方与写入者并发）
+	prod             relayext.DropCounts
+	prodFrom, prodTo int64
+	late             relayext.DroppedData
+}
+
+// intakeMsg 是常规投递通道里的一条消息。
+type intakeMsg struct {
+	typ  string
+	data any
+}
+
+// diskState 是磁盘侧状态：事件目录与活动段。目录 0700（Windows 上继承数据目录的
+// 受保护 DACL）。可变字段只在写入者 goroutine 里访问。
+type diskState struct {
+	dir          string
+	active       *segFile // 活动段；nil = 本进程还没写过磁盘段
+	activeInRuns bool     // 活动段的读者视图是否已进 runs
+	spillOn      bool     // 落盘开启（SpillBytes > 0）
+	metaOK       bool     // 本进程还写元数据与段文件（启动写元数据失败后转 false）
+}
+
+// Open 打开事件日志。StateDir 为空时只用内存（不写任何文件，每次启动新 log_id）；
+// 非空时事件存储位于 <StateDir>/ext-events。磁盘上的任何问题都不致命：初始化失败
+// 退化为纯内存并记日志。BufferBytes 必须 >0（配置校验属于调用方的职责）。
+func Open(_ context.Context, cfg Config) (*EventLog, error) {
+	cfg = cfg.normalized()
+	if cfg.BufferBytes <= 0 {
+		return nil, errors.New("extapi: buffer size must be positive")
+	}
+	l := &EventLog{
+		cfg:        cfg,
+		ch:         make(chan intakeMsg, cfg.QueueDepth),
+		ctlCh:      make(chan ctlMsg, 16),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		nextSeq:    1,
+		spillState: relayext.SpillOK,
+		logID:      newLogID(),
+	}
+	if cfg.StateDir != "" {
+		l.initDisk()
+	}
+	go l.writer()
+	return l, nil
+}
+
+// initDisk 初始化磁盘侧：建事件目录（0700）。进程互斥与元数据恢复随启动流程提交接入。
+func (l *EventLog) initDisk() {
+	dir := filepath.Join(l.cfg.StateDir, extDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Printf("ext api: create event dir %s: %v (memory only)", dir, err)
+		l.disk = nil
+		l.spillState = relayext.SpillMetaError
+		return
+	}
+	l.disk = &diskState{dir: dir, spillOn: l.cfg.SpillBytes > 0, metaOK: true}
+}
+
+// writer 是写入者 goroutine：串行执行全部状态变更。
+func (l *EventLog) writer() {
+	defer close(l.doneCh)
+	for {
+		select {
+		case m := <-l.ch:
+			l.issue(m.typ, m.data)
+			l.drainIntake()
+		case c := <-l.ctlCh:
+			if l.handleCtl(c) {
+				return
+			}
+		case <-l.stopCh:
+			return
+		}
+	}
+}
+
+// drainIntake 排空常规投递通道并逐条发出；随后补发生产端丢弃、限频写元数据、唤醒
+// 等新事件的读者。
+func (l *EventLog) drainIntake() {
+	for {
+		select {
+		case m := <-l.ch:
+			l.issue(m.typ, m.data)
+		default:
+			l.afterBatch()
+			return
+		}
+	}
+}
+
+// afterBatch 每轮处理的收尾。
+func (l *EventLog) afterBatch() {
+	l.flushProducerDrops()
+	l.wakeReaders()
+}
+
+// issue 发出一条事件：预留序号、编码、入内存队列、执行内存上限。发不出（停发期）
+// 按生产端丢弃计数并返回 false。只在写入者 goroutine 里调用。
+func (l *EventLog) issue(typ string, data any) bool {
+	cls := classOfType(typ)
+	if !l.reserveFor(l.nextSeq) {
+		l.recordProducerDrop(cls)
+		return false
+	}
+	ts := l.now().UnixMilli()
+	seq := l.nextSeq
+	line, err := buildLine(seq, ts, l.cfg.BootID, typ, data)
+	if err != nil {
+		// relayext 的事件数据类型都可编码，到不了这里；防御性按生产端丢弃记账。
+		log.Printf("ext api: encode %s event: %v", typ, err)
+		l.recordProducerDrop(cls)
+		return false
+	}
+	l.mu.Lock()
+	l.appendMem(entry{seq: seq, ts: ts, cls: cls, line: line})
+	l.head = seq
+	l.nextSeq = seq + 1
+	l.lastTsMs = ts
+	l.enforceBuffer()
+	l.mu.Unlock()
+	return true
+}
+
+// reserveFor 确保可以发出 seq。序号块预留随元数据提交接入；当前直接放行。
+func (l *EventLog) reserveFor(seq uint64) bool {
+	_ = seq
+	return true
+}
+
+// appendMem 把已编号事件追加到内存队列尾部（与尾块连续则并入，否则新开一块）。
+// 调用方持有 l.mu。
+func (l *EventLog) appendMem(e entry) {
+	n := int64(len(e.line))
+	if k := len(l.runs); k > 0 && l.runs[k-1].kind == runMem {
+		tail := &l.runs[k-1]
+		tail.entries = append(tail.entries, e)
+		tail.memBytes += n
+	} else {
+		l.runs = append(l.runs, run{kind: runMem, entries: []entry{e}, memBytes: n})
+	}
+	l.memBytes += n
+}
+
+// enforceBuffer 内存队列超过上限时：落盘可用就把最旧的一批移进段文件；否则丢最旧并
+// 记丢弃区间（条数精确、partial=false）。调用方持有 l.mu。
+func (l *EventLog) enforceBuffer() {
+	for l.memBytes > l.cfg.BufferBytes {
+		idx := -1
+		for i := range l.runs {
+			if l.runs[i].kind == runMem {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return // 全在磁盘段里：没有可处理的内存事件（防御）
+		}
+		if !l.spillOldestRun(idx) {
+			l.dropMemRun(idx)
+		}
+	}
+}
+
+// canSpill 报告当前是否能把事件移进磁盘段：落盘开启、磁盘侧可用且不在降级状态。
+// 调用方持有 l.mu。
+func (l *EventLog) canSpill() bool {
+	return l.disk != nil && l.disk.spillOn && l.disk.metaOK && !l.degraded
+}
+
+// spillOldestRun 把最旧内存块的开头若干条移进磁盘段，直到内存回到上限以内或移空。
+// 落盘不可用返回 false，由调用方丢最旧。写盘前先把整批取出：写盘过程中段块会插进
+// runs（元素整体移位），不能用指向 runs 元素的指针跨越它。调用方持有 l.mu。
+func (l *EventLog) spillOldestRun(idx int) bool {
+	if !l.canSpill() {
+		return false
+	}
+	src := l.runs[idx]
+	budget := l.memBytes - l.cfg.BufferBytes
+	k := 0
+	for k < len(src.entries) && (budget > 0 || k == 0) {
+		budget -= int64(len(src.entries[k].line))
+		k++
+	}
+	batch := append([]entry(nil), src.entries[:k]...)
+	moved := 0
+	movedBytes := int64(0)
+	for _, e := range batch {
+		if err := l.appendToDisk(e); err != nil {
+			break
+		}
+		moved++
+		movedBytes += int64(len(e.line))
+		l.memBytes -= int64(len(e.line))
+	}
+	if moved == 0 {
+		return false
+	}
+	// 回到 runs：按首序号找到刚才那块（写盘插段可能让它移位），剪掉已移走的前缀。
+	for i := range l.runs {
+		r := &l.runs[i]
+		if r.kind == runMem && len(r.entries) > 0 && r.entries[0].seq == batch[0].seq {
+			rest := copy(r.entries, r.entries[moved:])
+			r.entries = r.entries[:rest]
+			r.memBytes -= movedBytes
+			if len(r.entries) == 0 {
+				l.runs = append(l.runs[:i], l.runs[i+1:]...)
+			}
+			break
+		}
+	}
+	return true
+}
+
+// dropMemRun 把最旧内存块开头的若干条丢掉并记丢弃区间（条数精确、partial=false），
+// 直到内存回到上限以内或该块丢空。调用方持有 l.mu。
+func (l *EventLog) dropMemRun(idx int) {
+	r := &l.runs[idx]
+	d := dropInterval{From: r.entries[0].seq}
+	i := 0
+	for i < len(r.entries) && l.memBytes > l.cfg.BufferBytes {
+		e := r.entries[i]
+		d.To = e.seq
+		e.cls.add(&d.Counts)
+		if d.FromTsMs == 0 {
+			d.FromTsMs = e.ts
+		}
+		d.ToTsMs = e.ts
+		l.memBytes -= int64(len(e.line))
+		i++
+	}
+	rest := copy(r.entries, r.entries[i:])
+	r.entries = r.entries[:rest]
+	if len(r.entries) == 0 {
+		l.runs = append(l.runs[:idx], l.runs[idx+1:]...)
+	}
+	l.addDrop(d)
+}
+
+// appendToDisk 把一条已编号事件写进活动段（超过单段上限先轮换；写失败截回完整记录
+// 并进入落盘降级）。调用方持有 l.mu。
+func (l *EventLog) appendToDisk(e entry) error {
+	if l.degraded {
+		if l.now().Sub(l.spillAt) < l.cfg.SpillRetry {
+			return errDegraded
+		}
+		// 到重试点：清降级标记重试一次；再失败会重新进入降级。
+		l.degraded = false
+		l.spillState = relayext.SpillOK
+		log.Printf("ext api: retrying event spill after previous failure")
+	}
+	d := l.disk
+	if d.active != nil && d.active.run.size+int64(len(e.line)) > l.cfg.SegmentMax {
+		if err := l.rotateSegment(); err != nil {
+			return err
+		}
+	}
+	if d.active == nil {
+		sf, err := openSegment(d.dir, e.seq)
+		if err != nil {
+			l.degradeDisk(err)
+			return err
+		}
+		d.active = sf
+		d.activeInRuns = false
+	}
+	n, err := d.active.append(e)
+	if err != nil {
+		_ = d.active.rollback()
+		l.degradeDisk(err)
+		return err
+	}
+	if d.activeInRuns {
+		l.spillBytes += n
+	} else {
+		l.insertSegRun(d.active.run)
+		d.activeInRuns = true
+	}
+	return nil
+}
+
+// insertSegRun 把一个段的读者视图插到段块与内存块的边界上（保持段在前）。调用方持有 l.mu。
+func (l *EventLog) insertSegRun(sr *segRun) {
+	i := 0
+	for i < len(l.runs) && l.runs[i].kind == runSeg {
+		i++
+	}
+	l.runs = append(l.runs, run{})
+	copy(l.runs[i+1:], l.runs[i:])
+	l.runs[i] = run{kind: runSeg, seg: sr}
+	l.spillBytes += sr.size
+}
+
+// rotateSegment 封存当前活动段（fsync 并关闭），之后的写盘从新段开始。调用方持有 l.mu。
+func (l *EventLog) rotateSegment() error {
+	d := l.disk
+	if d.active == nil {
+		return nil
+	}
+	if err := d.active.sync(); err != nil {
+		l.degradeDisk(err)
+		return err
+	}
+	if err := d.active.close(); err != nil {
+		l.degradeDisk(err)
+		return err
+	}
+	d.active = nil
+	d.activeInRuns = false
+	return nil
+}
+
+// degradeDisk 进入落盘降级：活动段截回最后一条完整记录，之后按只用内存处理（丢最旧
+// + 记丢弃区间），按 cfg.SpillRetry 间隔重试落盘。调用方持有 l.mu。
+func (l *EventLog) degradeDisk(cause error) {
+	if d := l.disk; d != nil && d.active != nil {
+		if err := d.active.rollback(); err != nil {
+			log.Printf("ext api: truncate segment after write failure: %v", err)
+		}
+	}
+	l.degraded = true
+	l.spillAt = l.now()
+	l.spillState = relayext.SpillDegraded
+	log.Printf("ext api: event spill failed, memory only for now: %v", cause)
+}
+
+// flushProducerDrops 生产端丢弃计数非零时补发一条 dropped（它自己拿序号）并清零计数。
+// 由写入者在能写入时调用（每轮处理收尾、封口收尾）。调用方不在 l.mu 下。
+func (l *EventLog) flushProducerDrops() bool {
+	l.dropMu.Lock()
+	if l.prod == (relayext.DropCounts{}) {
+		l.dropMu.Unlock()
+		return false
+	}
+	data := relayext.DroppedData{Counts: l.prod, FromTsMs: l.prodFrom, ToTsMs: l.prodTo}
+	l.prod = relayext.DropCounts{}
+	l.prodFrom, l.prodTo = 0, 0
+	l.dropMu.Unlock()
+	return l.issue(relayext.EventDropped, data)
+}
+
+// recordProducerDrop 记一次生产端丢弃（事件从未拿到序号）：按类计数并记首尾时刻。
+func (l *EventLog) recordProducerDrop(cls eventClass) {
+	if cls == classNone {
+		return
+	}
+	l.dropMu.Lock()
+	cls.add(&l.prod)
+	ts := l.now().UnixMilli()
+	if l.prodFrom == 0 || ts < l.prodFrom {
+		l.prodFrom = ts
+	}
+	if ts > l.prodTo {
+		l.prodTo = ts
+	}
+	l.dropMu.Unlock()
+}
+
+// recordLateDrop 记一次迟到丢弃（封口之后才到达的投递，不占序号）。
+func (l *EventLog) recordLateDrop(cls eventClass) {
+	if cls == classNone {
+		return
+	}
+	l.dropMu.Lock()
+	cls.add(&l.late.Counts)
+	ts := l.now().UnixMilli()
+	if l.late.FromTsMs == 0 || ts < l.late.FromTsMs {
+		l.late.FromTsMs = ts
+	}
+	if ts > l.late.ToTsMs {
+		l.late.ToTsMs = ts
+	}
+	l.dropMu.Unlock()
+}
+
+// firstRetained 返回仍保留的最小序号（没有保留事件时为 head+1；还没发过事件时为 1）。
+// 调用方持有 l.mu。
+func (l *EventLog) firstRetained() uint64 {
+	if len(l.runs) > 0 {
+		return l.runs[0].firstSeq()
+	}
+	if l.head == 0 {
+		return 1
+	}
+	return l.head + 1
+}
+
+// waitCh 返回一个在下一次唤醒时关闭的通道（长轮询挂起用）。调用方持有 l.mu。
+func (l *EventLog) waitCh() <-chan struct{} {
+	ch := make(chan struct{})
+	l.wakeChs = append(l.wakeChs, ch)
+	return ch
+}
+
+// wakeReaders 唤醒所有挂起的读者。调用方持有 l.mu。
+func (l *EventLog) wakeReaders() {
+	if len(l.wakeChs) == 0 {
+		return
+	}
+	for _, ch := range l.wakeChs {
+		close(ch)
+	}
+	l.wakeChs = nil
+}
+
+// now 返回当前墙钟（可注入）。
+func (l *EventLog) now() time.Time { return l.cfg.Clock() }
+
+// Info 返回事件日志的当前状态（GET /v1/info 的 events 字段数据面）。
+func (l *EventLog) Info() relayext.EventLogInfo {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	info := relayext.EventLogInfo{
+		LogID:      l.logID,
+		First:      l.firstRetained(),
+		Head:       l.head,
+		Acked:      l.acked,
+		MemBytes:   l.memBytes,
+		SpillBytes: l.spillBytes,
+		SpillState: l.spillState,
+	}
+	l.dropMu.Lock()
+	info.Dropped = l.prod
+	info.LateDrops = l.late
+	l.dropMu.Unlock()
+	return info
+}
+
+// LogID 返回当前事件日志的标识。
+func (l *EventLog) LogID() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.logID
+}
+
+// Close 停止写入者并释放磁盘资源（进程锁）。正常关停应走收尾接口（排空落盘并写
+// clean=true）；Close 供测试与非常规退出使用，不保证内存里的事件落盘。
+func (l *EventLog) Close() {
+	l.stopOnce.Do(func() { close(l.stopCh) })
+	<-l.doneCh
+	l.releaseDisk()
+}
+
+// releaseDisk 释放磁盘资源：关活动段句柄。只在写入者退出后调用。
+func (l *EventLog) releaseDisk() {
+	if d := l.disk; d != nil && d.active != nil {
+		_ = d.active.close()
+		d.active = nil
+	}
+}
+
+// newLogID 生成新事件日志的标识：16 字节随机数的小写十六进制。
+func newLogID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("extapi: crypto/rand failed: " + err.Error())
+	}
+	return hex.EncodeToString(b[:])
+}
