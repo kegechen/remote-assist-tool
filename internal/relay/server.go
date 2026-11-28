@@ -394,6 +394,10 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 			log.Printf("Warning: failed to start STUN server: %v", err)
 		} else {
 			log.Printf("STUN server listening on %s", s.stunServer.LocalAddr())
+			// 只在开启了计数时接入：没开启时 STUN 服务器完全不走计数分支。
+			if s.sessions.trafficCountersEnabled() {
+				s.stunServer.SetRelayTrafficResolver(s.udpRelaySink)
+			}
 			defer s.stunServer.Close()
 		}
 	}

@@ -73,9 +73,20 @@ func parseRelayHeader(data []byte) (sessionID string, payload []byte, ok bool) {
 	return string(data[2 : 2+sidLen]), data[2+sidLen:], true
 }
 
+// RelayTrafficResolver 由 relay 层注入，用于按会话计中转流量：为新登记（或换了端口）的一端
+// 判定它在会话里的角色并返回计数入口。otherRole 是另一端已判定的角色（0 = 未知），供两端
+// 在同一出口 IP 后面、无法按 IP 区分时参考。每端只在登记时调用一次，之后每包只调用返回的
+// 闭包；返回 nil 的 sink 表示这个会话不计数，该端之后的包不再有任何计数动作。
+//
+// resolver 在持有 relayMu 时被调用，其内部可以读 relay 层的会话表（加锁顺序固定为
+// relayMu -> 会话管理器读锁，与准入校验一致），但不得回调 STUNServer 的任何方法。
+type RelayTrafficResolver func(sessionID string, from *net.UDPAddr, otherRole int8) (sink func(n int), role int8)
+
 // relaySession tracks two peers for UDP relay forwarding
 type relaySession struct {
 	peers       [2]*net.UDPAddr
+	sinks       [2]func(int) // 每端的流量计数入口（没有注入 resolver 或不计数时为 nil）
+	roles       [2]int8
 	count       int
 	lastSeen    time.Time
 	creatorIP   string
@@ -111,6 +122,29 @@ type STUNServer struct {
 	udpLimiterPerIP  *ratelimit.KeyedLimiter
 	udpLimiterGlobal *ratelimit.Bucket
 	limits           Limits
+	// trafficResolver 中转流量计数入口，可在运行中注入（原子读写，只在登记新端时读取）。
+	trafficResolver atomic.Pointer[RelayTrafficResolver]
+}
+
+// SetRelayTrafficResolver 注入中转流量计数；nil 表示不计数。只影响之后登记（或换端口）的端点。
+func (s *STUNServer) SetRelayTrafficResolver(fn RelayTrafficResolver) {
+	if fn == nil {
+		s.trafficResolver.Store(nil)
+		return
+	}
+	s.trafficResolver.Store(&fn)
+}
+
+// resolveTrafficLocked 为第 idx 端判定计数入口。调用方须持 relayMu。只在登记新端或端点换端口
+// 时调用，不在每包路径上。
+func (s *STUNServer) resolveTrafficLocked(sessionID string, session *relaySession, idx int) {
+	fn := s.trafficResolver.Load()
+	if fn == nil {
+		return
+	}
+	sink, role := (*fn)(sessionID, session.peers[idx], session.roles[1-idx])
+	session.sinks[idx] = sink
+	session.roles[idx] = role
 }
 
 // logSampledInvalidPacket 采样记录被丢弃的无效 relay 数据报，避免攻击者逐包刷日志。
@@ -411,6 +445,7 @@ func (s *STUNServer) handleRelayPacket(data []byte, fromAddr *net.UDPAddr) {
 				if session.peers[i].IP.Equal(fromAddr.IP) {
 					peerIdx = i
 					session.peers[i] = fromAddr // update port
+					s.resolveTrafficLocked(sessionID, session, i)
 					break
 				}
 			}
@@ -422,6 +457,7 @@ func (s *STUNServer) handleRelayPacket(data []byte, fromAddr *net.UDPAddr) {
 			peerIdx = session.count
 			session.peers[peerIdx] = fromAddr
 			session.count++
+			s.resolveTrafficLocked(sessionID, session, peerIdx)
 			log.Printf("UDP relay: peer %d registered for session %.30s...: %v", peerIdx+1, sessionID, fromAddr)
 		}
 	}
@@ -446,10 +482,14 @@ func (s *STUNServer) handleRelayPacket(data []byte, fromAddr *net.UDPAddr) {
 		}
 	}
 	session.lastSeen = time.Now()
+	sink := session.sinks[peerIdx]
 	s.relayMu.Unlock()
 
 	if targetAddr != nil {
 		s.conn.WriteToUDP(payload, targetAddr)
+		if sink != nil {
+			sink(len(payload))
+		}
 	}
 }
 

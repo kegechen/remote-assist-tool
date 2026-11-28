@@ -1,6 +1,9 @@
 package relay
 
-import "sync/atomic"
+import (
+	"net"
+	"sync/atomic"
+)
 
 // 每会话中转流量计数。
 //
@@ -79,6 +82,13 @@ func (sm *SessionManager) EnableTrafficCounters() {
 	sm.mu.Unlock()
 }
 
+// trafficCountersEnabled 报告是否已开启计数。
+func (sm *SessionManager) trafficCountersEnabled() bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.countTraffic
+}
+
 // EnableTrafficCounters 见 SessionManager.EnableTrafficCounters。
 func (s *Server) EnableTrafficCounters() {
 	s.sessions.EnableTrafficCounters()
@@ -100,4 +110,80 @@ func (sm *SessionManager) findPeerTraffic(clientID string) (*ClientConn, *traffi
 		return session.Share, session.traffic, false
 	}
 	return nil, nil, false
+}
+
+// UDP 中转里一端在会话中的角色（见 udpRelaySink）。
+const (
+	roleUnknown int8 = 0
+	roleShare   int8 = 1
+	roleHelp    int8 = 2
+)
+
+// udpRelaySink 为 UDP 中转里新登记（或换了端口）的一端判定角色，并返回这一端的计数入口。
+// 只在登记 / 换端口时调用一次，之后每包只调用返回的闭包：闭包内只有一次原子加，不加锁、
+// 不分配内存。
+//
+// 判定顺序：地址（IP+端口）精确匹配 → 仅 IP 匹配。两端在同一出口 IP 后面时 IP 无法区分，
+// 按另一端已判定的角色（otherRole）取相反方向；另一端也未知时记为 share（这种组合几乎总会
+// 走 P2P 直连，几乎不会有 UDP 中转流量）。
+//
+// 没有开启计数（会话没有计数器）、会话不存在或已关闭、来源为空时返回 nil sink，STUN 服务器
+// 对这一端之后的包完全不走计数分支。
+func (s *Server) udpRelaySink(sessionID string, from *net.UDPAddr, otherRole int8) (func(int), int8) {
+	if from == nil {
+		return nil, roleUnknown
+	}
+	s.sessions.mu.RLock()
+	session := s.sessions.sessions[sessionID]
+	if session == nil || session.closed || session.traffic == nil {
+		s.sessions.mu.RUnlock()
+		return nil, roleUnknown
+	}
+	shareAddrs := []string{session.SharePublicAddr, session.SharePrivateAddr}
+	helpAddrs := []string{session.HelpPublicAddr, session.HelpPrivateAddr}
+	if session.Share != nil && session.Share.Conn != nil {
+		shareAddrs = append(shareAddrs, session.Share.Conn.RemoteAddr())
+	}
+	if session.Help != nil && session.Help.Conn != nil {
+		helpAddrs = append(helpAddrs, session.Help.Conn.RemoteAddr())
+	}
+	ctr := session.traffic
+	s.sessions.mu.RUnlock()
+
+	exact := from.String()
+	matches := func(addrs []string) (exactHit, ipHit bool) {
+		for _, a := range addrs {
+			if a == "" {
+				continue
+			}
+			if a == exact {
+				exactHit = true
+			}
+			if hostMatchesIP(a, from.IP) {
+				ipHit = true
+			}
+		}
+		return
+	}
+	shareExact, shareIP := matches(shareAddrs)
+	helpExact, helpIP := matches(helpAddrs)
+	opposite := roleShare
+	if otherRole == roleShare {
+		opposite = roleHelp
+	}
+	var role int8
+	switch {
+	case shareExact && !helpExact:
+		role = roleShare
+	case helpExact && !shareExact:
+		role = roleHelp
+	case shareIP && !helpIP:
+		role = roleShare
+	case helpIP && !shareIP:
+		role = roleHelp
+	default:
+		role = opposite
+	}
+	fromShare := role == roleShare
+	return func(n int) { ctr.addUDP(fromShare, n) }, role
 }
