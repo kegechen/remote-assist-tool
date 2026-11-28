@@ -48,15 +48,8 @@ func (r *run) lastSeq() uint64 {
 	return r.seg.last
 }
 
-// ctlMsg 是发给写入者 goroutine 的控制消息（封口、收尾、坏行记账、确认释放等，
-// 随后续提交接入）。
+// ctlMsg 是发给写入者 goroutine 的控制消息（封口等，随提交接入）。
 type ctlMsg interface{ isCtl() }
-
-// handleCtl 处理一条控制消息；返回 true 表示写入者应退出。
-func (l *EventLog) handleCtl(c ctlMsg) bool {
-	_ = c
-	return false
-}
 
 // EventLog 是扩展接口的事件日志：生产端通道、写入者 goroutine、内存队列、磁盘段、
 // 元数据与读取确认的存储层。所有状态变更（追加、落盘、删段、写元数据）都由一个写入者
@@ -184,12 +177,18 @@ func (l *EventLog) writer() {
 // drainIntake 排空常规投递通道并逐条发出；随后补发生产端丢弃、限频写元数据、唤醒
 // 等新事件的读者。
 func (l *EventLog) drainIntake() {
+	l.drainQueued()
+	l.afterBatch()
+}
+
+// drainQueued 只排空常规投递通道并逐条发出，不做每轮收尾（封口第 2 步用：丢弃计数
+// 的补发必须排在最终事件之后）。只在写入者 goroutine 里调用。
+func (l *EventLog) drainQueued() {
 	for {
 		select {
 		case m := <-l.ch:
 			l.issue(m.typ, m.data)
 		default:
-			l.afterBatch()
 			return
 		}
 	}
