@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/remote-assist/tool/internal/relay"
+	"github.com/remote-assist/tool/internal/relay/extapi"
 	"github.com/remote-assist/tool/internal/update"
 	"github.com/remote-assist/tool/pkg/relayext"
 )
@@ -71,6 +72,14 @@ type windowsServiceConfig struct {
 	DirectoryURL string `json:"directory_url,omitempty"`
 	// DirectoryRefresh 拉取节点列表的间隔（如 "5m"，不小于 1m），对应 --directory-refresh；空串用 relay 默认值。
 	DirectoryRefresh string `json:"directory_refresh,omitempty"`
+	// 扩展接口，对应 --ext-listen / --ext-key-file / --ext-buffer-mb / --ext-spill-mb：ext_listen 非空才
+	// 开启，其余字段只在开启时转成参数。全部 omitempty，默认值函数一个都不预填：没开扩展接口的配置
+	// 重写后不出现任何 ext_* 字段，旧版 relay（严格解析）仍能读。两个上限用 *int 区分「没写」（nil，
+	// 生成命令行时补默认值）与「写了」（原样保留，含 0 = 不落盘），重写配置不会把 0 变回默认值。
+	ExtListen   string `json:"ext_listen,omitempty"`
+	ExtKeyFile  string `json:"ext_key_file,omitempty"`
+	ExtBufferMB *int   `json:"ext_buffer_mb,omitempty"`
+	ExtSpillMB  *int   `json:"ext_spill_mb,omitempty"`
 }
 
 func defaultWindowsServicePaths() (windowsServicePaths, error) {
@@ -209,6 +218,9 @@ func (cfg windowsServiceConfig) validate() error {
 	}); err != nil {
 		return fmt.Errorf("directory_url: %w", err)
 	}
+	if err := cfg.validateExt(); err != nil {
+		return err
+	}
 	paths := map[string]string{
 		"cert":             cfg.CertFile,
 		"key":              cfg.KeyFile,
@@ -218,6 +230,7 @@ func (cfg windowsServiceConfig) validate() error {
 		"state_dir":        cfg.StateDir,
 		"update_info_file": cfg.UpdateInfoFile,
 		"blocklist_db":     cfg.BlocklistDB,
+		"ext_key_file":     cfg.ExtKeyFile,
 	}
 	for name, path := range paths {
 		if path != "" && !filepath.IsAbs(path) {
@@ -225,6 +238,35 @@ func (cfg windowsServiceConfig) validate() error {
 		}
 	}
 	return nil
+}
+
+// validateExt 与 relay 的 --ext-* 校验一致：监听地址格式错、端口不在 1–65535、上限越界是配置
+// 错误；主机不是 loopback IP 字面量不算错误（relay 运行时不开启扩展接口、记日志）。
+func (cfg windowsServiceConfig) validateExt() error {
+	if cfg.ExtListen != "" {
+		if err := extapi.CheckListen(cfg.ExtListen); err != nil && !errors.Is(err, extapi.ErrListenNotLoopback) {
+			return fmt.Errorf("ext_listen: %w", err)
+		}
+	}
+	if cfg.ExtBufferMB != nil {
+		if err := extapi.CheckBufferMB(*cfg.ExtBufferMB); err != nil {
+			return fmt.Errorf("ext_buffer_mb: %w", err)
+		}
+	}
+	if cfg.ExtSpillMB != nil {
+		if err := extapi.CheckSpillMB(*cfg.ExtSpillMB); err != nil {
+			return fmt.Errorf("ext_spill_mb: %w", err)
+		}
+	}
+	return nil
+}
+
+// intOr 返回 *p，p 为 nil 时返回 def。
+func intOr(p *int, def int) int {
+	if p == nil {
+		return def
+	}
+	return *p
 }
 
 func (cfg windowsServiceConfig) relayArgs() []string {
@@ -285,6 +327,14 @@ func (cfg windowsServiceConfig) relayArgs() []string {
 	}
 	if cfg.DirectoryRefresh != "" {
 		args = append(args, "--directory-refresh", cfg.DirectoryRefresh)
+	}
+	if cfg.ExtListen != "" {
+		args = append(args, "--ext-listen", cfg.ExtListen,
+			"--ext-buffer-mb", strconv.Itoa(intOr(cfg.ExtBufferMB, extapi.DefaultBufferMB)),
+			"--ext-spill-mb", strconv.Itoa(intOr(cfg.ExtSpillMB, extapi.DefaultSpillMB)))
+		if cfg.ExtKeyFile != "" {
+			args = append(args, "--ext-key-file", cfg.ExtKeyFile)
+		}
 	}
 	return args
 }
