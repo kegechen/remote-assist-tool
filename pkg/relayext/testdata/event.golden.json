@@ -1,0 +1,10 @@
+{
+  "full": {
+    "seq": 1203,
+    "ts_ms": 1732770000500,
+    "boot": "0123456789abcdef0123456789abcdef",
+    "type": "conn",
+    "data": {"ip": "192.0.2.10", "outcome": "rejected", "detail": "blocked"}
+  },
+  "zero": {"seq": 0, "ts_ms": 0, "boot": "", "type": "", "data": null}
+}

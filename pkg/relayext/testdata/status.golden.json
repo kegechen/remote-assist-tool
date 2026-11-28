@@ -1,0 +1,4 @@
+{
+  "full": {"ts_ms": 1732770060000, "conns": 12, "sessions": 5, "goroutines": 180, "go_heap": 52428800, "rss": 104857600, "uptime_s": 3600, "joins_paused": true},
+  "zero": {"ts_ms": 0, "conns": 0, "sessions": 0, "goroutines": 0, "go_heap": 0, "uptime_s": 0, "joins_paused": false}
+}

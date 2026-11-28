@@ -1,0 +1,42 @@
+{
+  "full": {
+    "api": 1,
+    "relay_version": "v1.3.1-196-gabcdef0",
+    "boot_id": "0123456789abcdef0123456789abcdef",
+    "started_at_ms": 1732770000000,
+    "capabilities": ["status", "sessions", "certificates", "blocklist", "blocklist.manage", "joins.pause", "events"],
+    "listen": {"tcp": ":8443", "tls": true, "quic": ":8443", "stun": ":3478", "plain": true},
+    "node_mode": true,
+    "events": {
+      "log_id": "9f2c4e6a8b0d1f3e5a7c9e1b3d5f7a9c",
+      "first": 57,
+      "head": 1203,
+      "acked": 1190,
+      "mem_bytes": 120000,
+      "spill_bytes": 4096,
+      "spill_state": "degraded",
+      "dropped": {"session": 1, "conn": 2, "traffic": 3},
+      "late_drops": {"counts": {"session": 4, "conn": 5, "traffic": 6}, "from_ts_ms": 1732770001000, "to_ts_ms": 1732770002000}
+    }
+  },
+  "zero": {
+    "api": 0,
+    "relay_version": "",
+    "boot_id": "",
+    "started_at_ms": 0,
+    "capabilities": null,
+    "listen": {"tcp": "", "tls": false, "quic": "", "stun": "", "plain": false},
+    "node_mode": false,
+    "events": {
+      "log_id": "",
+      "first": 0,
+      "head": 0,
+      "acked": 0,
+      "mem_bytes": 0,
+      "spill_bytes": 0,
+      "spill_state": "",
+      "dropped": {"session": 0, "conn": 0, "traffic": 0},
+      "late_drops": {"counts": {"session": 0, "conn": 0, "traffic": 0}, "from_ts_ms": 0, "to_ts_ms": 0}
+    }
+  }
+}

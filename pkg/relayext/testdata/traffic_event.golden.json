@@ -1,0 +1,12 @@
+{
+  "full": {
+    "minute": 1732770000,
+    "total": {"tcp_up": 10, "tcp_down": 20, "udp_up": 30, "udp_down": 40},
+    "sessions": [{"session_id": "s-1", "bytes": {"tcp_up": 1, "tcp_down": 2, "udp_up": 3, "udp_down": 4}}]
+  },
+  "zero": {
+    "minute": 0,
+    "total": {"tcp_up": 0, "tcp_down": 0, "udp_up": 0, "udp_down": 0},
+    "sessions": null
+  }
+}

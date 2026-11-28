@@ -1,0 +1,4 @@
+{
+  "full": {"ip": "192.0.2.10", "outcome": "rejected", "detail": "device_blocked"},
+  "zero": {"ip": "", "outcome": "", "detail": ""}
+}

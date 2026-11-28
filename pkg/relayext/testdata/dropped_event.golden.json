@@ -1,0 +1,4 @@
+{
+  "full": {"counts": {"session": 1, "conn": 2, "traffic": 3}, "from_ts_ms": 1732770001000, "to_ts_ms": 1732770002000},
+  "zero": {"counts": {"session": 0, "conn": 0, "traffic": 0}, "from_ts_ms": 0, "to_ts_ms": 0}
+}

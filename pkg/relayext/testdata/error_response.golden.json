@@ -1,0 +1,4 @@
+{
+  "full": {"error": "blocklist disabled", "code": "blocklist_disabled"},
+  "zero": {"error": "", "code": ""}
+}

@@ -1,0 +1,4 @@
+{
+  "full": {"ok": true, "warning": "already banned", "entry": {"ip": "192.0.2.10", "status": "banned"}},
+  "zero": {"ok": false}
+}

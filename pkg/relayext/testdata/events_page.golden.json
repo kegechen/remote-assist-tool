@@ -1,0 +1,20 @@
+{
+  "full": {
+    "log_id": "9f2c4e6a8b0d1f3e5a7c9e1b3d5f7a9c",
+    "boot_id": "0123456789abcdef0123456789abcdef",
+    "first": 57,
+    "head": 1203,
+    "events": [
+      {"seq": 58, "ts_ms": 1732770000500, "boot": "0123456789abcdef0123456789abcdef", "type": "relay_stopping", "data": {"at_ms": 1732770000500}}
+    ],
+    "gap": {
+      "from": 50,
+      "to": 56,
+      "counts": {"session": 1, "conn": 2, "traffic": 3},
+      "from_ts_ms": 1732770001000,
+      "to_ts_ms": 1732770002000,
+      "partial": true
+    }
+  },
+  "zero": {"log_id": "", "boot_id": "", "first": 0, "head": 0, "events": null, "gap": null}
+}

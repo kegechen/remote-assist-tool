@@ -1,0 +1,24 @@
+{
+  "full": {
+    "ip": "192.0.2.10",
+    "duration_seconds": 3600,
+    "permanent": true,
+    "note": "manual",
+    "also_allow": true,
+    "allow_duration_seconds": 600,
+    "allow_permanent": true,
+    "unban": true,
+    "actor": "admin"
+  },
+  "zero": {
+    "ip": "",
+    "duration_seconds": 0,
+    "permanent": false,
+    "note": "",
+    "also_allow": false,
+    "allow_duration_seconds": 0,
+    "allow_permanent": false,
+    "unban": false,
+    "actor": ""
+  }
+}

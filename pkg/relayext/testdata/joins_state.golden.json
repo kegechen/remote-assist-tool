@@ -1,0 +1,4 @@
+{
+  "full": {"paused": true, "message": "maintenance, retry later", "remaining_sec": 170, "max_gen": 1732770000000},
+  "zero": {"paused": false, "message": "", "remaining_sec": 0, "max_gen": 0}
+}

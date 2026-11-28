@@ -1,0 +1,65 @@
+{
+  "full": {
+    "kind": "activated",
+    "session": {
+      "session_id": "s-1",
+      "code_fp": "a1b2c3d4",
+      "created_ts": 1732770000,
+      "closed_ts": 1732773600,
+      "close_reason": "expired",
+      "share_conn_id": "c-share",
+      "help_conn_id": "c-help",
+      "revision": 7,
+      "share_ip": "192.0.2.10",
+      "share_client_id": "client-1",
+      "share_host": "share-host",
+      "share_version": "v1.3.1",
+      "share_nat": "full_cone",
+      "help_ip": "198.51.100.20",
+      "help_host": "help-host",
+      "help_version": "v1.3.1",
+      "help_nat": "symmetric",
+      "share_stun": "stun.example.test:3478",
+      "help_stun": "stun.example.test:3479",
+      "join_count": 2,
+      "bytes": {"tcp_up": 1, "tcp_down": 2, "udp_up": 3, "udp_down": 4}
+    },
+    "span": {
+      "session_id": "s-1",
+      "active_ts": 1732770100,
+      "deactive_ts": 1732770200,
+      "deactive_reason": "help_gone",
+      "p2p_ts": 1732770150,
+      "p2p_path": "direct",
+      "share_conn_id": "c-share",
+      "help_conn_id": "c-help"
+    }
+  },
+  "zero": {
+    "kind": "",
+    "session": {
+      "session_id": "",
+      "code_fp": "",
+      "created_ts": 0,
+      "closed_ts": null,
+      "close_reason": "",
+      "share_conn_id": "",
+      "help_conn_id": "",
+      "revision": 0,
+      "share_ip": "",
+      "share_client_id": "",
+      "share_host": "",
+      "share_version": "",
+      "share_nat": "",
+      "help_ip": "",
+      "help_host": "",
+      "help_version": "",
+      "help_nat": "",
+      "share_stun": "",
+      "help_stun": "",
+      "join_count": 0,
+      "bytes": null
+    },
+    "span": null
+  }
+}
