@@ -152,14 +152,14 @@ type Status struct {
 // JoinsState 是 GET /v1/joins 的响应。
 type JoinsState struct {
 	Paused       bool   `json:"paused"`
-	Message      string `json:"message"`       // 暂停时给客户端看的文案
+	Message      string `json:"message"`       // 暂停备注（调用方留的说明）；只进日志与查询接口，不发给客户端
 	RemainingSec int    `json:"remaining_sec"` // 暂停剩余秒数，未暂停时为 0
 	MaxGen       uint64 `json:"max_gen"`       // relay 已见过的最大代次（不持久化，重启后从 0 开始）
 }
 
 // JoinsPauseRequest 是 POST /v1/joins/pause 的请求体：暂停新 join，可重复调用续期。
 type JoinsPauseRequest struct {
-	Message string `json:"message"` // 限 200 字符；为空时 relay 用 "join failed"
+	Message string `json:"message"` // 暂停备注，限 200 字符；为空时 relay 用 "join failed"。只写日志与查询接口，不发给客户端
 	TTLSec  int    `json:"ttl_sec"` // 10–600 秒，到期自动恢复
 	// Gen 是代次（1..MaxJoinsGen）。0 表示不带（JSON 里省略），relay 不做代次检查也不更新最大值，
 	// 仅供排障工具使用。

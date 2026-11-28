@@ -269,6 +269,8 @@ type Server struct {
 	shutdownHook func(context.Context, FinalBatch)
 	// directory 节点模式的列表（--directory-url）；nil 表示未开启，行为与没有这个功能时一样。NewServer 装配后只读。
 	directory *nodeDirectory
+	// joinPause 暂停新 join 的状态（PauseJoins / ResumeJoins / JoinsPaused），见 join_pause.go。
+	joinPause joinPauseState
 }
 
 // NewServer 创建服务器
@@ -1512,6 +1514,12 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 		return s.rejectBlockedDevice(client)
 	}
 
+	// 暂停期：所有 join 一律回固定标记（原因 joins_paused）。判断在协助码查找与限流之前，
+	// 不论协助码对错、对端在不在都只有这一个响应，不给枚举信号；不计失败、不断连。
+	if s.JoinsPaused() {
+		return s.rejectJoinWithMessage(client, code, joinsPausedReason, proto.ErrJoinUnavailable)
+	}
+
 	// per-IP 限流（可旁路）：拒绝后不扣全局令牌，但仍计一次失败。
 	if !s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(host) {
 		return s.rejectJoin(client, code, "rate_limited_ip", true)
@@ -1601,7 +1609,10 @@ func (s *Server) rejectJoin(client *ClientConn, code, reason string, _ bool) (cl
 // rejectJoinWithMessage 与 rejectJoin 相同，但允许指定公开错误串。仅用于不泄露会话
 // 状态的场景（例如同源地址重复加入）；其余调用方一律走 rejectJoin。
 func (s *Server) rejectJoinWithMessage(client *ClientConn, code, reason, publicErr string) (closeConn bool) {
-	client.joinFailures++
+	// 暂停期的拒绝不是对端的问题：不累计失败次数，否则重试几次就被断开。
+	if reason != joinsPausedReason {
+		client.joinFailures++
+	}
 	client.setConnOutcome(relayext.ConnOutcomeFailed, reason)
 	// 只有协助码本身不对才计分；限流拒绝、has_helper、activate_failed 都不是对端的异常行为。
 	switch reason {
