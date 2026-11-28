@@ -1,0 +1,125 @@
+{
+  "full": {
+    "sampled_at_ms": 1732770100123,
+    "sessions": [
+      {
+        "session_id": "s-1",
+        "code": "Q6ABCDEFJB",
+        "share_ip": "192.0.2.10",
+        "share_host": "user@share-host linux amd64",
+        "share_version": "v1.3.1",
+        "share_nat": "cone",
+        "help_online": true,
+        "help_ip": "198.51.100.20",
+        "help_host": "user@help-host windows amd64",
+        "help_version": "v1.3.0",
+        "created_at": 1732770000,
+        "expires_at": 1732771800,
+        "share": {
+          "conn_id": "c-share",
+          "client_id": "client-share",
+          "host": "user@share-host linux amd64",
+          "version": "v1.3.1",
+          "addr": "192.0.2.10:50001",
+          "public_addr": "192.0.2.10:40001",
+          "private_addr": "192.0.2.105:40001",
+          "nat": "cone",
+          "stun_server": "stun.example.test:3478",
+          "stun_ms": 21,
+          "connected_at": 1732770000,
+          "public_addr_guessed": true
+        },
+        "help": {
+          "conn_id": "c-help",
+          "client_id": "client-help",
+          "host": "user@help-host linux amd64",
+          "version": "v1.3.1",
+          "addr": "192.0.2.10:50001",
+          "public_addr": "192.0.2.10:40001",
+          "private_addr": "192.0.2.105:40001",
+          "nat": "cone",
+          "stun_server": "stun.example.test:3478",
+          "stun_ms": 21,
+          "connected_at": 1732770000,
+          "public_addr_guessed": true
+        },
+        "help_reconnecting": true,
+        "same_network": true,
+        "conn_mode": "p2p",
+        "p2p_since": 1732770050,
+        "p2p_path": "direct",
+        "relay_bytes": {
+          "up": 33,
+          "down": 64,
+          "tcp_up": 30,
+          "tcp_down": 60,
+          "udp_up": 3,
+          "udp_down": 4
+        },
+        "sampled_at_ms": 1732770100123
+      }
+    ],
+    "away": [
+      {
+        "session_id": "s-1",
+        "code": "Q6ABCDEFJB",
+        "share_ip": "192.0.2.10",
+        "share_host": "user@share-host linux amd64",
+        "share_version": "v1.3.1",
+        "share_nat": "cone",
+        "help_online": true,
+        "help_ip": "198.51.100.20",
+        "help_host": "user@help-host windows amd64",
+        "help_version": "v1.3.0",
+        "created_at": 1732770000,
+        "expires_at": 1732771800,
+        "share": {
+          "conn_id": "c-share",
+          "client_id": "client-share",
+          "host": "user@share-host linux amd64",
+          "version": "v1.3.1",
+          "addr": "192.0.2.10:50001",
+          "public_addr": "192.0.2.10:40001",
+          "private_addr": "192.0.2.105:40001",
+          "nat": "cone",
+          "stun_server": "stun.example.test:3478",
+          "stun_ms": 21,
+          "connected_at": 1732770000,
+          "public_addr_guessed": true
+        },
+        "help": {
+          "conn_id": "c-help",
+          "client_id": "client-help",
+          "host": "user@help-host linux amd64",
+          "version": "v1.3.1",
+          "addr": "192.0.2.10:50001",
+          "public_addr": "192.0.2.10:40001",
+          "private_addr": "192.0.2.105:40001",
+          "nat": "cone",
+          "stun_server": "stun.example.test:3478",
+          "stun_ms": 21,
+          "connected_at": 1732770000,
+          "public_addr_guessed": true
+        },
+        "help_reconnecting": true,
+        "same_network": true,
+        "conn_mode": "p2p",
+        "p2p_since": 1732770050,
+        "p2p_path": "direct",
+        "relay_bytes": {
+          "up": 33,
+          "down": 64,
+          "tcp_up": 30,
+          "tcp_down": 60,
+          "udp_up": 3,
+          "udp_down": 4
+        },
+        "sampled_at_ms": 1732770100123
+      }
+    ]
+  },
+  "zero": {
+    "sampled_at_ms": 0,
+    "sessions": null
+  }
+}

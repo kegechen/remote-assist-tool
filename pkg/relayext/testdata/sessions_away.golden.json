@@ -1,0 +1,39 @@
+{
+  "sampled_at_ms": 1732770100123,
+  "sessions": [],
+  "away": [
+    {
+      "session_id": "s-away",
+      "code": "Q6ABCDEFJB",
+      "share_ip": "",
+      "share_version": "",
+      "help_online": true,
+      "help_ip": "198.51.100.20",
+      "help_host": "user@help-host windows amd64",
+      "help_version": "v1.3.1",
+      "created_at": 1732770000,
+      "expires_at": 1732771800,
+      "share": {
+        "conn_id": "",
+        "connected_at": 0
+      },
+      "help": {
+        "conn_id": "c-help-3",
+        "host": "user@help-host windows amd64",
+        "version": "v1.3.1",
+        "addr": "198.51.100.20:50005",
+        "connected_at": 1732770030
+      },
+      "conn_mode": "waiting",
+      "relay_bytes": {
+        "up": 0,
+        "down": 0,
+        "tcp_up": 0,
+        "tcp_down": 0,
+        "udp_up": 0,
+        "udp_down": 0
+      },
+      "sampled_at_ms": 1732770100123
+    }
+  ]
+}

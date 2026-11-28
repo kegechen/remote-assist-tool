@@ -108,6 +108,11 @@ func goldenCases() []goldenCase {
 			},
 		}, EventsPage{}},
 		{"ack_request", AckRequest{LogID: sampleLogID, Seq: 1190}, AckRequest{}},
+		{"sessions_response", SessionsResponse{
+			SampledAtMS: 1732770100123,
+			Sessions:    []SessionView{fullSessionView()},
+			Away:        []SessionView{fullSessionView()},
+		}, SessionsResponse{}},
 	}
 }
 

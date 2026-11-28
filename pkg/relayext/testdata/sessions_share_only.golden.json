@@ -1,0 +1,33 @@
+{
+  "sampled_at_ms": 1732770100123,
+  "sessions": [
+    {
+      "session_id": "s-share-only",
+      "code": "Q6ABCDEFJB",
+      "share_ip": "192.0.2.10",
+      "share_host": "user@share-host linux amd64",
+      "share_version": "v1.3.1",
+      "help_online": false,
+      "created_at": 1732770000,
+      "expires_at": 1732771800,
+      "share": {
+        "conn_id": "c-share",
+        "client_id": "client-1",
+        "host": "user@share-host linux amd64",
+        "version": "v1.3.1",
+        "addr": "192.0.2.10:50001",
+        "connected_at": 1732770000
+      },
+      "conn_mode": "waiting",
+      "relay_bytes": {
+        "up": 0,
+        "down": 0,
+        "tcp_up": 0,
+        "tcp_down": 0,
+        "udp_up": 0,
+        "udp_down": 0
+      },
+      "sampled_at_ms": 1732770100123
+    }
+  ]
+}

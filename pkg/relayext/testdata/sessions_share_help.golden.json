@@ -1,0 +1,90 @@
+{
+  "sampled_at_ms": 1732770100123,
+  "sessions": [
+    {
+      "session_id": "s-p2p",
+      "code": "Q6ABCDEFJB",
+      "share_ip": "203.0.113.7",
+      "share_host": "user@share-host linux amd64",
+      "share_version": "v1.3.1",
+      "share_nat": "cone",
+      "help_online": true,
+      "help_ip": "203.0.113.7",
+      "help_host": "user@help-host windows amd64",
+      "help_version": "v1.3.1",
+      "created_at": 1732770000,
+      "expires_at": 1732771800,
+      "share": {
+        "conn_id": "c-share-1",
+        "client_id": "client-1",
+        "host": "user@share-host linux amd64",
+        "version": "v1.3.1",
+        "addr": "203.0.113.7:50001",
+        "public_addr": "203.0.113.7:40001",
+        "private_addr": "192.0.2.105:40001",
+        "nat": "cone",
+        "stun_server": "stun.example.test:3478",
+        "stun_ms": 21,
+        "connected_at": 1732770000
+      },
+      "help": {
+        "conn_id": "c-help-1",
+        "host": "user@help-host windows amd64",
+        "version": "v1.3.1",
+        "addr": "203.0.113.7:50002",
+        "public_addr": "203.0.113.7:40002",
+        "private_addr": "192.0.2.109:40002",
+        "nat": "symmetric",
+        "connected_at": 1732770030,
+        "public_addr_guessed": true
+      },
+      "same_network": true,
+      "conn_mode": "p2p",
+      "p2p_since": 1732770050,
+      "p2p_path": "udp_relay",
+      "relay_bytes": {
+        "up": 1500,
+        "down": 300,
+        "tcp_up": 1000,
+        "tcp_down": 200,
+        "udp_up": 500,
+        "udp_down": 100
+      },
+      "sampled_at_ms": 1732770100123
+    },
+    {
+      "session_id": "s-reconnecting",
+      "code": "Q6ZYXWVUJB",
+      "share_ip": "192.0.2.10",
+      "share_version": "v1.2.0",
+      "help_online": false,
+      "help_ip": "198.51.100.20",
+      "help_version": "v1.3.1",
+      "created_at": 1732770060,
+      "expires_at": 1732771860,
+      "share": {
+        "conn_id": "c-share-2",
+        "version": "v1.2.0",
+        "addr": "192.0.2.10:50003",
+        "connected_at": 1732770060
+      },
+      "help": {
+        "conn_id": "c-help-2",
+        "version": "v1.3.1",
+        "addr": "198.51.100.20:50004",
+        "connected_at": 1732770070
+      },
+      "help_reconnecting": true,
+      "conn_mode": "waiting",
+      "relay_bytes": {
+        "up": 10,
+        "down": 20,
+        "tcp_up": 10,
+        "tcp_down": 20,
+        "udp_up": 0,
+        "udp_down": 0
+      },
+      "sampled_at_ms": 1732770100123
+    }
+  ]
+}
