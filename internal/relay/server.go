@@ -254,8 +254,14 @@ type Server struct {
 	// （acceptQUICConn）、给被封连接回 alert 的（noticeBlocked）。关停排空时等它们全部
 	// 退出，保证之后不再有协程写客户端连接。
 	connWG sync.WaitGroup
-	// shutdownHook 关停排空入口，扩展接口启用时由装配登记；nil 表示未启用，Serve 收尾
-	// 不排空，行为与现在相同。必须 Start 前登记（Start 后只读），当前仅测试登记。
+	// extHost 扩展接口宿主（SetExtHost 登记，Start 前只写）。nil 表示未开启；
+	// StartWithContextReady 在全部监听建立后 Open 一次，成功才装配 sink 与关停排空。
+	extHost ExtHost
+	// eventSink 事件接收端。只在 StartWithContextReady 的装配点（ExtHost.Open 成功后）
+	// 写一次，此后只读；写发生在任何会投递事件的协程启动之前。
+	eventSink atomic.Pointer[EventSink]
+	// shutdownHook 关停排空入口，扩展接口 Open 成功后由装配登记（生产）或测试登记；
+	// nil 表示未启用，Serve 收尾不排空，行为与现在相同。Start 前或装配点写、之后只读。
 	shutdownHook func(context.Context)
 	// directory 节点模式的列表（--directory-url）；nil 表示未开启，行为与没有这个功能时一样。NewServer 装配后只读。
 	directory *nodeDirectory
