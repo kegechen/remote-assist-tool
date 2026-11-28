@@ -269,6 +269,8 @@ type Server struct {
 	shutdownHook func(context.Context, FinalBatch)
 	// directory 节点模式的列表（--directory-url）；nil 表示未开启，行为与没有这个功能时一样。NewServer 装配后只读。
 	directory *nodeDirectory
+	// startedAt 是 Server 创建时刻，用于进程指标的 uptime。写一次后只读。
+	startedAt time.Time
 	// joinPause 暂停新 join 的状态（PauseJoins / ResumeJoins / JoinsPaused），见 join_pause.go。
 	joinPause joinPauseState
 }
@@ -384,6 +386,7 @@ func NewServer(cfg *Config) (*Server, error) {
 		srv.deviceFallback.idle = srv.blocklist.Config().Window
 	}
 	srv.directory = nodeDir
+	srv.startedAt = time.Now()
 	return srv, nil
 }
 
