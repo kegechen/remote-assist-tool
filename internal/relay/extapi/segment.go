@@ -26,12 +26,13 @@ func segName(first uint64) string {
 
 // segRun 是一个段在读者视图里的描述与引用计数。删除推迟到最后一个读者释放为止
 // （Windows 上不依赖 FILE_SHARE_DELETE）。counts / fromTsMs / toTsMs 由写入者在写入
-// 时维护，删段记账用，不再扫文件。可变字段由内部 mutex 保护（读者与写入者并发）。
+// 时维护，删段记账用，不再扫文件，只有写入者访问。last / size 读者也要读（锁外），
+// 写入者在 mu 下更新，读者经 published / acquire 在 mu 下读；写入者自己可以直接读。
 type segRun struct {
-	first uint64 // 段内首序号（文件名的一部分）
+	first uint64 // 段内首序号（文件名的一部分），创建后不变
 	last  uint64 // 已完整写入并发布的最后序号
 	path  string
-	size  int64 // 当前文件字节数
+	size  int64 // 已提交的字节数（最后一条完整记录的结束偏移）
 
 	counts   relayext.DropCounts
 	fromTsMs int64
@@ -41,6 +42,13 @@ type segRun struct {
 	refs       int
 	pendingDel bool
 	removed    bool
+}
+
+// published 返回已发布的最后序号与提交偏移（读者在锁外调用）。
+func (r *segRun) published() (uint64, int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last, r.size
 }
 
 // acquire 打开段文件供读者读取，返回文件句柄与可读字节数（已提交偏移；活动段尾部的
@@ -123,9 +131,11 @@ func (s *segFile) append(e entry) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	s.run.mu.Lock()
 	s.run.size += int64(n)
-	s.committed = s.run.size
 	s.run.last = e.seq
+	s.committed = s.run.size
+	s.run.mu.Unlock()
 	if s.run.fromTsMs == 0 {
 		s.run.fromTsMs = e.ts
 	}
@@ -139,7 +149,9 @@ func (s *segFile) rollback() error {
 	if err := s.f.Truncate(s.committed); err != nil {
 		return err
 	}
+	s.run.mu.Lock()
 	s.run.size = s.committed
+	s.run.mu.Unlock()
 	return s.f.Sync()
 }
 

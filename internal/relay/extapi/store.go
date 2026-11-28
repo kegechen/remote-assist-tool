@@ -19,6 +19,10 @@ const extDirName = "ext-events"
 
 // run 是一段连续序号的存储位置：内存块或磁盘段。段块在前、内存块在后（事件只会从
 // 内存块的最旧端移进段）；run 之间是缺口。调用方持有 l.mu。
+//
+// 读者在锁外读快照里的块，所以写入者对共享数据只做读者看不见的修改：内存块的
+// entries 只在尾部追加或从头部重新切片（不原地挪动元素）；段的最后序号与提交偏移在
+// 段自己的锁下更新。
 type runKind uint8
 
 const (
@@ -46,7 +50,8 @@ func (r *run) lastSeq() uint64 {
 	if r.kind == runMem {
 		return r.entries[len(r.entries)-1].seq
 	}
-	return r.seg.last
+	last, _ := r.seg.published()
+	return last
 }
 
 // ctlMsg 是发给写入者 goroutine 的控制消息（封口等，随提交接入）。
@@ -440,8 +445,7 @@ func (l *EventLog) spillOldestRun(idx int) bool {
 	for i := range l.runs {
 		r := &l.runs[i]
 		if r.kind == runMem && len(r.entries) > 0 && r.entries[0].seq == batch[0].seq {
-			rest := copy(r.entries, r.entries[moved:])
-			r.entries = r.entries[:rest]
+			r.entries = r.entries[moved:] // 重新切片：读者快照里的旧切片不受影响
 			r.memBytes -= movedBytes
 			if len(r.entries) == 0 {
 				l.runs = append(l.runs[:i], l.runs[i+1:]...)
@@ -469,8 +473,7 @@ func (l *EventLog) dropMemRun(idx int) {
 		l.memBytes -= int64(len(e.line))
 		i++
 	}
-	rest := copy(r.entries, r.entries[i:])
-	r.entries = r.entries[:rest]
+	r.entries = r.entries[i:] // 重新切片：读者快照里的旧切片不受影响
 	if len(r.entries) == 0 {
 		l.runs = append(l.runs[:idx], l.runs[idx+1:]...)
 	}
