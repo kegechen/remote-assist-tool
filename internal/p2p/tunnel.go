@@ -156,6 +156,8 @@ type UDPTunnel struct {
 
 	// Peer liveness detection
 	lastRecvTime time.Time // last time any packet was received from peer
+	// lastRecvMu 保护 lastRecvTime 的并发读写（recvLoop 写，IsAlive 读）。
+	lastRecvMu sync.Mutex
 
 	// Partial read buffer (when payload > caller's Read buffer)
 	partialData []byte
@@ -383,11 +385,14 @@ func (t *UDPTunnel) recvLoop() {
 		if err != nil {
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 				// Check if peer is still alive (keepalive arrives every 10s)
+				t.lastRecvMu.Lock()
 				if time.Since(t.lastRecvTime) > peerTimeout {
+					t.lastRecvMu.Unlock()
 					log.Printf("P2P: no packet from peer for %v, closing tunnel", peerTimeout)
 					t.Close()
 					return
 				}
+				t.lastRecvMu.Unlock()
 				continue
 			}
 			// Fatal error - close tunnel
@@ -405,7 +410,9 @@ func (t *UDPTunnel) recvLoop() {
 		}
 
 		// Peer is alive - update liveness tracker
+		t.lastRecvMu.Lock()
 		t.lastRecvTime = time.Now()
+		t.lastRecvMu.Unlock()
 
 		pktType := buf[0]
 		seq := binary.BigEndian.Uint32(buf[1:5])
@@ -547,6 +554,22 @@ func (t *UDPTunnel) keepaliveLoop() {
 			}
 		}
 	}
+}
+
+// IsAlive 报告隧道是否仍然可用：未关闭，且距上次收到对端数据不超过 peerTimeout。
+// share 端据此经心跳向 relay 上报 P2P 存活状态，只用于让 relay 的会话快照显示连接方式，隧道去留不看它。
+func (t *UDPTunnel) IsAlive() bool {
+	t.closeMutex.Lock()
+	if t.closed {
+		t.closeMutex.Unlock()
+		return false
+	}
+	t.closeMutex.Unlock()
+
+	t.lastRecvMu.Lock()
+	alive := time.Since(t.lastRecvTime) < peerTimeout
+	t.lastRecvMu.Unlock()
+	return alive
 }
 
 // Stats returns tunnel statistics for debugging
