@@ -12,7 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/remote-assist/tool/internal/logger"
 	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/pkg/relayext"
 )
 
 var (
@@ -136,6 +138,31 @@ type TunnelSession struct {
 	activeP2PPath string
 	activeP2PUDP  uint64
 
+	// activeSince/activeShareID/activeHelpID 是当前配对时段：ActivateDataPlane 记录起始
+	// 时刻与两端连接 ID，数据面退出就绪时经 deactivateDataPlaneLocked 产出已结束的时段
+	// （会话事件的 span），随后清零。
+	activeSince   int64
+	activeShareID string
+	activeHelpID  string
+
+	// 会话事件（扩展接口）：revision 每会话单调递增，消费方按它取新；closedTS 与
+	// closeReason 在会话删除时填写；IP/Host/Version 是当前一代两端的快照（复用/换协助
+	// 端时更新，避免读到旧连接的）；joinCount 累计协助端加入次数；advertEvents 限制本
+	// 代由地址通告触发的事件数（通告由客户端控制、可以反复发）。codeFP 是协助码的进程内
+	// 指纹（创建时算一次，事件里不出现明文）。这些字段只在 sm.mu 下读写。
+	eventRevision     int64
+	eventClosedTS     *int64
+	eventCloseReason  string
+	eventShareIP      string
+	eventShareHost    string
+	eventShareVersion string
+	eventHelpIP       string
+	eventHelpHost     string
+	eventHelpVersion  string
+	eventJoinCount    int64
+	advertEvents      int
+	codeFP            string
+
 	// traffic 是该会话经 relay 中转的累计字节。只在开启计数（EnableTrafficCounters）之后新建的
 	// 会话上分配，发布后不再改动；nil 表示不计数。转发热路径只对它做原子加。
 	traffic *trafficCounters
@@ -198,6 +225,10 @@ type SessionManager struct {
 
 	// countTraffic 为 true 时，之后新建的会话各分配一组中转流量计数器（见 EnableTrafficCounters）。
 	countTraffic bool
+
+	// emitSession 会话事件的投递口（由 Server 装配，见 Server.emitSession）：事件在 sm.mu
+	// 内构造、解锁后经它投递。由 NewServer 在 Start 前一次性装配，此后只读；nil 时不投递。
+	emitSession func(relayext.SessionEventData)
 
 	// closing 关停排空进行中：Shutdown 置位后不再接受新会话与新 join，Server 的
 	// registerClient 也读它拒绝新登记。受 sm.mu 保护；正常服务期间恒为 false。
@@ -288,17 +319,19 @@ func (sm *SessionManager) createSessionOpt(code string, share *ClientConn, ttl t
 
 func (sm *SessionManager) createSessionOptAt(code string, share *ClientConn, ttl time.Duration, clientID, shareIP string, maxPerIP, maxTotal int, shareReady, exact bool, createdAt time.Time) (*TunnelSession, error) {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
 	if sm.closing {
+		sm.mu.Unlock()
 		return nil, ErrSessionClosing
 	}
 
+	// 回收残留会话产生的会话事件：须在 sm.mu 之外投递，故各出口解锁后统一补发。
+	var reclaimEvent *relayext.SessionEventData
 	if exact {
 		if prev, taken := sm.byCode[code]; taken {
 			if prev.Share == nil && sm.expiredLocked(prev, time.Now()) {
-				sm.deleteSessionLocked(prev.ID, prev)
+				_, _, reclaimEvent, _ = sm.deleteSessionLocked(prev.ID, prev, "expired", time.Now().Unix())
 			} else {
+				sm.mu.Unlock()
 				return nil, ErrCodeTaken
 			}
 		}
@@ -307,11 +340,15 @@ func (sm *SessionManager) createSessionOptAt(code string, share *ClientConn, ttl
 	// 活跃会话上限检查
 	total := len(sm.sessions)
 	if total >= maxTotal {
+		sm.mu.Unlock()
+		sm.recordSession(reclaimEvent)
 		return nil, errors.New("max total sessions reached")
 	}
 	if shareIP != "" && maxPerIP > 0 {
 		perIP := sm.sessionCountPerIP[shareIP]
 		if perIP >= maxPerIP {
+			sm.mu.Unlock()
+			sm.recordSession(reclaimEvent)
 			return nil, errors.New("max sessions per IP reached")
 		}
 	}
@@ -347,6 +384,15 @@ func (sm *SessionManager) createSessionOptAt(code string, share *ClientConn, ttl
 		CreatorIP:   shareIP,
 		countedByIP: shareIP != "" && maxPerIP > 0,
 		shareReady:  shareReady,
+		// 会话事件：revision 从 1 起（created 就是第一条）；协助码只在创建时算一次指纹，
+		// 事件里只出现指纹、不出现明文。
+		eventRevision: 1,
+		codeFP:        logger.CodeFingerprint(code),
+		eventShareIP:  shareIP,
+	}
+	if share != nil {
+		session.eventShareHost = share.Host
+		session.eventShareVersion = share.Version
 	}
 	if sm.countTraffic {
 		session.traffic = &trafficCounters{}
@@ -364,6 +410,10 @@ func (sm *SessionManager) createSessionOptAt(code string, share *ClientConn, ttl
 	if session.countedByIP {
 		sm.sessionCountPerIP[shareIP]++
 	}
+	event := sm.sessionEventLocked(session, relayext.SessionKindCreated, nil)
+	sm.mu.Unlock()
+	sm.recordSession(reclaimEvent)
+	sm.recordSession(event)
 	return session, nil
 }
 
@@ -439,14 +489,15 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	}
 
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	session, exists := sm.byClientID[clientID]
 	if !exists {
+		sm.mu.Unlock()
 		return nil, false
 	}
 	now := time.Now()
 	if sm.expiredLocked(session, now) || session.closed {
+		sm.mu.Unlock()
 		return nil, false
 	}
 
@@ -459,14 +510,18 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	if old := session.Share; old != nil && old != newShare {
 		if now.Before(session.conflictUntil) {
 			session.conflictUntil = now.Add(shareConflictCooldown)
-			return conflictResult(session), false
+			result := conflictResult(session)
+			sm.mu.Unlock()
+			return result, false
 		}
 		session.liveReplaces = recordLiveReplace(session.liveReplaces, now)
 		if len(session.liveReplaces) > shareConflictMaxReplaces {
 			session.liveReplaces = nil
 			session.conflictUntil = now.Add(shareConflictCooldown)
 			log.Printf("Share client_id conflict detected in session %s: online share %s (version: %s) kept, newcomer rejected", session.ID, old.ID, old.Version)
-			return conflictResult(session), false
+			result := conflictResult(session)
+			sm.mu.Unlock()
+			return result, false
 		}
 	}
 
@@ -511,13 +566,19 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	session.ShareSTUN, session.ShareSTUNMs = "", 0
 	session.HelpSTUN, session.HelpSTUNMs = "", 0
 	session.SharePublicGuessed, session.HelpPublicGuessed = false, false
-	session.activeP2PTS = nil
-	session.activeP2PPath = ""
-	session.activeP2PUDP = 0
+	// share 换代：上一代数据面与配对时段作废；会话事件里的 share 身份换成新连接。
+	span := deactivateDataPlaneLocked(session, "share_replaced", time.Now().Unix())
+	session.eventShareIP = newShare.remoteIP
+	session.eventShareHost = newShare.Host
+	session.eventShareVersion = newShare.Version
+	session.advertEvents = 0
 	session.shareReady = false
-	session.dataPlaneReady = false
 	sm.byConnID[newShare.ID] = session
 
+	session.eventRevision++
+	event := sm.sessionEventLocked(session, relayext.SessionKindReused, span)
+	sm.mu.Unlock()
+	sm.recordSession(event)
 	return result, true
 }
 
@@ -590,27 +651,32 @@ type JoinSessionResult struct {
 // JoinSession 协助端加入会话。
 func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessionResult, error) {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	if sm.closing {
+		sm.mu.Unlock()
 		return nil, ErrSessionClosing
 	}
 
 	session, exists := sm.byCode[code]
 	if !exists {
+		sm.mu.Unlock()
 		return nil, ErrCodeInvalid
 	}
 	if sm.expiredLocked(session, time.Now()) {
+		sm.mu.Unlock()
 		return nil, ErrCodeExpired
 	}
 	if session.closed {
+		sm.mu.Unlock()
 		return nil, ErrSessionNotFound
 	}
 	// 如果当前 Help 正在 pending 断连中，允许新 Help 替换
 	if session.Help != nil && session.pendingHelpID == "" {
+		sm.mu.Unlock()
 		return nil, ErrSessionHasHelper
 	}
 	if session.Share == nil || !session.shareReady {
+		sm.mu.Unlock()
 		return nil, ErrSessionNotFound
 	}
 
@@ -632,12 +698,19 @@ func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessi
 	// STUN 来源与推测标志同样等新 help 自己上报，不能把上一位 help 的记到它头上。
 	session.HelpSTUN, session.HelpSTUNMs = "", 0
 	session.HelpPublicGuessed = false
-	session.activeP2PTS = nil
-	session.activeP2PPath = ""
-	session.activeP2PUDP = 0
+	// help 换代：上一代数据面与配对时段作废；会话事件里的 help 身份换成新连接。
+	span := deactivateDataPlaneLocked(session, "help_gone", time.Now().Unix())
+	session.eventHelpIP = help.remoteIP
+	session.eventHelpHost = help.Host
+	session.eventHelpVersion = help.Version
+	session.eventJoinCount++
+	session.advertEvents = 0
 	sm.byConnID[help.ID] = session
-	// 新 Help 换代：数据面保持未就绪，待调用方失效旧 UDP entry 后再 ActivateDataPlane。
-	session.dataPlaneReady = false
+
+	session.eventRevision++
+	event := sm.sessionEventLocked(session, relayext.SessionKindJoined, span)
+	sm.mu.Unlock()
+	sm.recordSession(event)
 	return &JoinSessionResult{
 		SessionID:    session.ID,
 		Share:        session.Share,
@@ -668,21 +741,24 @@ func (sm *SessionManager) HelperHost(code string) (string, bool) {
 // 用于 ActivateDataPlane 失败后清理已绑定的 Help，避免留下不一致状态。
 func (sm *SessionManager) RollbackJoin(sessionID string, helpID string) {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	session, exists := sm.sessions[sessionID]
 	if !exists {
+		sm.mu.Unlock()
 		return
 	}
 	// 只清除与预期 helpID 匹配的 Help（避免误清已被新 Join 替换的 Help）
 	if session.Help != nil && session.Help.ID == helpID {
 		delete(sm.byConnID, helpID)
 		session.Help = nil
-		session.dataPlaneReady = false
-		session.activeP2PTS = nil
-		session.activeP2PPath = ""
-		session.activeP2PUDP = 0
+		span := deactivateDataPlaneLocked(session, "help_gone", time.Now().Unix())
+		session.eventRevision++
+		event := sm.sessionEventLocked(session, relayext.SessionKindDeactivated, span)
+		sm.mu.Unlock()
+		sm.recordSession(event)
+		return
 	}
+	sm.mu.Unlock()
 }
 
 // ActivateDataPlane 在调用方已失效旧 UDP relay entry 后，重新确认会话仍为期望的
@@ -690,26 +766,38 @@ func (sm *SessionManager) RollbackJoin(sessionID string, helpID string) {
 // 返回 false 表示激活窗口内会话状态已变化，调用方应放弃本次配对。
 func (sm *SessionManager) ActivateDataPlane(sessionID, expectedShareID, expectedHelpID string) bool {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	session, ok := sm.sessions[sessionID]
 	if !ok || session.closed {
+		sm.mu.Unlock()
 		return false
 	}
 	if session.Share == nil || session.Help == nil {
+		sm.mu.Unlock()
 		return false
 	}
 	if session.Share.ID != expectedShareID || session.Help.ID != expectedHelpID {
+		sm.mu.Unlock()
 		return false
 	}
 	if session.pendingHelpID != "" {
+		sm.mu.Unlock()
 		return false
 	}
 	session.dataPlaneReady = true
-	// 重新配对：上一代连接的 P2P 上报不作数，等这一代重新上报。
+	// 当前配对时段开始；上一代连接的 P2P 上报不作数，等这一代重新上报。
+	session.activeSince = time.Now().Unix()
+	session.activeShareID = expectedShareID
+	session.activeHelpID = expectedHelpID
 	session.activeP2PTS = nil
 	session.activeP2PPath = ""
 	session.activeP2PUDP = 0
+
+	session.eventRevision++
+	span := &relayext.SpanRecord{SessionID: session.ID, ActiveTS: session.activeSince, ShareConnID: expectedShareID, HelpConnID: expectedHelpID}
+	event := sm.sessionEventLocked(session, relayext.SessionKindActivated, span)
+	sm.mu.Unlock()
+	sm.recordSession(event)
 	return true
 }
 
@@ -822,14 +910,20 @@ func (sm *SessionManager) decrementSessionCountLocked(shareIP string) {
 	}
 }
 
-// deleteSessionLocked 从所有索引移除 session，并且只释放一次配额。调用方须持 sm.mu。
-func (sm *SessionManager) deleteSessionLocked(sessionID string, expected *TunnelSession) (share, help *ClientConn, deleted bool) {
+// deleteSessionLocked 从所有索引移除 session，并且只释放一次配额；同时结束会话：数据面
+// 退出就绪、填 closedTS/closeReason、产出 closed 会话事件（调用方解锁后投递）。
+// 调用方须持 sm.mu。
+func (sm *SessionManager) deleteSessionLocked(sessionID string, expected *TunnelSession, reason string, now int64) (share, help *ClientConn, event *relayext.SessionEventData, deleted bool) {
 	session, ok := sm.sessions[sessionID]
 	if !ok || session != expected {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
+	span := deactivateDataPlaneLocked(session, reason, now)
 	session.closed = true
-	session.dataPlaneReady = false
+	session.eventClosedTS = &now
+	session.eventCloseReason = reason
+	session.eventRevision++
+	event = sm.sessionEventLocked(session, relayext.SessionKindClosed, span)
 	if session.helpDisconnectTimer != nil {
 		session.helpDisconnectTimer.Stop()
 		session.helpDisconnectTimer = nil
@@ -857,15 +951,16 @@ func (sm *SessionManager) deleteSessionLocked(sessionID string, expected *Tunnel
 		sm.decrementSessionCountLocked(session.CreatorIP)
 		session.countedByIP = false
 	}
-	return share, help, true
+	return share, help, event, true
 }
 
 // CloseSession 关闭会话
 func (sm *SessionManager) CloseSession(sessionID string) {
 	sm.mu.Lock()
 	session := sm.sessions[sessionID]
-	share, help, _ := sm.deleteSessionLocked(sessionID, session)
+	share, help, event, _ := sm.deleteSessionLocked(sessionID, session, "expired", time.Now().Unix())
 	sm.mu.Unlock()
+	sm.recordSession(event)
 	if share != nil && share.Conn != nil {
 		share.Conn.Close()
 	}
@@ -925,25 +1020,24 @@ type DisconnectResult struct {
 // For share clients: returns the help client so the server can notify it.
 func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	session := sm.byConnID[clientID]
 	if session == nil {
+		sm.mu.Unlock()
 		return nil
 	}
 	if session.Help != nil && session.Help.ID == clientID {
 		delete(sm.byConnID, clientID)
 		// 数据面立即失效：Help 断连后旧 UDP relay 状态不得在去抖窗口内残留。
-		session.dataPlaneReady = false
 		// P2P 上报属于这一代连接：断开即作废，不留到下一次换代才清。
-		session.activeP2PTS = nil
-		session.activeP2PPath = ""
-		session.activeP2PUDP = 0
+		span := deactivateDataPlaneLocked(session, "help_gone", time.Now().Unix())
 		// 宽限必须在去抖开始时就生效：过了原 TTL 的会话码映射已删，若等去抖回调再恢复，
 		// 去抖本该兜住的秒级抖动反而用原码回不来。
 		if session.Share != nil {
 			sm.graceAfterInUseLocked(session, time.Now())
 		}
+		session.eventRevision++
+		event := sm.sessionEventLocked(session, relayext.SessionKindDeactivated, span)
 		// Help 断连去抖：延迟 5 秒再清除，防止网络抖动导致不必要的重连
 		session.pendingHelpID = clientID
 		session.helpDisconnectTimer = time.AfterFunc(helpDisconnectDebounce, func() {
@@ -965,12 +1059,15 @@ func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 			}
 		})
 		log.Printf("Help disconnect debounce started for session %s (%s)", session.ID, helpDisconnectDebounce)
-		return &DisconnectResult{SessionID: session.ID, ResetDataPlane: true}
+		result := &DisconnectResult{SessionID: session.ID, ResetDataPlane: true}
+		sm.mu.Unlock()
+		sm.recordSession(event)
+		return result
 	}
 	if session.Share != nil && session.Share.ID == clientID {
 		delete(sm.byConnID, clientID)
 		// 数据面先失效再清 Share；调用方解锁后失效旧 UDP entry。
-		session.dataPlaneReady = false
+		span := deactivateDataPlaneLocked(session, "share_gone", time.Now().Unix())
 		session.shareReady = false
 		help := session.Help
 		if help != nil || sm.sticky {
@@ -983,14 +1080,20 @@ func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 		// 直到读超时清掉死连接前都注册不上。
 		session.liveReplaces = nil
 		session.conflictUntil = time.Time{}
+		session.eventRevision++
+		event := sm.sessionEventLocked(session, relayext.SessionKindDeactivated, span)
 		log.Printf("Share disconnected from session %s", session.ID)
-		return &DisconnectResult{
+		result := &DisconnectResult{
 			PeerToNotify:   help, // 可能为 nil
 			SessionID:      session.ID,
 			WasShare:       true,
 			ResetDataPlane: true,
 		}
+		sm.mu.Unlock()
+		sm.recordSession(event)
+		return result
 	}
+	sm.mu.Unlock()
 	return nil
 }
 
@@ -1026,6 +1129,7 @@ func (sm *SessionManager) CleanupExpired() []string {
 	now := time.Now()
 	var expired []string
 	var toClose []*ClientConn
+	var events []*relayext.SessionEventData
 	for id, session := range sm.sessions {
 		if sm.expiredLocked(session, now) {
 			// 移除协助码映射，防止新的 help 通过过期码加入。
@@ -1041,9 +1145,10 @@ func (sm *SessionManager) CleanupExpired() []string {
 				continue
 			}
 
-			share, help, deleted := sm.deleteSessionLocked(id, session)
+			share, help, event, deleted := sm.deleteSessionLocked(id, session, "expired", now.Unix())
 			if deleted {
 				expired = append(expired, id)
+				events = append(events, event)
 				if share != nil {
 					toClose = append(toClose, share)
 				}
@@ -1054,6 +1159,9 @@ func (sm *SessionManager) CleanupExpired() []string {
 		}
 	}
 	sm.mu.Unlock()
+	for _, event := range events {
+		sm.recordSession(event)
+	}
 	for _, client := range toClose {
 		if client.Conn != nil {
 			client.Conn.Close()
@@ -1080,13 +1188,16 @@ type PeerAddrUpdate struct {
 // 返回需要转告的对端信息。
 func (sm *SessionManager) UpdatePeerAddr(clientID string, publicAddr, privateAddr, natType, stunServer string, stunMs int64, publicGuessed bool) *PeerAddrUpdate {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	session := sm.byConnID[clientID]
 	if session == nil {
+		sm.mu.Unlock()
 		return nil
 	}
+	var result *PeerAddrUpdate
+	changed := false
 	if session.Share != nil && session.Share.ID == clientID {
+		changed = session.ShareNATType != natType || session.ShareSTUN != stunServer
 		session.SharePublicAddr = publicAddr
 		session.SharePrivateAddr = privateAddr
 		session.ShareNATType = natType
@@ -1097,11 +1208,10 @@ func (sm *SessionManager) UpdatePeerAddr(clientID string, publicAddr, privateAdd
 				session.Share.Conn.RemoteAddr(), session.Help.Conn.RemoteAddr(),
 				session.SharePrivateAddr, session.HelpPrivateAddr,
 			)
-			return &PeerAddrUpdate{Peer: session.Help, IsShareSide: true, SameNetwork: sameNet, NATType: natType}
+			result = &PeerAddrUpdate{Peer: session.Help, IsShareSide: true, SameNetwork: sameNet, NATType: natType}
 		}
-		return nil
-	}
-	if session.Help != nil && session.Help.ID == clientID {
+	} else if session.Help != nil && session.Help.ID == clientID {
+		changed = session.HelpNATType != natType || session.HelpSTUN != stunServer
 		session.HelpPublicAddr = publicAddr
 		session.HelpPrivateAddr = privateAddr
 		session.HelpNATType = natType
@@ -1112,11 +1222,23 @@ func (sm *SessionManager) UpdatePeerAddr(clientID string, publicAddr, privateAdd
 				session.Share.Conn.RemoteAddr(), session.Help.Conn.RemoteAddr(),
 				session.SharePrivateAddr, session.HelpPrivateAddr,
 			)
-			return &PeerAddrUpdate{Peer: session.Share, IsShareSide: false, SameNetwork: sameNet, NATType: natType}
+			result = &PeerAddrUpdate{Peer: session.Share, IsShareSide: false, SameNetwork: sameNet, NATType: natType}
 		}
+	} else {
+		sm.mu.Unlock()
 		return nil
 	}
-	return nil
+	// 地址通告由客户端控制、可以反复发：NAT/STUN 有变化才算「状态变化」发事件，且每代
+	// 有条数上限，超限后只更新内存，随下一次会话事件一并带出。
+	var event *relayext.SessionEventData
+	if changed && session.advertEvents < maxAdvertSessionEvents {
+		session.advertEvents++
+		session.eventRevision++
+		event = sm.sessionEventLocked(session, relayext.SessionKindAddr, nil)
+	}
+	sm.mu.Unlock()
+	sm.recordSession(event)
+	return result
 }
 
 // detectSameNetwork 检测两端是否在同一网络：只认同一公网出口 IP（同一 NAT 后面）。
@@ -1182,7 +1304,8 @@ func (sm *SessionManager) UpdateP2PStatus(shareConnID string, alive bool, now ti
 		session.p2pAlive = false
 		session.p2pLeaseExp = 0
 	}
-	// 事件的版本号递增点：事件投递在后续步骤接入。
+	// 事件的版本号递增点：租约变化并入下一次会话事件（本函数不单独发事件）。
+	session.eventRevision++
 	sm.mu.Unlock()
 }
 
@@ -1216,17 +1339,19 @@ func (session *TunnelSession) p2pPathLocked() string {
 // 连接里）时忽略：换代后旧一代迟到的上报不得当作这一代的 P2P。
 func (sm *SessionManager) MarkP2PConnected(clientID string, now int64, path string) {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	session := sm.byConnID[clientID]
 	if session == nil || !session.dataPlaneReady || session.pendingHelpID != "" {
+		sm.mu.Unlock()
 		return
 	}
 	if session.Share == nil || session.Help == nil ||
 		(clientID != session.Share.ID && clientID != session.Help.ID) {
+		sm.mu.Unlock()
 		return
 	}
 	if session.activeP2PTS != nil {
 		if session.activeP2PPath != "" || path == "" {
+			sm.mu.Unlock()
 			return
 		}
 		session.activeP2PPath = path
@@ -1236,6 +1361,19 @@ func (sm *SessionManager) MarkP2PConnected(clientID string, now int64, path stri
 		// 推断基线：上报之前已中转的 UDP（打洞阶段的中继测试包）不计入；没有计数器时为 0。
 		session.activeP2PUDP = session.traffic.load().udpTotal()
 	}
+
+	session.eventRevision++
+	span := &relayext.SpanRecord{
+		SessionID:   session.ID,
+		ActiveTS:    session.activeSince,
+		P2PTS:       session.activeP2PTS,
+		P2PPath:     session.activeP2PPath,
+		ShareConnID: session.activeShareID,
+		HelpConnID:  session.activeHelpID,
+	}
+	event := sm.sessionEventLocked(session, relayext.SessionKindP2P, span)
+	sm.mu.Unlock()
+	sm.recordSession(event)
 }
 
 func randomString(n int) string {
@@ -1268,4 +1406,101 @@ func randomToken(n int) string {
 		panic("crypto/rand failed: " + err.Error())
 	}
 	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))
+}
+
+// maxAdvertSessionEvents 限制每代会话（share 复用或新 help 加入即换代）由地址通告触发的
+// 会话事件条数。通告由客户端控制、可以反复发：正常会话两端各一两次，超过上限后只更新
+// 内存，状态随下一次会话事件一并带出。
+const maxAdvertSessionEvents = 8
+
+// deactivateDataPlaneLocked 数据面退出就绪（断连、换代、回滚、删除）的唯一入口：置回
+// 未就绪、结束当前配对时段并清掉这一代连接的 P2P 上报。dataPlaneReady 曾为 true 且存在
+// 配对时段时返回已结束的时段（随会话事件投递），否则返回 nil。调用方须持 sm.mu。
+func deactivateDataPlaneLocked(session *TunnelSession, reason string, now int64) *relayext.SpanRecord {
+	if session == nil {
+		return nil
+	}
+	wasReady := session.dataPlaneReady
+	session.dataPlaneReady = false
+	if !wasReady || session.activeSince == 0 {
+		session.activeSince = 0
+		session.activeShareID, session.activeHelpID = "", ""
+		session.activeP2PTS = nil
+		session.activeP2PPath, session.activeP2PUDP = "", 0
+		return nil
+	}
+	span := &relayext.SpanRecord{
+		SessionID:      session.ID,
+		ActiveTS:       session.activeSince,
+		DeactiveTS:     &now,
+		DeactiveReason: reason,
+		P2PTS:          session.activeP2PTS,
+		P2PPath:        session.activeP2PPath,
+		ShareConnID:    session.activeShareID,
+		HelpConnID:     session.activeHelpID,
+	}
+	session.activeSince = 0
+	session.activeShareID, session.activeHelpID = "", ""
+	session.activeP2PTS = nil
+	session.activeP2PPath, session.activeP2PUDP = "", 0
+	return span
+}
+
+// sessionEventLocked 构造会话当前状态的整份事件（在 sm.mu 内构造）。kind 是本次变化的
+// 类型；span 为 nil 表示本次变化没有配对时段信息。shareID/helpID 按 byConnID 复核：
+// 已从表中摘除（断开、被顶替）的连接不再计入。
+func (sm *SessionManager) sessionEventLocked(session *TunnelSession, kind string, span *relayext.SpanRecord) *relayext.SessionEventData {
+	if session == nil {
+		return nil
+	}
+	shareID, helpID := "", ""
+	if session.Share != nil && sm.byConnID[session.Share.ID] == session {
+		shareID = session.Share.ID
+	}
+	if session.Help != nil && sm.byConnID[session.Help.ID] == session {
+		helpID = session.Help.ID
+	}
+	var bytes *relayext.TrafficBytes
+	if session.traffic != nil {
+		b := session.traffic.load()
+		bytes = &relayext.TrafficBytes{TCPUp: b.TCPUp, TCPDown: b.TCPDown, UDPUp: b.UDPUp, UDPDown: b.UDPDown}
+	}
+	return &relayext.SessionEventData{
+		Kind: kind,
+		Session: relayext.SessionRecord{
+			SessionID:     session.ID,
+			CodeFP:        session.codeFP,
+			CreatedTS:     session.CreatedAt.Unix(),
+			ClosedTS:      session.eventClosedTS,
+			CloseReason:   session.eventCloseReason,
+			ShareConnID:   shareID,
+			HelpConnID:    helpID,
+			Revision:      session.eventRevision,
+			ShareIP:       session.eventShareIP,
+			ShareClientID: session.ClientID,
+			ShareHost:     session.eventShareHost,
+			ShareVersion:  session.eventShareVersion,
+			ShareNAT:      session.ShareNATType,
+			HelpIP:        session.eventHelpIP,
+			HelpHost:      session.eventHelpHost,
+			HelpVersion:   session.eventHelpVersion,
+			HelpNAT:       session.HelpNATType,
+			ShareSTUN:     session.ShareSTUN,
+			HelpSTUN:      session.HelpSTUN,
+			JoinCount:     session.eventJoinCount,
+			Bytes:         bytes,
+		},
+		Span: span,
+	}
+}
+
+// recordSession 在 sm.mu 之外投递一条会话事件；nil 直接忽略。投递口未装配（扩展接口
+// 未开启）时是空操作。
+func (sm *SessionManager) recordSession(event *relayext.SessionEventData) {
+	if event == nil {
+		return
+	}
+	if sm.emitSession != nil {
+		sm.emitSession(*event)
+	}
 }

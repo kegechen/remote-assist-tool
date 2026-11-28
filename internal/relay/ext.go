@@ -86,3 +86,11 @@ func (s *Server) emitConn(ip, outcome, detail string) {
 		s.eventSink.Conn(relayext.ConnEventData{IP: ip, Outcome: outcome, Detail: detail})
 	}
 }
+
+// emitSession 投递一条会话事件。事件本体由 SessionManager 在锁内构造、解锁后经它
+// 投递。扩展接口未开启时只多一次 nil 判断。
+func (s *Server) emitSession(ev relayext.SessionEventData) {
+	if s.eventSink != nil {
+		s.eventSink.Session(ev)
+	}
+}
