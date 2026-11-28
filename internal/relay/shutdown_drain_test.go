@@ -5,12 +5,18 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"sort"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/remote-assist/tool/internal/crypto"
+	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/quictransport"
 )
 
@@ -202,5 +208,360 @@ func TestShutdownRejectsNewSessionsAndRegisters(t *testing.T) {
 	}
 	if _, ok := srv.registerClient(&ClientConn{ID: "reg-late", Send: make(chan []byte, 1)}); ok {
 		t.Fatal("排空期新登记应被拒绝")
+	}
+}
+
+// startRelayForShutdown 起一个 relay 并在 Start 之前登记关停排空钩子，返回 Server、
+// TCP 监听地址、取消函数与 Serve 退出信号。TLS / QUIC / 黑名单由 mutate 配置。
+func startRelayForShutdown(t *testing.T, mutate func(*Config), registerHook func(*Server)) (*Server, string, context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	cfg := &Config{ListenAddr: "127.0.0.1:0", CodeTTL: time.Hour, CodeLength: 10}
+	if mutate != nil {
+		mutate(cfg)
+	}
+	srv, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registerHook != nil {
+		registerHook(srv)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	stopped := make(chan struct{})
+	go func() {
+		done <- srv.StartWithContextReady(ctx, func() { close(ready) })
+		close(stopped)
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("relay start: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay not ready")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(25 * time.Second):
+			t.Error("relay did not stop")
+		}
+	})
+	return srv, srv.Addr().String(), cancel, stopped
+}
+
+// waitHookAndServe 等关停钩子执行、Serve 返回，并断言钩子先于 Serve 返回。
+func waitHookAndServe(t *testing.T, hookDone <-chan struct{}, stopped <-chan struct{}) time.Duration {
+	t.Helper()
+	start := time.Now()
+	select {
+	case <-hookDone:
+	case <-stopped:
+		t.Fatal("Serve 在关停钩子执行前返回")
+	case <-time.After(25 * time.Second):
+		t.Fatal("关停排空未在期限内完成")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("关停钩子执行后 Serve 未返回")
+	}
+	return time.Since(start)
+}
+
+// TestShutdownDrainCompletesBeforeHook 关停钩子必须在「关闭全部客户端连接 + 排空
+// connWG」之后才执行，且走的是正常排空路径（远快于 deadline 兜底）。
+func TestShutdownDrainCompletesBeforeHook(t *testing.T) {
+	hookDone := make(chan struct{})
+	var srv *Server
+	hook := func(ctx context.Context) {
+		srv.clientsMu.RLock()
+		n := len(srv.clients)
+		srv.clientsMu.RUnlock()
+		if n != 0 {
+			t.Errorf("关停钩子执行时仍有 %d 条已登记连接", n)
+		}
+		drained := make(chan struct{})
+		go func() { srv.connWG.Wait(); close(drained) }()
+		select {
+		case <-drained:
+		case <-time.After(time.Second):
+			t.Error("关停钩子执行时连接协程尚未排空")
+		}
+		close(hookDone)
+	}
+	srv, _, cancel, stopped := startRelayForShutdown(t, nil, func(x *Server) { x.setShutdownForTest(hook) })
+
+	// 三条连接挂在读循环上（不发注册，让 serveConn 停在等输入）。
+	for i := 0; i < 3; i++ {
+		c, err := net.Dial("tcp", srv.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+	}
+	waitFor(t, func() bool {
+		srv.clientsMu.RLock()
+		defer srv.clientsMu.RUnlock()
+		return len(srv.clients) == 3
+	}, "三条连接应全部登记")
+
+	cancel()
+	if d := waitHookAndServe(t, hookDone, stopped); d > 10*time.Second {
+		t.Fatalf("排空耗时 %v，疑似走了 deadline 兜底而非正常排空", d)
+	}
+}
+
+// TestShutdownStopsQUICBeforeHook 关停收尾必须先停 QUIC（关监听并等 accept 循环
+// 退出）再进关停钩子：钩子执行时 QUIC 已不可连，accept 循环的 Add 已全部结束。
+func TestShutdownStopsQUICBeforeHook(t *testing.T) {
+	hookDone := make(chan struct{})
+	var quicAddr string
+	hook := func(ctx context.Context) {
+		if err := dialQUICRawForTest(quicAddr); err == nil {
+			t.Error("关停钩子执行时 QUIC 监听仍然可连")
+		}
+		close(hookDone)
+	}
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "server.crt"), filepath.Join(dir, "server.key")
+	if err := crypto.GenerateSelfSignedCert(cert, key); err != nil {
+		t.Fatal(err)
+	}
+	srv, _, cancel, stopped := startRelayForShutdown(t, func(cfg *Config) {
+		cfg.QUICListenAddr = "127.0.0.1:0"
+		cfg.UseTLS = true
+		cfg.TLSCertFile = cert
+		cfg.TLSKeyFile = key
+	}, func(x *Server) { x.setShutdownForTest(hook) })
+	quicAddr = srv.QUICAddr().String()
+
+	// cancel 前后台持续拨 QUIC 连接，让 accept 循环与接入协程真实在跑。
+	stopDial := make(chan struct{})
+	dialerDone := make(chan struct{})
+	go func() {
+		defer close(dialerDone)
+		for {
+			select {
+			case <-stopDial:
+				return
+			default:
+			}
+			if err := dialQUICRawForTest(quicAddr); err != nil {
+				// cancel 之后拨号会失败：降频轮询直到测试放行。
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	}()
+
+	cancel()
+	waitHookAndServe(t, hookDone, stopped)
+	close(stopDial)
+	<-dialerDone
+}
+
+// TestShutdownDrainUnderConcurrentConns 关停与持续接入的新连接并发：Accept 循环退出、
+// 排空、关停钩子的整条链在 -race 下无竞态与 WaitGroup misuse。
+func TestShutdownDrainUnderConcurrentConns(t *testing.T) {
+	hookDone := make(chan struct{})
+	var srv *Server
+	hook := func(ctx context.Context) {
+		srv.clientsMu.RLock()
+		n := len(srv.clients)
+		srv.clientsMu.RUnlock()
+		if n != 0 {
+			t.Errorf("关停钩子执行时仍有 %d 条已登记连接", n)
+		}
+		drained := make(chan struct{})
+		go func() { srv.connWG.Wait(); close(drained) }()
+		select {
+		case <-drained:
+		case <-time.After(time.Second):
+			t.Error("关停钩子执行时连接协程尚未排空")
+		}
+		close(hookDone)
+	}
+	srv, addr, cancel, stopped := startRelayForShutdown(t, nil, func(x *Server) { x.setShutdownForTest(hook) })
+
+	// 持续接入并保持连接，制造与排空并发的 Add/Done 流量；cancel 后统一关闭。
+	var mu sync.Mutex
+	var held []net.Conn
+	stop := make(chan struct{})
+	dialerDone := make(chan struct{})
+	go func() {
+		defer close(dialerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			c, err := net.DialTimeout("tcp", addr, time.Second)
+			if err != nil {
+				// cancel 之后拨号会失败：降频轮询直到测试放行。
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			mu.Lock()
+			held = append(held, c)
+			mu.Unlock()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	// 有在途连接时再触发关停，让排空有真实可等的协程。
+	waitFor(t, func() bool {
+		srv.clientsMu.RLock()
+		defer srv.clientsMu.RUnlock()
+		return len(srv.clients) >= 3
+	}, "预热连接未登记")
+
+	cancel()
+	waitHookAndServe(t, hookDone, stopped)
+	close(stop)
+	<-dialerDone
+	mu.Lock()
+	for _, c := range held {
+		c.Close()
+	}
+	mu.Unlock()
+}
+
+// TestShutdownDrainWithBlockedConns 被封连接的回 alert 协程也要被排空等住：这些连接
+// 不在 clients 表里，只能靠 connWG 等它们退出（读 ClientHello 的 1 秒上限自然到期）。
+func TestShutdownDrainWithBlockedConns(t *testing.T) {
+	hookDone := make(chan struct{})
+	var srv *Server
+	hook := func(ctx context.Context) {
+		if n := len(srv.blockedNotice); n != 0 {
+			t.Errorf("关停钩子执行时仍有 %d 个回 alert 协程在途", n)
+		}
+		close(hookDone)
+	}
+	_, addr, cancel, stopped := startRelayForShutdown(t, func(cfg *Config) {
+		cfg.UseTLS = true
+		dir := t.TempDir()
+		cfg.TLSCertFile = filepath.Join(dir, "server.crt")
+		cfg.TLSKeyFile = filepath.Join(dir, "server.key")
+		if err := crypto.GenerateSelfSignedCert(cfg.TLSCertFile, cfg.TLSKeyFile); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Blocklist = bannedLocalhost(t)
+	}, func(x *Server) { srv = x; x.setShutdownForTest(hook) })
+
+	// 被封连接不发数据：回 alert 协程停在等 ClientHello（1 秒上限），稳定在途。
+	var held []net.Conn
+	t.Cleanup(func() {
+		for _, c := range held {
+			c.Close()
+		}
+	})
+	for i := 0; i < 3; i++ {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	waitFor(t, func() bool { return len(srv.blockedNotice) == 3 }, "三个回 alert 协程应在途")
+
+	cancel()
+	if d := waitHookAndServe(t, hookDone, stopped); d > 10*time.Second {
+		t.Fatalf("排空耗时 %v，疑似走了 deadline 兜底而非正常排空", d)
+	}
+}
+
+// snapshotDirNames 返回目录下的文件名（排序后），用于关停前后对比。
+func snapshotDirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	return names
+}
+
+// stableGoroutineCount 连续两次读到相同计数才算基线，避开临时尖峰；上限 2 秒。
+func stableGoroutineCount(t *testing.T) int {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	last := runtime.NumGoroutine()
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		n := runtime.NumGoroutine()
+		if n == last {
+			return n
+		}
+		last = n
+	}
+	return last
+}
+
+// TestShutdownNoLeftoverGoroutineOrNewFiles 未登记排空（默认状态）的关停与现在行为
+// 相同：一轮完整的 share/help 转发后关停，goroutine 回到基线附近，状态目录里没有新
+// 文件。
+func TestShutdownNoLeftoverGoroutineOrNewFiles(t *testing.T) {
+	dir := t.TempDir()
+	srv, addr, cancel, stopped := startRelayForShutdown(t, func(cfg *Config) {
+		cfg.StateDir = dir
+	}, nil)
+
+	// 一轮 share 注册 -> help 加入 -> 隧道帧转发。
+	share := dialLine(t, addr, false)
+	share.send(t, proto.MsgRegisterRequest, proto.RegisterRequest{ClientID: "cid-g1", Version: "v1.3.1", Host: "u@pc-linux x86_64"})
+	m := share.recv(t)
+	if m == nil || m.Type != proto.MsgRegisterResponse {
+		t.Fatal("注册失败")
+	}
+	var reg proto.RegisterResponse
+	if err := proto.DecodePayload(m, &reg); err != nil {
+		t.Fatal(err)
+	}
+	help := dialLine(t, addr, false)
+	help.send(t, proto.MsgJoinRequest, proto.JoinRequest{Code: reg.Code, Version: "v1.3.1"})
+	m = help.recv(t)
+	if m == nil || m.Type != proto.MsgJoinResponse {
+		t.Fatal("加入失败")
+	}
+	share.send(t, proto.MsgTunnelData, map[string]string{"data": "x"})
+	fwd := help.recv(t)
+	if fwd == nil || fwd.Type != proto.MsgTunnelData {
+		t.Fatal("隧道帧未转发到对端")
+	}
+	share.c.Close()
+	help.c.Close()
+	waitFor(t, func() bool {
+		srv.clientsMu.RLock()
+		defer srv.clientsMu.RUnlock()
+		return len(srv.clients) == 0
+	}, "转发结束后连接应全部退出")
+
+	baseline := stableGoroutineCount(t)
+	filesBefore := snapshotDirNames(t, dir)
+
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve 未在取消后返回")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > baseline+2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("关停后残留 goroutine：基线 %d，仍剩 %d", baseline, runtime.NumGoroutine())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	filesAfter := snapshotDirNames(t, dir)
+	if !reflect.DeepEqual(filesBefore, filesAfter) {
+		t.Fatalf("关停后状态目录内容变化: %v -> %v", filesBefore, filesAfter)
 	}
 }

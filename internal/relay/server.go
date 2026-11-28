@@ -254,6 +254,9 @@ type Server struct {
 	// （acceptQUICConn）、给被封连接回 alert 的（noticeBlocked）。关停排空时等它们全部
 	// 退出，保证之后不再有协程写客户端连接。
 	connWG sync.WaitGroup
+	// shutdownHook 关停排空入口，扩展接口启用时由装配登记；nil 表示未启用，Serve 收尾
+	// 不排空，行为与现在相同。必须 Start 前登记（Start 后只读），当前仅测试登记。
+	shutdownHook func(context.Context)
 	// directory 节点模式的列表（--directory-url）；nil 表示未开启，行为与没有这个功能时一样。NewServer 装配后只读。
 	directory *nodeDirectory
 }
@@ -423,6 +426,9 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 	if err != nil {
 		return err
 	}
+	// Accept 循环退出（return）后执行；defer 后进先出，QUIC 的收尾 defer 会先于它
+	// 关闭 QUIC 并等 serveQUIC 退出。
+	defer s.shutdown()
 
 	var qln *quicListener
 	if s.config.QUICListenAddr != "" {
@@ -479,6 +485,75 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 		}
 		s.dispatchConn(conn)
 	}
+}
+
+// shutdownTotalDeadline 关停排空的总预算：排空、事件收尾与扩展接口停止的全部工作都要
+// 在它之内完成，剩余时间留给进程退出前的名单保存等动作。后续步骤接入真实收尾时再
+// 细分各阶段的预算。
+const shutdownTotalDeadline = 20 * time.Second
+
+// shutdown 在 Accept 循环退出后执行（StartWithContextReady 的 defer，晚于 QUIC 收尾）。
+// 未登记关停排空时不做任何事：扩展接口关闭时关停就是「关监听、Serve 返回」，与现在
+// 完全相同。
+//
+// 登记了排空时按固定顺序收尾：
+//  1. 置 closing（拒绝新会话、新 join、新登记），关闭所有客户端连接；
+//  2. 带 deadline 排空 connWG，等在途连接处理协程退出；
+//  3. 最终事件投递（后续步骤接入）；
+//  4. 排空超时后残留协程的迟到投递补记（后续步骤接入）；
+//  5. 关停钩子（扩展接口收尾，当前仅测试登记）。
+func (s *Server) shutdown() {
+	if s.shutdownHook == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTotalDeadline)
+	defer cancel()
+
+	clients := s.sessions.Shutdown()
+	s.closeAllClients(clients)
+	s.drainConnWG(ctx)
+	// 最终事件投递在后续步骤接入。
+	// 排空超时后残留协程的迟到投递在后续步骤补记。
+	// 扩展接口停止在后续步骤接入。
+	s.shutdownHook(ctx)
+}
+
+// closeAllClients 关闭已登记的客户端连接与会话中的连接（两者有交集，重复关闭无害）。
+func (s *Server) closeAllClients(inSessions []*ClientConn) {
+	s.clientsMu.RLock()
+	clients := make([]*ClientConn, 0, len(s.clients)+len(inSessions))
+	for _, client := range s.clients {
+		clients = append(clients, client)
+	}
+	s.clientsMu.RUnlock()
+	clients = append(clients, inSessions...)
+	for _, client := range clients {
+		if client != nil && client.Conn != nil {
+			_ = client.Conn.Close()
+		}
+	}
+}
+
+// drainConnWG 等待在途连接处理协程退出。超时不无限等：残留协程持有的连接已被关闭，
+// 它们的写入只会失败丢弃，收尾照常往下走。
+func (s *Server) drainConnWG(ctx context.Context) {
+	drained := make(chan struct{})
+	go func() {
+		s.connWG.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		log.Printf("connection drain did not finish: %v", ctx.Err())
+	}
+}
+
+// setShutdownForTest 登记关停排空钩子，仅测试使用（生产装配在后续步骤接入）。必须
+// 在 Start 之前调用；登记后 Accept 循环退出的收尾会执行关停排空骨架，未登记则完全
+// 不排空。
+func (s *Server) setShutdownForTest(hook func(context.Context)) {
+	s.shutdownHook = hook
 }
 
 // dispatchConn 处理 TCP Accept 到的连接。QUIC 的对应入口是 acceptQUICConn：两者占连接
