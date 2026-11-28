@@ -258,7 +258,9 @@ func (l *EventLog) loadSegments(truncateTail bool) uint64 {
 			toTsMs:   scan.toTsMs,
 		}
 		l.insertSegRun(sr)
-		activeSR = sr
+		if isLast {
+			activeSR = sr // 只有序号最大的段才可能是活动段；前面的段都已封存
+		}
 		lastDisk = scan.last
 	}
 	switch {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -100,6 +101,9 @@ type EventLog struct {
 	failSeg atomic.Pointer[func() error]
 
 	wakeChs []chan struct{} // 挂起读者的唤醒通道，操作都在 l.mu 下
+
+	cacheMu     sync.Mutex // 保护读者偏移缓存（读者之间并发）
+	offsetCache map[offsetKey]offsetVal
 
 	dropMu           sync.Mutex // 保护生产端丢弃与迟到丢弃计数（投递方与写入者并发）
 	prod             relayext.DropCounts
@@ -492,6 +496,16 @@ func (l *EventLog) appendToDisk(e entry) error {
 		}
 	}
 	d := l.disk
+	// 段内序号必须连续、段名等于段内第一条记录的序号。重开后接上的活动段可能对不上
+	// 这条记录（崩溃恢复让序号跳到了预留上限）：有记录的段封存，空段删掉，都从新段写。
+	if d.active != nil && d.activeInRuns && d.active.run.last+1 != e.seq {
+		if err := l.rotateSegment(); err != nil {
+			return err
+		}
+	}
+	if d.active != nil && !d.activeInRuns && d.active.run.first != e.seq {
+		l.dropActiveSegment()
+	}
 	if d.active != nil && d.active.run.size+int64(len(e.line)) > l.cfg.SegmentMax {
 		if err := l.rotateSegment(); err != nil {
 			return err
@@ -552,18 +566,38 @@ func (l *EventLog) rotateSegment() error {
 	return nil
 }
 
-// degradeDisk 进入落盘降级：活动段截回最后一条完整记录，之后按只用内存处理（丢最旧
-// + 记丢弃区间），按 cfg.SpillRetry 间隔重试落盘。调用方持有 l.mu。
+// degradeDisk 进入落盘降级：活动段截回最后一条完整记录并封存（关写句柄），之后按只用
+// 内存处理（丢最旧 + 记丢弃区间），按 cfg.SpillRetry 间隔重试落盘；恢复后从新段开始，
+// 保证每个段内部的序号连续——降级期间丢掉的序号只会出现在段与段、段与内存块之间。
+// 还没有完整记录的段（不在读者视图里）直接删掉。调用方持有 l.mu。
 func (l *EventLog) degradeDisk(cause error) {
 	if d := l.disk; d != nil && d.active != nil {
 		if err := d.active.rollback(); err != nil {
 			log.Printf("ext api: truncate segment after write failure: %v", err)
 		}
+		l.dropActiveSegment()
 	}
 	l.degraded = true
 	l.spillAt = l.now()
 	l.spillState = relayext.SpillDegraded
 	log.Printf("ext api: event spill failed, memory only for now: %v", cause)
+}
+
+// dropActiveSegment 关掉活动段的写句柄；它还不在读者视图里（没有完整记录）时连文件
+// 一起删掉。调用方持有 l.mu。
+func (l *EventLog) dropActiveSegment() {
+	d := l.disk
+	if d.active == nil {
+		return
+	}
+	_ = d.active.close()
+	if !d.activeInRuns {
+		if err := os.Remove(d.active.run.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("ext api: remove empty segment: %v", err)
+		}
+	}
+	d.active = nil
+	d.activeInRuns = false
 }
 
 // flushProducerDrops 生产端丢弃计数非零时补发一条 dropped（它自己拿序号）并清零计数。

@@ -101,6 +101,11 @@ func (l *EventLog) handleCtl(c ctlMsg) bool {
 		if m.done != nil {
 			close(m.done)
 		}
+	case ackMsg:
+		l.applyAck(m.seq)
+		if m.done != nil {
+			close(m.done)
+		}
 	}
 	return false
 }
