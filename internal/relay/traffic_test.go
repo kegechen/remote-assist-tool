@@ -302,7 +302,14 @@ func TestTrafficDisabledForwardsWithoutCounters(t *testing.T) {
 }
 
 // 开启计数不增加转发路径上的内存分配次数（对比同样的转发，一次开、一次关）。
+//
+// 只在非 race 下验证：AllocsPerRun 在 race 插桩下有本底抖动（同一段代码的测量值在两次运行间
+// 可差 1 次，见 blocklist 包对度量型用例的同样处理），会间歇性假失败；分配计数这个断言本身
+// 与 race 检测无关。
 func TestTrafficCountingAddsNoAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("AllocsPerRun 在 race 插桩下有本底抖动，分配计数只在非 race 下验证")
+	}
 	allocsPerForward := func(enable bool, code string) float64 {
 		srv := newTrafficServer(t, enable)
 		// 用丢弃写入的连接，免得缓冲区增长的分配混进来。
