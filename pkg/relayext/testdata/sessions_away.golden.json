@@ -24,7 +24,7 @@
         "addr": "198.51.100.20:50005",
         "connected_at": 1732770030
       },
-      "conn_mode": "waiting",
+      "conn_mode": "",
       "relay_bytes": {
         "up": 0,
         "down": 0,

@@ -1,0 +1,177 @@
+package relay
+
+import (
+	"net"
+	"sort"
+	"time"
+
+	"github.com/remote-assist/tool/pkg/relayext"
+)
+
+// 线上类型以 relayext 为准，relay 用类型别名引用同一份定义，避免两处漂移。
+type (
+	SessionView    = relayext.SessionView
+	PeerView       = relayext.PeerView
+	RelayBytesView = relayext.RelayBytesView
+)
+
+// 会话快照的连接方式常量。
+const (
+	ConnModeWaiting = relayext.ConnModeWaiting
+	ConnModeRelay   = relayext.ConnModeRelay
+	ConnModeP2P     = relayext.ConnModeP2P
+)
+
+// peerView 把一端连接复制成快照里的对端块。调用方持 sm.mu（读锁）：
+// 会话上的地址字段稳定，ClientConn 的身份字段发布后不变。
+func peerView(c *ClientConn, publicAddr, privateAddr, nat string) PeerView {
+	v := PeerView{
+		ConnID:      c.ID,
+		ClientID:    c.ClientID,
+		Host:        c.Host,
+		Version:     c.Version,
+		PublicAddr:  publicAddr,
+		PrivateAddr: privateAddr,
+		NAT:         nat,
+	}
+	if !c.ConnectedAt.IsZero() {
+		v.ConnectedAt = c.ConnectedAt.Unix()
+	}
+	if c.Conn != nil {
+		v.Addr = c.Conn.RemoteAddr()
+	}
+	return v
+}
+
+// hostOnly 取 "ip:port" 里的 IP；没有端口（SplitHostPort 出错）时原样返回。
+func hostOnly(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return host
+}
+
+// Snapshot 取所有 share 在线的会话快照。锁内只复制标量、不做 I/O 与日志；
+// 不持有任何指向 relay 内部结构的指针。
+//
+// share 已掉线的会话（Share == nil）不在这里：relay 会把会话和码保留到 TTL，share 可以
+// 用原码重连（ReuseSession/GetSessionByClientID），但 share 不在的会话不是一条活跃连接，
+// 不能以幽灵行的形式出现在快照里。share 重连后重新出现；否则 CleanupExpired 到 TTL 删除。
+func (sm *SessionManager) Snapshot() []SessionView {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.snapshotLocked()
+}
+
+// SnapshotWithShareAway 在同一把锁下一起取 Snapshot 与 share 暂时掉线但协助端仍连着的会话
+// （见 shareAwayLocked）。分两次取时，share 恰好在两次之间掉线或回来的会话会两边都漏掉或重复，
+// 外部工具据此判断「会话是否仍在使用」时就会出错。
+func (sm *SessionManager) SnapshotWithShareAway() (views, away []SessionView) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.snapshotLocked(), sm.shareAwayLocked()
+}
+
+// snapshotLocked 见 Snapshot；调用方持有 sm.mu。
+func (sm *SessionManager) snapshotLocked() []SessionView {
+	sampledAt := time.Now().UnixMilli()
+	views := make([]SessionView, 0, len(sm.sessions))
+	for _, session := range sm.sessions {
+		if session.Share == nil {
+			continue
+		}
+		v := SessionView{
+			SessionID:   session.ID,
+			Code:        session.Code,
+			ShareNAT:    session.ShareNATType,
+			HelpOnline:  session.Help != nil && session.pendingHelpID == "",
+			CreatedAt:   session.CreatedAt.Unix(),
+			ExpiresAt:   session.ExpiresAt.Unix(),
+			SampledAtMS: sampledAt,
+			ConnMode:    ConnModeWaiting,
+		}
+		// RelayBytes 本仓库尚不计数，恒为零值。
+		if v.HelpOnline {
+			v.ConnMode = ConnModeRelay
+		}
+		share := session.Share
+		v.ShareVersion = share.Version
+		v.ShareHost = share.Host
+		if share.Conn != nil {
+			v.ShareIP = hostOnly(share.Conn.RemoteAddr())
+		}
+		v.Share = peerView(share, session.SharePublicAddr, session.SharePrivateAddr, session.ShareNATType)
+		v.Share.STUNServer, v.Share.STUNMs = session.ShareSTUN, session.ShareSTUNMs
+		v.Share.PublicAddrGuessed = session.SharePublicGuessed
+		if help := session.Help; help != nil {
+			v.HelpVersion = help.Version
+			v.HelpHost = help.Host
+			if help.Conn != nil {
+				v.HelpIP = hostOnly(help.Conn.RemoteAddr())
+			}
+			hv := peerView(help, session.HelpPublicAddr, session.HelpPrivateAddr, session.HelpNATType)
+			hv.STUNServer, hv.STUNMs = session.HelpSTUN, session.HelpSTUNMs
+			hv.PublicAddrGuessed = session.HelpPublicGuessed
+			v.Help = &hv
+			v.HelpReconnecting = session.pendingHelpID != ""
+			if share.Conn != nil && help.Conn != nil {
+				v.SameNetwork = detectSameNetwork(
+					share.Conn.RemoteAddr(), help.Conn.RemoteAddr(),
+					session.SharePrivateAddr, session.HelpPrivateAddr,
+				)
+			}
+		}
+		views = append(views, v)
+	}
+	// 稳定排序：sm.sessions 是 map，遍历顺序随机，外部工具按固定周期取快照时行顺序会跳。
+	// 按创建时间、再按会话 ID 升序。
+	sort.Slice(views, func(i, j int) bool {
+		if views[i].CreatedAt != views[j].CreatedAt {
+			return views[i].CreatedAt < views[j].CreatedAt
+		}
+		return views[i].SessionID < views[j].SessionID
+	})
+	return views
+}
+
+// shareAwayLocked 列出 share 暂时掉线、协助端仍连着的会话：Snapshot 为了不显示幽灵行跳过了
+// share 不在的会话，判断「会话是否仍在使用」不能漏掉这些。只填会话本身与协助端一侧的字段
+// （share 不在线，没有 share 信息）。调用方持有 sm.mu。
+func (sm *SessionManager) shareAwayLocked() []SessionView {
+	sampledAt := time.Now().UnixMilli()
+	var views []SessionView
+	for _, session := range sm.sessions {
+		if session.Share != nil || session.closed || session.Help == nil {
+			continue
+		}
+		v := SessionView{
+			SessionID:        session.ID,
+			Code:             session.Code,
+			HelpOnline:       session.pendingHelpID == "",
+			HelpReconnecting: session.pendingHelpID != "",
+			CreatedAt:        session.CreatedAt.Unix(),
+			ExpiresAt:        session.ExpiresAt.Unix(),
+			SampledAtMS:      sampledAt,
+		}
+		if help := session.Help; help != nil {
+			v.HelpVersion = help.Version
+			v.HelpHost = help.Host
+			if help.Conn != nil {
+				v.HelpIP = hostOnly(help.Conn.RemoteAddr())
+			}
+			v.Help = &PeerView{}
+			*v.Help = peerView(help, session.HelpPublicAddr, session.HelpPrivateAddr, session.HelpNATType)
+			v.Help.STUNServer, v.Help.STUNMs = session.HelpSTUN, session.HelpSTUNMs
+			v.Help.PublicAddrGuessed = session.HelpPublicGuessed
+		}
+		views = append(views, v)
+	}
+	sort.Slice(views, func(i, j int) bool {
+		if views[i].CreatedAt != views[j].CreatedAt {
+			return views[i].CreatedAt < views[j].CreatedAt
+		}
+		return views[i].SessionID < views[j].SessionID
+	})
+	return views
+}

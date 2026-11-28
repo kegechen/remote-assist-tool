@@ -135,7 +135,7 @@ func sharedHelpSessions() []SessionView {
 }
 
 // awayHelpOnlyView：share 暂时掉线、协助端还连着的会话，只有会话本身与协助端一侧的字段；
-// share 一侧的非 omitempty 字段照样输出空值。
+// share 一侧的非 omitempty 字段照样输出空值，连接方式留空（share 不在线，没有可描述的数据面）。
 func awayHelpOnlyView() SessionView {
 	return SessionView{
 		SessionID:   "s-away",
@@ -150,7 +150,7 @@ func awayHelpOnlyView() SessionView {
 			ConnID: "c-help-3", Host: "user@help-host windows amd64", Version: "v1.3.1",
 			Addr: "198.51.100.20:50005", ConnectedAt: 1732770030,
 		},
-		ConnMode:    ConnModeWaiting,
+		ConnMode:    "",
 		SampledAtMS: sampledAt,
 	}
 }

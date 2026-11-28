@@ -150,7 +150,7 @@ func TestActivateDataPlaneRejectsUnknownSession(t *testing.T) {
 // 的 IP 当作会话成员，同网判断也会拿它的内网地址去算。
 func TestJoinClearsPreviousHelpAdvert(t *testing.T) {
 	sm, session, _, helpA := newPairedSession(t)
-	sm.UpdatePeerAddr(helpA.ID, "58.1.2.3:6000", "10.9.9.9:6000", "cone")
+	sm.UpdatePeerAddr(helpA.ID, "58.1.2.3:6000", "10.9.9.9:6000", "cone", "", 0, false)
 	if sm.DisconnectClient(helpA.ID) == nil {
 		t.Fatal("disconnect help A")
 	}

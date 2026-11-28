@@ -53,7 +53,7 @@ func TestIsActiveDataSourceAcceptsSessionEndpoints(t *testing.T) {
 func TestIsActiveDataSourceIgnoresPort(t *testing.T) {
 	sm, session := newSessionWithAddrs(t, "203.0.113.10:5000", "198.51.100.20:6000")
 
-	sm.UpdatePeerAddr("share-src", "203.0.113.10:41001", "192.168.1.5:41001", "symmetric")
+	sm.UpdatePeerAddr("share-src", "203.0.113.10:41001", "192.168.1.5:41001", "symmetric", "", 0, false)
 	// 换了外部端口的同一个 IP 仍应放行。
 	if !sm.IsActiveDataSource(session.ID, net.ParseIP("203.0.113.10")) {
 		t.Fatal("同 IP 换端口必须仍然放行，否则对称 NAT 回退失效")
@@ -65,7 +65,7 @@ func TestIsActiveDataSourceIgnoresPort(t *testing.T) {
 func TestIsActiveDataSourceAcceptsAdvertisedPrivateAddr(t *testing.T) {
 	sm, session := newSessionWithAddrs(t, "203.0.113.10:5000", "198.51.100.20:6000")
 
-	sm.UpdatePeerAddr("help-src", "198.51.100.20:7000", "10.1.2.3:7000", "cone")
+	sm.UpdatePeerAddr("help-src", "198.51.100.20:7000", "10.1.2.3:7000", "cone", "", 0, false)
 	if !sm.IsActiveDataSource(session.ID, net.ParseIP("10.1.2.3")) {
 		t.Fatal("已通告的私网地址应被接受")
 	}

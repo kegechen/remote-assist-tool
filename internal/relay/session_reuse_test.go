@@ -75,8 +75,8 @@ func TestReuseSessionWithHelpDetachesOldHelp(t *testing.T) {
 
 func TestReuseSessionClearsStaleEndpointIdentity(t *testing.T) {
 	sm, session := newSessionWithAddrs(t, "203.0.113.10:5000", "198.51.100.20:6000")
-	sm.UpdatePeerAddr("share-src", "203.0.113.10:41001", "192.168.1.5:41001", "symmetric")
-	sm.UpdatePeerAddr("help-src", "198.51.100.20:41002", "192.168.1.6:41002", "cone")
+	sm.UpdatePeerAddr("share-src", "203.0.113.10:41001", "192.168.1.5:41001", "symmetric", "", 0, false)
+	sm.UpdatePeerAddr("help-src", "198.51.100.20:41002", "192.168.1.6:41002", "cone", "", 0, false)
 
 	newShare := &ClientConn{ID: "share-new", ClientID: "cid-src", Conn: &addrConn{addr: "198.51.100.77:7000"}}
 	if _, ok := sm.ReuseSessionByClientID("cid-src", newShare); !ok {

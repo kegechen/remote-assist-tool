@@ -923,10 +923,11 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 	wrapped := &connWrapper{Conn: conn}
 
 	client := &ClientConn{
-		ID:       clientID,
-		Conn:     wrapped,
-		Send:     make(chan []byte, 100),
-		remoteIP: host,
+		ID:          clientID,
+		Conn:        wrapped,
+		Send:        make(chan []byte, 100),
+		remoteIP:    host,
+		ConnectedAt: time.Now(),
 	}
 
 	// 先登记再打日志：撞键时 registerClient 会换一个 ID，日志里必须是最终生效的那个，
@@ -1487,6 +1488,7 @@ func (s *Server) handlePeerAddrAdvertise(client *ClientConn, msg *proto.Message)
 
 	// 当 STUN 失败导致公网地址为空时，使用 TCP 连接的源 IP 作为回退
 	// 注意：TCP 源 IP 是正确的，但 UDP 端口未知，所以用对端的 STUN 端口（如果有）
+	publicGuessed := false
 	if advert.PublicAddr == "" && client.Conn != nil {
 		remoteAddr := client.Conn.RemoteAddr()
 		if host, _, err := net.SplitHostPort(remoteAddr); err == nil && host != "" {
@@ -1494,6 +1496,7 @@ func (s *Server) handlePeerAddrAdvertise(client *ClientConn, msg *proto.Message)
 			_, privPort, _ := net.SplitHostPort(advert.PrivateAddr)
 			if privPort != "" && privPort != "0" {
 				advert.PublicAddr = net.JoinHostPort(host, privPort)
+				publicGuessed = true
 				s.logP2PSampled("Using TCP source IP as public address fallback for %s", client.ID)
 			} else {
 				s.logP2PSampled("STUN fallback unavailable for %s", client.ID)
@@ -1501,10 +1504,40 @@ func (s *Server) handlePeerAddrAdvertise(client *ClientConn, msg *proto.Message)
 		}
 	}
 
-	update := s.sessions.UpdatePeerAddr(client.ID, advert.PublicAddr, advert.PrivateAddr, advert.NATType)
+	stunSource := sanitizeSTUNSource(advert.STUNServer)
+	stunMs := int64(0)
+	if stunSource != "" {
+		stunMs = clampSTUNMs(advert.STUNMs)
+	}
+	update := s.sessions.UpdatePeerAddr(client.ID, advert.PublicAddr, advert.PrivateAddr, advert.NATType, stunSource, stunMs, publicGuessed)
 	if update != nil {
 		s.sendPeerAddrReady(update.Peer, advert.PublicAddr, advert.PrivateAddr, update.IsShareSide, update.SameNetwork, update.NATType)
 	}
+}
+
+// maxSTUNSourceLen 限制上报的 STUN 来源长度：要存进会话、在快照里展示与分组。
+const maxSTUNSourceLen = 64
+
+// sanitizeSTUNSource 校验客户端上报的 STUN 来源（不可信）：规则与下发给客户端的列表相同
+// （p2p.CheckSTUNServer），总长不超过 maxSTUNSourceLen，统一转小写（域名不分大小写，按同一
+// 来源分组）。不合法返回 ""（按未上报处理），不把任意字符串写进会话快照。
+func sanitizeSTUNSource(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" || len(s) > maxSTUNSourceLen || p2p.CheckSTUNServer(s) != nil {
+		return ""
+	}
+	return s
+}
+
+// clampSTUNMs 把上报的发现耗时截到 [0, 60s]。
+func clampSTUNMs(ms int64) int64 {
+	if ms < 0 {
+		return 0
+	}
+	if ms > 60000 {
+		return 60000
+	}
+	return ms
 }
 
 // sendPeerAddrReady 发送对等端地址就绪消息
@@ -1625,6 +1658,19 @@ func (s *Server) registerClient(client *ClientConn) string {
 		log.Printf("Client ID collision on %s, regenerating", client.ID)
 		client.ID = generateClientID()
 	}
+}
+
+// SessionsSnapshot 返回当前所有会话的只读快照（深拷贝，无内部指针逸出），
+// 供扩展接口向外部工具描述会话状态。
+func (s *Server) SessionsSnapshot() []SessionView {
+	return s.sessions.Snapshot()
+}
+
+// SessionsWithShareAway 同一时刻的 SessionsSnapshot 与 share 暂时掉线但协助端仍连着的会话
+// （见 SessionManager.SnapshotWithShareAway）。外部工具用两者判断「会话是否仍在使用」，
+// 分开取会把恰好在两次之间掉线或回来的会话数错。
+func (s *Server) SessionsWithShareAway() (views, away []SessionView) {
+	return s.sessions.SnapshotWithShareAway()
 }
 
 // Blocklist 返回生效的黑名单；停用（未配置或源 IP 不可信）时为 nil。

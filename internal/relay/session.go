@@ -66,7 +66,9 @@ type ClientConn struct {
 	reuseToken         string // register 首帧写入：share 回传的复用令牌（持有证明），见 reuse.go
 	// directoryPos register/join 首帧写入：客户端缓存的节点列表位置；nil 表示没声明 directory_serial（旧客户端）。
 	directoryPos *directoryPosition
-	Conn         Conn
+	// ConnectedAt 连接接入 relay 的时刻。serveConn 构造时写入、发布进会话前不再改动，可无锁读。
+	ConnectedAt time.Time
+	Conn        Conn
 	Send         chan []byte
 	writeMu      sync.Mutex // 串行化对 Conn 的并发写：转发对端消息、心跳 echo、P2P 推送等可能来自不同 goroutine，无锁并发 Write 会交错撕裂单行 JSON 帧
 
@@ -105,8 +107,19 @@ type TunnelSession struct {
 	HelpPublicAddr   string // Help 端公网地址
 	HelpPrivateAddr  string // Help 端内网地址
 	HelpNATType      string // Help 端 NAT 类型
-	P2PEnabled       bool   // 是否启用 P2P
-	closed           bool
+	// ShareSTUN/HelpSTUN 与 *STUNMs：两端上报的实际采用 STUN 服务器与发现耗时
+	// （已校验，见 UpdatePeerAddr）。
+	ShareSTUN   string
+	ShareSTUNMs int64
+	HelpSTUN    string
+	HelpSTUNMs  int64
+	// SharePublicGuessed/HelpPublicGuessed：对应公网地址是 relay 按 TCP 来源 IP 推测的
+	// （客户端通告里为空，即 STUN 全部无应答），见 handlePeerAddrAdvertise。随地址一起清空。
+	SharePublicGuessed bool
+	HelpPublicGuessed  bool
+	P2PEnabled         bool // 是否启用 P2P
+
+	closed bool
 	mu               sync.Mutex
 	shareReady       bool // RegisterResponse 已发送后才允许 Help Join，防 SessionReady 抢在注册响应前到达
 
@@ -450,6 +463,9 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	session.HelpPublicAddr = ""
 	session.HelpPrivateAddr = ""
 	session.HelpNATType = ""
+	session.ShareSTUN, session.ShareSTUNMs = "", 0
+	session.HelpSTUN, session.HelpSTUNMs = "", 0
+	session.SharePublicGuessed, session.HelpPublicGuessed = false, false
 	session.shareReady = false
 	session.dataPlaneReady = false
 	sm.byConnID[newShare.ID] = session
@@ -561,6 +577,9 @@ func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessi
 	// 新 help 的地址通告等它自己上报。不清空的话 UDP 中继仍把上一位 help 的 IP 当作会话成员，
 	// 同网判断也会拿它的内网地址去算。
 	session.HelpPublicAddr, session.HelpPrivateAddr, session.HelpNATType = "", "", ""
+	// STUN 来源与推测标志同样等新 help 自己上报，不能把上一位 help 的记到它头上。
+	session.HelpSTUN, session.HelpSTUNMs = "", 0
+	session.HelpPublicGuessed = false
 	sm.byConnID[help.ID] = session
 	// 新 Help 换代：数据面保持未就绪，待调用方失效旧 UDP entry 后再 ActivateDataPlane。
 	session.dataPlaneReady = false
@@ -960,8 +979,10 @@ type PeerAddrUpdate struct {
 	NATType     string // 本端 NAT 类型（透传给对端）
 }
 
-// UpdatePeerAddr updates a client's peer addresses and returns the paired client info
-func (sm *SessionManager) UpdatePeerAddr(clientID string, publicAddr, privateAddr, natType string) *PeerAddrUpdate {
+// UpdatePeerAddr 记录一端的地址通告（公网/内网地址、NAT 类型，以及已由调用方校验过的
+// 实际采用 STUN 服务器与发现耗时；publicGuessed 表示公网地址是 relay 按 TCP 来源 IP 推测的），
+// 返回需要转告的对端信息。
+func (sm *SessionManager) UpdatePeerAddr(clientID string, publicAddr, privateAddr, natType, stunServer string, stunMs int64, publicGuessed bool) *PeerAddrUpdate {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -973,6 +994,8 @@ func (sm *SessionManager) UpdatePeerAddr(clientID string, publicAddr, privateAdd
 		session.SharePublicAddr = publicAddr
 		session.SharePrivateAddr = privateAddr
 		session.ShareNATType = natType
+		session.ShareSTUN, session.ShareSTUNMs = stunServer, stunMs
+		session.SharePublicGuessed = publicGuessed
 		if session.Help != nil {
 			sameNet := detectSameNetwork(
 				session.Share.Conn.RemoteAddr(), session.Help.Conn.RemoteAddr(),
@@ -986,6 +1009,8 @@ func (sm *SessionManager) UpdatePeerAddr(clientID string, publicAddr, privateAdd
 		session.HelpPublicAddr = publicAddr
 		session.HelpPrivateAddr = privateAddr
 		session.HelpNATType = natType
+		session.HelpSTUN, session.HelpSTUNMs = stunServer, stunMs
+		session.HelpPublicGuessed = publicGuessed
 		if session.Share != nil {
 			sameNet := detectSameNetwork(
 				session.Share.Conn.RemoteAddr(), session.Help.Conn.RemoteAddr(),
