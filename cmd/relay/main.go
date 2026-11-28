@@ -96,12 +96,16 @@ func main() {
 func runForegroundRelay(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	// 首个停止信号送达（ctx 取消）后立即恢复系统默认处置：再有 Ctrl+C / SIGTERM 直接
-	// 终止进程，不等关停流程走完。cancel 与 NotifyContext 的取消函数等价（幂等），
-	// 正常退出路径 defer cancel() 再次调用无副作用。
-	restoreDefaultSignalAfterFirstStop(ctx, cancel)
+	hooks := relayHooks{
+		// 只有扩展接口打开时关停才会变慢，也只有这时才允许再按一次 Ctrl+C 强制退出；没打开
+		// 时与以前相同：后续信号被忽略，关停与退出前的保存照常走完。cancel 与 NotifyContext
+		// 的取消函数等价（幂等），正常退出路径 defer cancel() 再次调用无副作用。
+		onExtInstalled: func(h *extapi.Host) {
+			allowForceExitAfterFirstStop(ctx, cancel, func() bool { return h.Sink() != nil })
+		},
+	}
 
-	if err := runRelay(ctx, args, stdout, stderr); err != nil {
+	if err := runRelayWithHooks(ctx, args, stdout, stderr, hooks); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -111,15 +115,34 @@ func runForegroundRelay(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// restoreDefaultSignalAfterFirstStop 在第一个停止信号送达（ctx 取消）后恢复系统默认
-// 的信号处置：NotifyContext 的 stop 会注销信号转发，此后再有 Ctrl+C / SIGTERM 按默认
-// 处置立即终止进程，前台用户在关停变慢时有一条立即退出的通道。代价与强杀相同——
-// 跳过退出前的保存动作（收到首个信号时的提示在后续步骤接入）。
-func restoreDefaultSignalAfterFirstStop(ctx context.Context, stop func()) {
+// forceExitHint 是允许强制退出时，收到首个停止信号后打印的提示。
+const forceExitHint = "Shutting down; press Ctrl+C again to force exit (unsaved blocklist changes may be lost)"
+
+// allowForceExitAfterFirstStop 在第一个停止信号送达（ctx 取消）后，若 slowShutdown 报告关停
+// 会变慢（扩展接口已打开：要排空连接、收尾事件日志，最长约 20 秒），就打印一行提示并调用
+// stop 恢复系统默认的信号处置：NotifyContext 的 stop 会注销信号转发，此后再有 Ctrl+C /
+// SIGTERM 按默认处置立即终止进程，前台用户有一条立即退出的通道。代价与强杀相同——跳过
+// 退出前的名单保存，事件日志下次启动按崩溃恢复。
+//
+// slowShutdown 报告 false 时什么也不做：关停与以前一样很快完成，后续信号照旧被忽略，不会
+// 打断退出前的保存。
+func allowForceExitAfterFirstStop(ctx context.Context, stop func(), slowShutdown func() bool) {
 	go func() {
 		<-ctx.Done()
+		if !slowShutdown() {
+			return
+		}
+		log.Print(forceExitHint)
 		stop()
 	}()
+}
+
+// relayHooks 是 runRelayWithHooks 的可选回调，均可为 nil。
+type relayHooks struct {
+	// onReady 在 relay 开始接受连接时调用（见 relay.Server.StartWithContextReady）。
+	onReady func()
+	// onExtInstalled 在扩展接口装配成功后、relay 启动之前调用一次；装配失败或没有开启时不调用。
+	onExtInstalled func(h *extapi.Host)
 }
 
 func runRelay(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -127,6 +150,10 @@ func runRelay(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 }
 
 func runRelayWithReady(ctx context.Context, args []string, stdout, stderr io.Writer, onReady func()) error {
+	return runRelayWithHooks(ctx, args, stdout, stderr, relayHooks{onReady: onReady})
+}
+
+func runRelayWithHooks(ctx context.Context, args []string, stdout, stderr io.Writer, hooks relayHooks) error {
 	opts, err := parseRelayOptions(args, stderr)
 	if err != nil {
 		return err
@@ -205,13 +232,16 @@ func runRelayWithReady(ctx context.Context, args []string, stdout, stderr io.Wri
 		log.Printf("WARNING: Running in plain mode (INSECURE - for development only)")
 	}
 	if hc, ok := extHostConfig(opts); ok {
-		if _, err := extapi.Install(server, hc); err != nil {
+		if h, err := extapi.Install(server, hc); err != nil {
 			log.Printf("WARNING: extension API disabled: %v", err)
 		} else {
 			log.Printf("Extension API enabled on %s (key file: %s)", hc.Listen, hc.KeyFile)
+			if hooks.onExtInstalled != nil {
+				hooks.onExtInstalled(h)
+			}
 		}
 	}
-	if err := server.StartWithContextReady(ctx, onReady); err != nil {
+	if err := server.StartWithContextReady(ctx, hooks.onReady); err != nil {
 		return fmt.Errorf("server: %w", err)
 	}
 	return nil

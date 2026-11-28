@@ -165,6 +165,12 @@ func freeLoopbackPort(t *testing.T) int {
 // 等它就绪，返回停止函数（取消并等 runRelay 返回）。
 func startTestRelay(t *testing.T, extra ...string) func() {
 	t.Helper()
+	return startTestRelayHooks(t, relayHooks{}, extra...)
+}
+
+// startTestRelayHooks 同 startTestRelay，另外带上 hooks（其中的 onReady 由本函数接管）。
+func startTestRelayHooks(t *testing.T, hooks relayHooks, extra ...string) func() {
+	t.Helper()
 	t.Setenv("REMOTE_RELAY_LIMITS_FILE", "")
 	args := append([]string{
 		"--plain", "--listen", "127.0.0.1:" + strconv.Itoa(freeLoopbackPort(t)),
@@ -174,7 +180,8 @@ func startTestRelay(t *testing.T, extra ...string) func() {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	var stdout, stderr bytes.Buffer
-	go func() { done <- runRelayWithReady(ctx, args, &stdout, &stderr, func() { close(ready) }) }()
+	hooks.onReady = func() { close(ready) }
+	go func() { done <- runRelayWithHooks(ctx, args, &stdout, &stderr, hooks) }()
 	select {
 	case <-ready:
 	case err := <-done:
@@ -271,6 +278,33 @@ func TestRunRelayWithExtAPI(t *testing.T) {
 	assertNotListening(t, extAddr)
 	if _, err := os.Stat(filepath.Join(stateDir, "ext-events", "meta.json")); err != nil {
 		t.Fatalf("开启落盘时事件日志元数据应在状态目录里：%v", err)
+	}
+}
+
+// onExtInstalled 只在扩展接口装配成功时回调一次（前台运行据此决定首个停止信号之后是否允许
+// 强制退出），回调拿到的宿主在 relay 就绪时已经打开；扩展接口关闭、监听地址不是 loopback
+// 字面量、缺少密钥文件位置时都不回调。
+func TestRunRelayExtInstalledHook(t *testing.T) {
+	var hosts []*extapi.Host
+	stop := startTestRelayHooks(t, relayHooks{onExtInstalled: func(h *extapi.Host) { hosts = append(hosts, h) }},
+		"--state-dir", t.TempDir(), "--ext-listen", "127.0.0.1:"+strconv.Itoa(freeLoopbackPort(t)))
+	if len(hosts) != 1 || hosts[0] == nil || hosts[0].Sink() == nil {
+		t.Fatalf("扩展接口开启：回调 %d 次（%v），应恰好一次且宿主已打开", len(hosts), hosts)
+	}
+	stop()
+
+	port := strconv.Itoa(freeLoopbackPort(t))
+	for _, args := range [][]string{
+		{"--state-dir", t.TempDir()},
+		{"--state-dir", t.TempDir(), "--ext-listen", "localhost:" + port},
+		{"--ext-listen", "127.0.0.1:" + port},
+	} {
+		called := false
+		stop := startTestRelayHooks(t, relayHooks{onExtInstalled: func(*extapi.Host) { called = true }}, args...)
+		stop()
+		if called {
+			t.Errorf("参数 %q：扩展接口没有开启，不应回调 onExtInstalled", args)
+		}
 	}
 }
 
