@@ -89,6 +89,10 @@ func main() {
 func runForegroundRelay(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	// 首个停止信号送达（ctx 取消）后立即恢复系统默认处置：再有 Ctrl+C / SIGTERM 直接
+	// 终止进程，不等关停流程走完。cancel 与 NotifyContext 的取消函数等价（幂等），
+	// 正常退出路径 defer cancel() 再次调用无副作用。
+	restoreDefaultSignalAfterFirstStop(ctx, cancel)
 
 	if err := runRelay(ctx, args, stdout, stderr); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -98,6 +102,17 @@ func runForegroundRelay(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// restoreDefaultSignalAfterFirstStop 在第一个停止信号送达（ctx 取消）后恢复系统默认
+// 的信号处置：NotifyContext 的 stop 会注销信号转发，此后再有 Ctrl+C / SIGTERM 按默认
+// 处置立即终止进程，前台用户在关停变慢时有一条立即退出的通道。代价与强杀相同——
+// 跳过退出前的保存动作（收到首个信号时的提示在后续步骤接入）。
+func restoreDefaultSignalAfterFirstStop(ctx context.Context, stop func()) {
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 }
 
 func runRelay(ctx context.Context, args []string, stdout, stderr io.Writer) error {
