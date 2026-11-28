@@ -309,6 +309,15 @@ func stopP2PSession(mgr shareP2PManager, tunnel *p2p.UDPTunnel, done chan struct
 	}
 }
 
+// hasLiveP2PTunnel 报告当前是否有存活的 P2P 直连隧道，经心跳与注册上报给 relay 维护
+// P2P 租约。只用于让会话快照显示连接方式，隧道去留不看它。
+func (s *ShareMode) hasLiveP2PTunnel() bool {
+	s.p2pMu.Lock()
+	tunnel := s.p2pTunnel
+	s.p2pMu.Unlock()
+	return tunnel != nil && tunnel.IsAlive()
+}
+
 // p2pEpochValid 报告调用方持有的 epoch 是否仍是当前轮次。升级 goroutine 在碰任何
 // 共享状态（daemon / 隧道登记）之前都要过这一关。
 func (s *ShareMode) p2pEpochValid(epoch uint64) bool {
@@ -506,6 +515,10 @@ func (s *ShareMode) Run() (string, time.Time, error) {
 	// 持久守护：连接/注册/隧道任何环节出错（EOF、relay 重启、网络抖动、协助码过期…）
 	// 都【不退出】，一律退避重连重注册，只能由信号（Ctrl+C / systemctl stop）终止。
 	// 初次连接+注册也走无限退避：relay 暂时不可达不应让 share 直接退出。
+
+	// 心跳里持续上报 P2P 隧道存活状态，relay 据此维护 P2P 租约（供会话快照显示连接方式）。
+	s.client.heartbeatStatusFunc = s.hasLiveP2PTunnel
+
 	s.reconnectWithBackoff()
 
 	// rapidFails：连续"建立即断"的会话数，用于防热循环退避（见 rapidReconnectBackoff）。
@@ -708,6 +721,8 @@ func (s *ShareMode) register() error {
 	req := &proto.RegisterRequest{
 		ClientID: clientID, Version: version.Info(), Host: hostInfo, SupportsUpdateNotice: true,
 		SupportsStickyCode: true,
+		// P2P 租约：重连时告诉 relay 隧道仍通，供会话快照显示连接方式。
+		P2PAlive: s.hasLiveP2PTunnel(),
 	}
 	// 携带进程内缓存的码：首次注册为空；重连（含 relay 重启、掉线超宽限）时请 relay 原样复用，
 	// 使码在本进程存活期间不变。旧 relay 忽略这两个字段并按旧逻辑发码。换了节点时不带（见 codePrefix）。

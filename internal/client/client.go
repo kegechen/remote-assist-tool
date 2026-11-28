@@ -214,6 +214,11 @@ type Client struct {
 	// 写在注册/加入的 goroutine，读在后台启动 P2P 的 goroutine，单独加锁。
 	stunMu    sync.Mutex
 	relaySTUN []string
+
+	// heartbeatStatusFunc 可选：心跳发送时调用，返回值写入 Heartbeat.P2PAlive。
+	// ShareMode 设置它以持续上报 P2P 隧道存活状态（relay 维护 P2P 租约，供会话快照显示
+	// 连接方式）。nil 时心跳不含 p2p_alive 字段，与旧版客户端一致。
+	heartbeatStatusFunc func() bool
 }
 
 // setRelaySTUN 记下 relay 下发的 STUN 服务器；nil 表示 relay 未下发。
@@ -436,7 +441,11 @@ func (c *Client) ReadMessage() (*proto.Message, error) {
 
 // SendHeartbeat 发送心跳
 func (c *Client) SendHeartbeat() error {
-	return c.SendMessage(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: time.Now().Unix()})
+	hb := &proto.Heartbeat{Timestamp: time.Now().Unix()}
+	if c.heartbeatStatusFunc != nil {
+		hb.P2PAlive = c.heartbeatStatusFunc()
+	}
+	return c.SendMessage(proto.MsgHeartbeat, hb)
 }
 
 // readReply 读 relay 对注册、加入请求的应答（what 是提示里应答的叫法），最多等 joinTimeout。relay 收下请求却
