@@ -59,6 +59,9 @@ type RegisterRequest struct {
 	ReuseToken string `json:"reuse_token,omitempty"`
 	// SupportsStickyCode 表示客户端理解 RegisterResponse.CodeSticky 且 expires_at==0 的"无到期"语义。
 	SupportsStickyCode bool `json:"supports_sticky_code,omitempty"`
+	// P2PAlive 表示本端当前有存活的 P2P 直连隧道。share 重连注册时带上，让 relay 的会话快照在 relay 重启后仍能显示连接方式
+	// （协助端到 relay 的连接重启后不在，P2P 数据隧道仍通）。旧客户端不发、旧 relay 忽略。
+	P2PAlive bool `json:"p2p_alive,omitempty"`
 	// KeepHelp share 重连时声明：它和协助端之间的 P2P 直连在自己掉线期间一直通着，值是那个
 	// 协助端连接的标识（SessionReady.HelpTag）。relay 复用会话时若该协助端仍在线、没换人，就保留
 	// 配对、不再让它重新加入（RegisterResponse.HelpKept）。旧 share 不发、旧 relay 忽略，都回到
@@ -157,6 +160,9 @@ type TunnelData struct {
 // Heartbeat 心跳
 type Heartbeat struct {
 	Timestamp int64 `json:"timestamp"`
+	// P2PAlive 表示本端当前是否有存活的 P2P 直连隧道。share 经心跳持续上报，relay 据此维护带到期时间的
+	// P2P 租约，供会话快照显示连接方式；缺省（false）时 relay 行为不变。
+	P2PAlive bool `json:"p2p_alive,omitempty"`
 }
 
 // SessionReady 会话就绪通知
