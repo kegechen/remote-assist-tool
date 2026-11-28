@@ -94,6 +94,13 @@ func (sm *SessionManager) snapshotLocked() []SessionView {
 		// RelayBytes 本仓库尚不计数，恒为零值。
 		if v.HelpOnline {
 			v.ConnMode = ConnModeRelay
+			if session.activeP2PTS != nil {
+				v.ConnMode = ConnModeP2P
+				v.P2PSince = *session.activeP2PTS
+			}
+		}
+		if v.ConnMode == ConnModeP2P {
+			v.P2PPath = session.p2pPathLocked()
 		}
 		share := session.Share
 		v.ShareVersion = share.Version

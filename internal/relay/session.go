@@ -69,8 +69,8 @@ type ClientConn struct {
 	// ConnectedAt 连接接入 relay 的时刻。serveConn 构造时写入、发布进会话前不再改动，可无锁读。
 	ConnectedAt time.Time
 	Conn        Conn
-	Send         chan []byte
-	writeMu      sync.Mutex // 串行化对 Conn 的并发写：转发对端消息、心跳 echo、P2P 推送等可能来自不同 goroutine，无锁并发 Write 会交错撕裂单行 JSON 帧
+	Send        chan []byte
+	writeMu     sync.Mutex // 串行化对 Conn 的并发写：转发对端消息、心跳 echo、P2P 推送等可能来自不同 goroutine，无锁并发 Write 会交错撕裂单行 JSON 帧
 
 	// joinFailures 本连接累计的 Join 失败次数（含限流拒绝）。仅由该连接的读循环 goroutine
 	// 单线程访问，无需加锁。达到 maxJoinFailures 即关闭连接；一次成功 Join 后清零。
@@ -119,9 +119,15 @@ type TunnelSession struct {
 	HelpPublicGuessed  bool
 	P2PEnabled         bool // 是否启用 P2P
 
-	closed bool
-	mu               sync.Mutex
-	shareReady       bool // RegisterResponse 已发送后才允许 Help Join，防 SessionReady 抢在注册响应前到达
+	// activeP2PTS 当前这对连接首次上报 P2P 打通的时刻（Unix 秒）；nil = 没上报。
+	// 随数据面换代清零（ActivateDataPlane 重新配对、断连、协助端更换、share 复用、回滚）。
+	activeP2PTS *int64
+	// activeP2PPath 客户端上报的 P2P 路径（proto.P2PPath*，旧客户端为空），随 activeP2PTS 一起清零。
+	activeP2PPath string
+
+	closed     bool
+	mu         sync.Mutex
+	shareReady bool // RegisterResponse 已发送后才允许 Help Join，防 SessionReady 抢在注册响应前到达
 
 	// dataPlaneReady 数据面（UDP relay）是否就绪。仅 ActivateDataPlane 置 true；
 	// 任何断连、Share 复用、新 Help 换代、过期/关闭都必须先置 false，配合控制面
@@ -466,6 +472,8 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	session.ShareSTUN, session.ShareSTUNMs = "", 0
 	session.HelpSTUN, session.HelpSTUNMs = "", 0
 	session.SharePublicGuessed, session.HelpPublicGuessed = false, false
+	session.activeP2PTS = nil
+	session.activeP2PPath = ""
 	session.shareReady = false
 	session.dataPlaneReady = false
 	sm.byConnID[newShare.ID] = session
@@ -580,6 +588,8 @@ func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessi
 	// STUN 来源与推测标志同样等新 help 自己上报，不能把上一位 help 的记到它头上。
 	session.HelpSTUN, session.HelpSTUNMs = "", 0
 	session.HelpPublicGuessed = false
+	session.activeP2PTS = nil
+	session.activeP2PPath = ""
 	sm.byConnID[help.ID] = session
 	// 新 Help 换代：数据面保持未就绪，待调用方失效旧 UDP entry 后再 ActivateDataPlane。
 	session.dataPlaneReady = false
@@ -624,6 +634,8 @@ func (sm *SessionManager) RollbackJoin(sessionID string, helpID string) {
 		delete(sm.byConnID, helpID)
 		session.Help = nil
 		session.dataPlaneReady = false
+		session.activeP2PTS = nil
+		session.activeP2PPath = ""
 	}
 }
 
@@ -648,6 +660,9 @@ func (sm *SessionManager) ActivateDataPlane(sessionID, expectedShareID, expected
 		return false
 	}
 	session.dataPlaneReady = true
+	// 重新配对：上一代连接的 P2P 上报不作数，等这一代重新上报。
+	session.activeP2PTS = nil
+	session.activeP2PPath = ""
 	return true
 }
 
@@ -843,6 +858,9 @@ func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 		delete(sm.byConnID, clientID)
 		// 数据面立即失效：Help 断连后旧 UDP relay 状态不得在去抖窗口内残留。
 		session.dataPlaneReady = false
+		// P2P 上报属于这一代连接：断开即作废，不留到下一次换代才清。
+		session.activeP2PTS = nil
+		session.activeP2PPath = ""
 		// 宽限必须在去抖开始时就生效：过了原 TTL 的会话码映射已删，若等去抖回调再恢复，
 		// 去抖本该兜住的秒级抖动反而用原码回不来。
 		if session.Share != nil {
@@ -1053,6 +1071,41 @@ func (sm *SessionManager) FindPeer(clientID string) *ClientConn {
 		return session.Share
 	}
 	return nil
+}
+
+// p2pPathLocked 返回当前 P2P 隧道的路径：客户端上报了就用上报值，否则未知（旧客户端不报，
+// 本仓库也不按流量推断）返回空。调用方持有 sm.mu。
+func (session *TunnelSession) p2pPathLocked() string {
+	if session.activeP2PPath != "" {
+		return session.activeP2PPath
+	}
+	return ""
+}
+
+// MarkP2PConnected 记录当前这对连接里有一端报告打通了 P2P 隧道。path 为已校验的路径
+// （proto.P2PPath*，旧客户端为空）。首次上报定下 P2P 时间；之后的上报只在路径仍未知时补上
+// 路径，已知路径不改写。当前配对不再有效（数据面未就绪、协助端在断线防抖中、或上报者不在这对
+// 连接里）时忽略：换代后旧一代迟到的上报不得当作这一代的 P2P。
+func (sm *SessionManager) MarkP2PConnected(clientID string, now int64, path string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	session := sm.byConnID[clientID]
+	if session == nil || !session.dataPlaneReady || session.pendingHelpID != "" {
+		return
+	}
+	if session.Share == nil || session.Help == nil ||
+		(clientID != session.Share.ID && clientID != session.Help.ID) {
+		return
+	}
+	if session.activeP2PTS != nil {
+		if session.activeP2PPath != "" || path == "" {
+			return
+		}
+		session.activeP2PPath = path
+	} else {
+		session.activeP2PTS = &now
+		session.activeP2PPath = path
+	}
 }
 
 func randomString(n int) string {

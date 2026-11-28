@@ -1104,6 +1104,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 			if !s.allowControlMessage(client) {
 				return false
 			}
+			s.sessions.MarkP2PConnected(client.ID, time.Now().Unix(), p2pPathFromMessage(msg))
 		case proto.MsgToolHello, proto.MsgToolHelloAck,
 			proto.MsgToolReq, proto.MsgToolResp,
 			proto.MsgToolStream, proto.MsgToolCancel:
@@ -1513,6 +1514,20 @@ func (s *Server) handlePeerAddrAdvertise(client *ClientConn, msg *proto.Message)
 	if update != nil {
 		s.sendPeerAddrReady(update.Peer, advert.PublicAddr, advert.PrivateAddr, update.IsShareSide, update.SameNetwork, update.NATType)
 	}
+}
+
+// p2pPathFromMessage 取出 p2p_connected 里客户端上报的路径（不可信输入）：只认两个已知值，
+// 旧客户端的 {"session_id"}、解不开或未知的值都按未上报处理。
+func p2pPathFromMessage(msg *proto.Message) string {
+	var pc proto.P2PConnected
+	if err := proto.DecodePayload(msg, &pc); err != nil {
+		return ""
+	}
+	switch pc.Path {
+	case proto.P2PPathDirect, proto.P2PPathUDPRelay:
+		return pc.Path
+	}
+	return ""
 }
 
 // maxSTUNSourceLen 限制上报的 STUN 来源长度：要存进会话、在快照里展示与分组。
