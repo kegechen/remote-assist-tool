@@ -150,20 +150,25 @@ func dropsOf(t *testing.T, l *EventLog) []dropInterval {
 
 // ---- 第 1 步：存储核心 ----
 
-// TestIssueEventsAssignSequentialSeqs 常规投递拿到连续序号，信封字段完整。
+// TestIssueEventsAssignSequentialSeqs 常规投递拿到连续序号，信封字段完整；
+// 打开时先发 relay_started。
 func TestIssueEventsAssignSequentialSeqs(t *testing.T) {
 	cfg, _ := testCfg("", nil)
 	l := mustOpen(t, cfg)
+	evs := collectAll(t, l)
+	if len(evs) != 1 || evs[0].Type != relayext.EventRelayStarted || evs[0].Seq != 1 {
+		t.Fatalf("首条事件应是 seq=1 的 relay_started: %+v", evs)
+	}
 	for i := 0; i < 5; i++ {
 		feed(t, l, relayext.EventConn, connEvent("192.0.2.10"))
 	}
-	evs := collectAll(t, l)
-	if len(evs) != 5 {
-		t.Fatalf("want 5 events, got %d", len(evs))
+	evs = collectAll(t, l)
+	if len(evs) != 6 {
+		t.Fatalf("want 6 events, got %d", len(evs))
 	}
-	for i, ev := range evs {
-		if ev.Seq != uint64(i+1) {
-			t.Errorf("event %d: seq = %d, want %d", i, ev.Seq, i+1)
+	for i, ev := range evs[1:] {
+		if ev.Seq != uint64(i+2) {
+			t.Errorf("event %d: seq = %d, want %d", i, ev.Seq, i+2)
 		}
 		if ev.Boot != "0123456789abcdef0123456789abcdef" {
 			t.Errorf("event %d: boot = %q", i, ev.Boot)
@@ -185,8 +190,8 @@ func TestIssueEventsAssignSequentialSeqs(t *testing.T) {
 	l.mu.Lock()
 	first, head := l.firstRetained(), l.head
 	l.mu.Unlock()
-	if first != 1 || head != 5 {
-		t.Errorf("first/head = %d/%d, want 1/5", first, head)
+	if first != 1 || head != 6 {
+		t.Errorf("first/head = %d/%d, want 1/6", first, head)
 	}
 }
 
@@ -214,7 +219,7 @@ func TestBufferOverflowWithoutSpillDropsOldest(t *testing.T) {
 	if drops[0].From != 1 || drops[0].To != evs[0].Seq-1 {
 		t.Errorf("丢弃区间 = [%d,%d], want [1,%d]", drops[0].From, drops[0].To, evs[0].Seq-1)
 	}
-	want := drops[0].To - drops[0].From + 1
+	want := drops[0].To - drops[0].From + 1 - 1 // relay_started 是系统事件，丢弃不计数
 	got := drops[0].Counts.Conn + drops[0].Counts.Session + drops[0].Counts.Traffic
 	if got != want {
 		t.Errorf("丢弃计数 = %d, want %d", got, want)
@@ -240,8 +245,8 @@ func TestBufferOverflowSpillsToSegment(t *testing.T) {
 		feed(t, l, relayext.EventConn, connEvent("192.0.2.10"))
 	}
 	evs := collectAll(t, l)
-	if len(evs) != 30 {
-		t.Fatalf("落盘后事件应全量保留, got %d", len(evs))
+	if len(evs) != 31 {
+		t.Fatalf("落盘后事件应全量保留（含 relay_started）, got %d", len(evs))
 	}
 	for i := 0; i < 30; i++ {
 		if evs[i].Seq != uint64(i+1) {
@@ -292,8 +297,8 @@ func TestSegmentRotationBySizeLimit(t *testing.T) {
 		feed(t, l, relayext.EventConn, connEvent("192.0.2.10"))
 	}
 	evs := collectAll(t, l)
-	if len(evs) != 40 || evs[39].Seq != 40 {
-		t.Fatalf("轮换后事件应全量连续, got %d", len(evs))
+	if len(evs) != 41 || evs[40].Seq != 41 {
+		t.Fatalf("轮换后事件应全量连续（含 relay_started）, got %d", len(evs))
 	}
 	matches, err := filepath.Glob(filepath.Join(dir, "ext-events", "seg-*.jsonl"))
 	if err != nil {

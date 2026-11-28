@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"time"
 
 	"github.com/remote-assist/tool/pkg/relayext"
 )
@@ -76,9 +78,24 @@ func writeMetaAtomic(path string, m *metaFile, fsync bool) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renameReplace(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
+}
+
+// renameReplace 用临时文件替换目标。Windows 上目标被别的句柄短暂打开（读者读到一半、
+// 杀毒扫描）时改名会 Access denied，短暂重试；Unix 上不需要。
+func renameReplace(tmp, path string) error {
+	for i := 0; ; i++ {
+		err := os.Rename(tmp, path)
+		if err == nil {
+			return nil
+		}
+		if runtime.GOOS != "windows" || i >= 20 {
+			return err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

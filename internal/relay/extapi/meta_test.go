@@ -62,8 +62,8 @@ func TestOpenWritesCleanFalseMeta(t *testing.T) {
 	if m.Clean {
 		t.Error("打开后元数据应是 clean=false")
 	}
-	if m.NextSeq != 1 || m.Acked != 0 || m.ReservedUntil != 0 {
-		t.Errorf("初始序号字段 = (next=%d acked=%d reserved=%d), want (1,0,0)", m.NextSeq, m.Acked, m.ReservedUntil)
+	if m.NextSeq != 1 || m.Acked != 0 || m.ReservedUntil != 4096 {
+		t.Errorf("初始序号字段 = (next=%d acked=%d reserved=%d), want (1,0,4096)", m.NextSeq, m.Acked, m.ReservedUntil)
 	}
 	entries, err := os.ReadDir(filepath.Join(dir, extDirName))
 	if err != nil {
@@ -81,19 +81,19 @@ func TestMetaWriteRateLimited(t *testing.T) {
 	dir := t.TempDir()
 	cfg, fc := testCfg(dir, func(c *Config) { c.SpillBytes = 8 << 20 })
 	l := mustOpen(t, cfg)
-	if base := metaWritesOf(l); base != 1 {
-		t.Fatalf("打开应恰好立即写一次元数据, got %d", base)
+	if base := metaWritesOf(l); base != 2 {
+		t.Fatalf("打开应恰好立即写两次元数据（clean=false 与 relay_started 的预留块）, got %d", base)
 	}
 	for i := 0; i < 5; i++ {
 		feed(t, l, relayext.EventConn, connEvent("192.0.2.10"))
 	}
 	still := metaWritesOf(l)
-	if still != 1 {
-		t.Errorf("同一限频间隔内不应再写元数据: 1 -> %d", still)
+	if still != 2 {
+		t.Errorf("同一限频间隔内不应再写元数据: 2 -> %d", still)
 	}
 	fc.Advance(2 * DefaultMetaInterval)
 	feed(t, l, relayext.EventConn, connEvent("192.0.2.10"))
-	waitMetaFile(t, dir, func(m metaFile) bool { return m.NextSeq >= 6 }, "时钟推进后应再写一次元数据（next_seq>=6）")
+	waitMetaFile(t, dir, func(m metaFile) bool { return m.NextSeq >= 7 }, "时钟推进后应再写一次元数据（next_seq>=7）")
 }
 
 // TestMetaRoundTrip 原子改名写与读回一致；损坏与版本不认识按错误处理。

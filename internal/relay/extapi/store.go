@@ -6,9 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
-	"os"
-	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/remote-assist/tool/pkg/relayext"
@@ -93,15 +92,17 @@ type EventLog struct {
 	disk           *diskState
 	degraded       bool
 	spillAt        time.Time // 上次落盘失败时刻（降级重试间隔的起点）
-	reserveBlocked bool      // 预留失败停发期（随序号预留提交接入）
+	reserveBlocked bool      // 预留失败停发期
 	reserveAt      time.Time
-	reserveOn      bool // 磁盘日志的序号预留（随序号预留提交接入）
+	reserveOn      bool // 磁盘日志的序号预留（纯内存日志不预留）
 	clean          bool // 元数据 clean 标记：打开后 false，关停收尾置 true
+	prevClean      *bool
+	logContinued   bool
 	metaAt         time.Time
 	metaWrites     int
 
 	// failMeta 测试注入点（生产恒为 nil）：返回非 nil 时模拟一次元数据写失败。
-	failMeta func() error
+	failMeta atomic.Pointer[func() error]
 
 	wakeChs []chan struct{} // 挂起读者的唤醒通道，操作都在 l.mu 下
 
@@ -121,15 +122,17 @@ type intakeMsg struct {
 // 受保护 DACL）。可变字段只在写入者 goroutine 里访问。
 type diskState struct {
 	dir          string
-	active       *segFile // 活动段；nil = 本进程还没写过磁盘段
-	activeInRuns bool     // 活动段的读者视图是否已进 runs
-	spillOn      bool     // 落盘开启（SpillBytes > 0）
-	metaOK       bool     // 本进程还写元数据与段文件（启动写元数据失败后转 false）
+	lock         *fileLock // 进程互斥：先拿锁、再读元数据
+	active       *segFile  // 活动段；nil = 本进程还没写过磁盘段
+	activeInRuns bool      // 活动段的读者视图是否已进 runs
+	spillOn      bool      // 落盘开启（SpillBytes > 0）
+	metaOK       bool      // 本进程还写元数据与段文件（启动写元数据失败后转 false）
 }
 
 // Open 打开事件日志。StateDir 为空时只用内存（不写任何文件，每次启动新 log_id）；
-// 非空时事件存储位于 <StateDir>/ext-events。磁盘上的任何问题都不致命：初始化失败
-// 退化为纯内存并记日志。BufferBytes 必须 >0（配置校验属于调用方的职责）。
+// 非空时事件存储位于 <StateDir>/ext-events，启动流程见 initDisk（拿进程锁 → 读元数据
+// → 崩溃恢复 → 写 clean=false）。磁盘上的任何问题都不致命：初始化失败退化为纯内存并
+// 记日志。BufferBytes 必须 >0（配置校验属于调用方的职责）。
 func Open(_ context.Context, cfg Config) (*EventLog, error) {
 	cfg = cfg.normalized()
 	if cfg.BufferBytes <= 0 {
@@ -147,31 +150,15 @@ func Open(_ context.Context, cfg Config) (*EventLog, error) {
 	}
 	if cfg.StateDir != "" {
 		l.initDisk()
-		if l.disk != nil {
-			// 打开日志后立即持久化 clean=false 并 fsync：它成功之前不发任何事件，
-			// 否则再崩溃一次会被当成上次正常关停而重用序号。写失败时本进程不再碰
-			// 元数据与段文件（完整的纯内存退化随启动恢复提交接入）。
-			l.clean = false
-			if err := l.persistMeta(true); err != nil {
-				log.Printf("ext api: persist clean=false meta: %v (no more disk writes this process)", err)
-				l.disk.metaOK = false
-			}
-		}
+	} else {
+		log.Printf("ext api: no state dir, event log is memory only (new log id per start)")
 	}
+	// 两种路径都以 relay_started 开头（打开后、开始服务之前）：磁盘日志先补发
+	// late_drops 里的迟到计数，再报告本次启动。
+	l.replayLateDrops()
+	l.issueRelayStarted()
 	go l.writer()
 	return l, nil
-}
-
-// initDisk 初始化磁盘侧：建事件目录（0700）。进程互斥与元数据恢复随启动流程提交接入。
-func (l *EventLog) initDisk() {
-	dir := filepath.Join(l.cfg.StateDir, extDirName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		log.Printf("ext api: create event dir %s: %v (memory only)", dir, err)
-		l.disk = nil
-		l.spillState = relayext.SpillMetaError
-		return
-	}
-	l.disk = &diskState{dir: dir, spillOn: l.cfg.SpillBytes > 0, metaOK: true}
 }
 
 // writer 是写入者 goroutine：串行执行全部状态变更。
@@ -243,8 +230,8 @@ func (l *EventLog) persistMeta(immediate bool) error {
 	l.dropMu.Unlock()
 	l.metaWrites++
 	l.mu.Unlock()
-	if l.failMeta != nil {
-		if err := l.failMeta(); err != nil {
+	if fail := l.failMeta.Load(); fail != nil {
+		if err := (*fail)(); err != nil {
 			return err
 		}
 	}
@@ -286,9 +273,35 @@ func (l *EventLog) issue(typ string, data any) bool {
 	return true
 }
 
-// reserveFor 确保可以发出 seq。序号块预留随元数据提交接入；当前直接放行。
+// reserveFor 确保可以发出 seq。磁盘日志要发出 >= reserved_until 的序号前，先把
+// reserved_until 抬高一个预留块并写进元数据（fsync）——崩溃后从 reserved_until 续编，
+// 已发出的任何序号都 < reserved_until，永不重用。写失败时停止分配 >= reserved_until
+// 的序号（新事件按生产端丢弃计数，随后由收尾补发 dropped），按 cfg.ReserveRetry 重试；
+// 纯内存日志没有元数据，直接放行。
 func (l *EventLog) reserveFor(seq uint64) bool {
-	_ = seq
+	if !l.reserveOn || seq < l.reserved {
+		return true
+	}
+	now := l.now()
+	if l.reserveBlocked {
+		if now.Sub(l.reserveAt) < l.cfg.ReserveRetry {
+			return false
+		}
+		l.reserveBlocked = false
+	}
+	oldReserved := l.reserved
+	newReserved := oldReserved + l.cfg.ReserveBlock
+	if newReserved <= seq {
+		newReserved = seq + 1
+	}
+	l.reserved = newReserved // 元数据必须带着新值写盘
+	if err := l.persistMeta(true); err != nil {
+		l.reserved = oldReserved
+		l.reserveBlocked = true
+		l.reserveAt = now
+		log.Printf("ext api: reserve seq block failed, stop issuing >= %d: %v", oldReserved, err)
+		return false
+	}
 	return true
 }
 
@@ -500,7 +513,22 @@ func (l *EventLog) flushProducerDrops() bool {
 	l.prod = relayext.DropCounts{}
 	l.prodFrom, l.prodTo = 0, 0
 	l.dropMu.Unlock()
-	return l.issue(relayext.EventDropped, data)
+	if l.issue(relayext.EventDropped, data) {
+		return true
+	}
+	// 发不出（停发期）：计数放回，等预留恢复后再补发，不丢账。
+	l.dropMu.Lock()
+	l.prod.Session += data.Counts.Session
+	l.prod.Conn += data.Counts.Conn
+	l.prod.Traffic += data.Counts.Traffic
+	if data.FromTsMs != 0 && (l.prodFrom == 0 || data.FromTsMs < l.prodFrom) {
+		l.prodFrom = data.FromTsMs
+	}
+	if data.ToTsMs > l.prodTo {
+		l.prodTo = data.ToTsMs
+	}
+	l.dropMu.Unlock()
+	return false
 }
 
 // recordProducerDrop 记一次生产端丢弃（事件从未拿到序号）：按类计数并记首尾时刻。
@@ -605,11 +633,17 @@ func (l *EventLog) Close() {
 	l.releaseDisk()
 }
 
-// releaseDisk 释放磁盘资源：关活动段句柄。只在写入者退出后调用。
+// releaseDisk 释放磁盘资源：关活动段句柄、释放进程锁。只在写入者退出后调用。
 func (l *EventLog) releaseDisk() {
-	if d := l.disk; d != nil && d.active != nil {
-		_ = d.active.close()
-		d.active = nil
+	if d := l.disk; d != nil {
+		if d.active != nil {
+			_ = d.active.close()
+			d.active = nil
+		}
+		if d.lock != nil {
+			_ = d.lock.Close()
+			d.lock = nil
+		}
 	}
 }
 

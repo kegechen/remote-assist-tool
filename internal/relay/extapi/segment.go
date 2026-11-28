@@ -1,10 +1,13 @@
 package extapi
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/remote-assist/tool/pkg/relayext"
@@ -145,3 +148,85 @@ func (s *segFile) sync() error { return s.f.Sync() }
 
 // close 关闭活动段句柄。
 func (s *segFile) close() error { return s.f.Close() }
+
+// segFirstFromName 从段文件名解析首序号；不像段名就报错。
+func segFirstFromName(name string) (uint64, error) {
+	if !strings.HasPrefix(name, "seg-") || !strings.HasSuffix(name, ".jsonl") {
+		return 0, fmt.Errorf("not a segment name: %s", name)
+	}
+	return strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(name, "seg-"), ".jsonl"), 10, 64)
+}
+
+// segScan 是 scanSegment 的结果。
+type segScan struct {
+	first, last    uint64 // 第一条与最后一条完整记录的序号（last=0 表示没有完整记录）
+	counts         relayext.DropCounts
+	fromTsMs       int64
+	toTsMs         int64
+	badRanges      []dropInterval // 段中间的坏行（序号按前后行推断，条数未知）
+	completeOffset int64          // 最后一条完整记录的结束偏移
+	tailIncomplete bool           // 文件尾部有半行（崩溃残留）
+}
+
+// scanSegment 扫描段文件：逐行解析信封，按类数出条数与首尾时刻。first 是文件名里的
+// 首序号（坏行落在第一行时用它推断缺失的序号）。
+func scanSegment(path string, first uint64) (segScan, error) {
+	var s segScan
+	s.first = first
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return s, err
+	}
+	offset := int64(0)
+	prevSeq := uint64(0)
+	for len(data) > 0 {
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			s.tailIncomplete = true // 崩溃残留的半行：不算记录
+			break
+		}
+		line := data[:idx]
+		if ev, perr := parseLine(line); perr == nil && ev.Seq > 0 {
+			if s.last == 0 {
+				s.first = ev.Seq
+				s.fromTsMs = ev.TsMs
+			}
+			s.last = ev.Seq
+			s.toTsMs = ev.TsMs
+			classOfType(ev.Type).add(&s.counts)
+			prevSeq = ev.Seq
+		} else {
+			// 坏行：缺失的序号按前一条推断（第一行用文件名的首序号），条数未知。
+			seq := prevSeq + 1
+			if prevSeq == 0 {
+				seq = first
+			}
+			s.badRanges = append(s.badRanges, dropInterval{From: seq, To: seq, Partial: true})
+		}
+		offset += int64(idx) + 1
+		data = data[idx+1:]
+	}
+	s.completeOffset = offset
+	return s, nil
+}
+
+// attachSegment 把已有段的读者视图重新接为活动段（启动恢复用）。实际文件比已提交
+// 偏移长（未截掉的崩溃残留半行）时截回。
+func attachSegment(sr *segRun) (*segFile, error) {
+	f, err := os.OpenFile(sr.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if st.Size() > sr.size {
+		if err := f.Truncate(sr.size); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	return &segFile{f: f, run: sr, committed: sr.size}, nil
+}
