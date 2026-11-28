@@ -20,11 +20,14 @@ import (
 // 客户端（方案 §4.8）：给每个请求签名、校验响应签名、管理 boot。
 //
 //   - 签名：每个请求用新生成的 nonce（32 个小写十六进制）与当前墙钟的 Unix 毫秒签名。
-//   - 密钥：每个请求前重读密钥文件，relay 换密钥后下一次调用即用新密钥；401 不重试。
+//   - 密钥：每个请求前重读密钥文件，relay 换密钥后下一次调用即用新密钥；401 不重试（客户端
+//     不会拿着旧密钥，relay 那边还没重读时立即重试也同样失败）。
 //   - boot：Info 记下 boot_id，其他调用带上它（还没记下时先取一次 /v1/info，这是初始化，
-//     不是重试）。relay 换了进程（401 boot_mismatch）时返回 ErrBootChanged 并清掉记下的
-//     boot，不自动刷新重试——是否、何时重做由调用方决定，下一次调用会重新取 info。
-//     WithBoot 钉住单次调用的 boot：boot_mismatch 同样返回 ErrBootChanged，且不动记下的 boot。
+//     不是重试）。relay 换了进程（401 boot_mismatch）时重新取 /v1/info、用新的 nonce 与
+//     时间戳重试一次：relay 在处理之前就拒绝了第一次（nonce 未记入），重发不会重复执行。
+//     重试仍然 boot_mismatch（期间又换了进程）才返回 ErrBootChanged 并清掉记下的 boot。
+//     WithBoot 钉住单次调用的 boot：boot_mismatch 直接返回 ErrBootChanged，不重试，也不动
+//     记下的 boot。
 //   - 响应签名：relay 在签名校验通过之后的所有响应（含错误响应）都带签名；缺失或不对即
 //     「relay 身份校验失败」（ErrResponseSignature），不重试，响应内容一概不采信。唯一例外
 //     是签名校验通过之前的拒绝（401、400、403、413）：relay 按规定不签名，这里照常报
@@ -98,7 +101,8 @@ func WithTimeout(d time.Duration) ClientOption {
 }
 
 // WithBootSeed 让客户端一开始就记着 boot（例如调用方保存的上次 Info.BootID）：第一次调用
-// 不必先取 info；relay 在此期间重启过则返回 ErrBootChanged。
+// 不必先取 info；relay 在此期间重启过时与其他 boot_mismatch 一样刷新后重试一次。要发现
+// relay 是否重启过，用 WithBoot 钉住单次调用。
 func WithBootSeed(boot string) ClientOption {
 	return func(o *clientOptions) { o.boot = boot }
 }
@@ -337,8 +341,9 @@ func (c *Client) withTimeout(ctx context.Context, wait time.Duration) (context.C
 	return context.WithTimeout(ctx, c.timeout+wait)
 }
 
-// do 执行一次绑定 boot 的调用：确定 boot（钉住的、记下的，或先取 info）→ 发送 →
-// boot_mismatch 时清掉记下的 boot（钉住的调用不动）。
+// do 执行一次绑定 boot 的调用：确定 boot（钉住的、记下的，或先取 info）→ 发送。
+// boot_mismatch 时钉住的调用直接返回 ErrBootChanged；没钉住的清掉记下的 boot、重新取 info
+// 后重试一次，仍然对不上才返回 ErrBootChanged。
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, wait time.Duration, opts []CallOption, out any) (json.RawMessage, error) {
 	var co callOptions
 	for _, opt := range opts {
@@ -368,8 +373,17 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		uri += "?" + query.Encode()
 	}
 	raw, err := c.send(ctx, method, uri, body, boot, out)
-	if !pinned && errors.Is(err, ErrBootChanged) {
-		c.clearBoot(boot)
+	if pinned || !errors.Is(err, ErrBootChanged) {
+		return raw, err
+	}
+	c.clearBoot(boot)
+	info, err := c.info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	raw, err = c.send(ctx, method, uri, body, info.BootID, out)
+	if errors.Is(err, ErrBootChanged) {
+		c.clearBoot(info.BootID)
 	}
 	return raw, err
 }

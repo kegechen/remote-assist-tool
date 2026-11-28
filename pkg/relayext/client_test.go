@@ -375,8 +375,8 @@ func TestClientKeyFileReadPerRequest(t *testing.T) {
 	}
 }
 
-// TestClientBootMismatch 没钉住 boot 时：relay 换了进程 → ErrBootChanged，不自动刷新重试（
-// 只发了 1 个请求）、清掉记下的 boot；下一次调用重新取 info 后成功。
+// TestClientBootMismatch 没钉住 boot 时：relay 换了进程（401 boot_mismatch）→ 重新取
+// /v1/info，用新的 nonce 与时间戳重试一次，调用方拿到成功结果；记下的 boot 换成新的。
 func TestClientBootMismatch(t *testing.T) {
 	f := newFake(t)
 	c := f.client()
@@ -385,23 +385,71 @@ func TestClientBootMismatch(t *testing.T) {
 
 	f.set(func(f *fakeRelay) { f.boot = testBoot2 }) // relay 重启
 	n := len(f.requests())
-	_, err = c.Status(ctxT(t))
-	if err != ErrBootChanged {
+	st, err := c.Status(ctxT(t))
+	mustOK(t, err)
+	if st.Conns != 3 {
+		t.Fatalf("status = %+v", st)
+	}
+	reqs := f.requests()[n:]
+	if len(reqs) != 3 || reqs[0].URI != PathStatus || reqs[0].Auth.Boot != testBoot ||
+		reqs[1].URI != PathInfo || reqs[1].Auth.Boot != NoBoot ||
+		reqs[2].URI != PathStatus || reqs[2].Auth.Boot != testBoot2 {
+		t.Fatalf("请求 = %+v，应为 旧 boot 的 status → info → 新 boot 的 status", reqs)
+	}
+	if reqs[0].Auth.Nonce == reqs[2].Auth.Nonce {
+		t.Fatal("重试应使用新的 nonce")
+	}
+	if c.Boot() != testBoot2 {
+		t.Fatalf("Boot() = %q，应换成新的 boot", c.Boot())
+	}
+}
+
+// TestClientBootMismatchRetriesOnce 刷新后仍然 boot_mismatch（两次请求之间 relay 又换了进程）：
+// 只重试一次，返回 ErrBootChanged 并清掉记下的 boot，不循环。
+func TestClientBootMismatchRetriesOnce(t *testing.T) {
+	f := newFake(t)
+	c := f.client(WithBootSeed(testBoot))
+	f.set(func(f *fakeRelay) {
+		f.boot = testBoot2
+		f.reply = func(r seenReq) (int, any) {
+			if r.URI == PathInfo { // info 报的 boot 与校验用的不一致
+				return 200, Info{API: APIVersion, RelayVersion: "v9.9.9-test", BootID: testBoot}
+			}
+			return f.defaultReply(r)
+		}
+	})
+	_, err := c.Status(ctxT(t))
+	if !errors.Is(err, ErrBootChanged) {
 		t.Fatalf("err = %v，应为 ErrBootChanged", err)
 	}
-	if got := len(f.requests()) - n; got != 1 {
-		t.Fatalf("发了 %d 个请求，不应自动重试", got)
+	if got := len(f.requests()); got != 3 {
+		t.Fatalf("发了 %d 个请求，应为 status → info → status 共 3 个", got)
 	}
 	if c.Boot() != "" {
 		t.Fatalf("Boot() = %q，boot 已变应清掉", c.Boot())
 	}
+}
 
-	n = len(f.requests())
-	_, err = c.Status(ctxT(t))
+// TestClientBootMismatchResendsBody POST 遇到 boot_mismatch 时重试原样重发请求体（relay 在
+// 处理之前就拒绝了第一次，重发不会重复执行）；WithBootSeed 给的 boot 过期时同样自动恢复。
+func TestClientBootMismatchResendsBody(t *testing.T) {
+	f := newFake(t)
+	f.set(func(f *fakeRelay) {
+		f.boot = testBoot2
+		f.reply = func(r seenReq) (int, any) {
+			if r.URI == PathJoinsResume {
+				return 200, JoinsState{MaxGen: 7}
+			}
+			return f.defaultReply(r)
+		}
+	})
+	c := f.client(WithBootSeed(testBoot))
+	st, err := c.JoinsResume(ctxT(t), 7)
 	mustOK(t, err)
-	reqs := f.requests()[n:]
-	if len(reqs) != 2 || reqs[0].URI != PathInfo || reqs[1].Auth.Boot != testBoot2 || c.Boot() != testBoot2 {
-		t.Fatalf("重新学习：请求 = %+v，Boot() = %q", reqs, c.Boot())
+	reqs := f.requests()
+	if len(reqs) != 3 || reqs[0].Body != `{"gen":7}` || reqs[1].URI != PathInfo ||
+		reqs[2].Body != `{"gen":7}` || reqs[2].Auth.Boot != testBoot2 || st.MaxGen != 7 {
+		t.Fatalf("请求 = %+v，响应 %+v", reqs, st)
 	}
 }
 

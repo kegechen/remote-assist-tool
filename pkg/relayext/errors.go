@@ -6,7 +6,8 @@ import (
 )
 
 // ErrBootChanged 表示 relay 已经换了进程（请求钉住的 boot 不是当前的 boot_id，relay 返回
-// 401 boot_mismatch）。钉住 boot 的调用直接返回它、不自动刷新重试。
+// 401 boot_mismatch）。钉住 boot 的调用直接返回它、不自动刷新重试；没钉住的调用刷新 boot
+// 重试一次后仍然对不上才返回它。
 var ErrBootChanged = errors.New("relayext: relay boot changed")
 
 // ErrStaleGen 表示暂停 / 恢复 join 的代次小于 relay 已见过的最大代次（409 stale_gen），
