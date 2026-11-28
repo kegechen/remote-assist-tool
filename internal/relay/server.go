@@ -1047,7 +1047,12 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 			client.keepHelp = req.KeepHelp
 		}
 		client.directoryPos = clientDirectoryPosition(req.DirectorySerial, req.DirectoryKeySerial)
-		return s.handleRegister(client)
+		closeConn := s.handleRegister(client)
+		if !closeConn && req.P2PAlive {
+			// share 重连注册时上报 P2P 存活，恢复会话的 P2P 租约（见 SessionManager.UpdateP2PStatus）。
+			s.sessions.UpdateP2PStatus(client.ID, true, time.Now())
+		}
+		return closeConn
 	case proto.MsgJoinRequest:
 		// join 只能在 new 状态执行一次
 		if client.Type != connStateNew {
@@ -1097,6 +1102,14 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 			if s.heartbeatLimiterGlobal != nil && !s.heartbeatLimiterGlobal.Allow() {
 				s.logSampled("Heartbeat rate limited (global) from %s", host)
 				return false
+			}
+			// 心跳可选携带 p2p_alive：share 的上报用来维护 P2P 租约。限流通过后才解析
+			// payload；协助端心跳不带该字段，不做任何记录。
+			if client.Type == connStateShare {
+				var hb proto.Heartbeat
+				if err := proto.DecodePayload(msg, &hb); err == nil {
+					s.sessions.UpdateP2PStatus(client.ID, hb.P2PAlive, time.Now())
+				}
 			}
 			s.sendHeartbeat(client)
 		case proto.MsgPeerAddrAdvertise:

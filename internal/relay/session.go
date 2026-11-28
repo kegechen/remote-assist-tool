@@ -138,6 +138,16 @@ type TunnelSession struct {
 	mu         sync.Mutex
 	shareReady bool // RegisterResponse 已发送后才允许 Help Join，防 SessionReady 抢在注册响应前到达
 
+	// P2P 租约：share 经注册/心跳上报 P2P 直连隧道是否存活（见 UpdateP2PStatus），relay 据此维护
+	// 带到期时间的租约，供会话快照显示连接方式。与协助端到 relay 的连接解耦：relay 重启后协助端
+	// 连接丢失，但租约未过期时快照仍能显示 P2P。只用于快照与「share 暂时掉线」判断，
+	// 不参与会话清理、断开、转发。
+	p2pAlive      bool   // share 当前是否报告 P2P 存活
+	p2pSince      int64  // P2P 首次建立时刻（Unix 秒），relay 重启后由重连上报恢复
+	p2pLastReport int64  // 最近一次收到 p2p_alive 上报的时刻（Unix 秒）
+	p2pLeaseExp   int64  // P2P 租约到期时刻（Unix 秒），超过则视为 P2P 已失效
+	p2pReportedBy string // 最近一次上报的 share 连接 ID（仅作记录）
+
 	// dataPlaneReady 数据面（UDP relay）是否就绪。仅 ActivateDataPlane 置 true；
 	// 任何断连、Share 复用、新 Help 换代、过期/关闭都必须先置 false，配合控制面
 	// 主动失效旧 UDP relay entry，保证「失效到重新激活」窗口内 relay 准入恒为 false。
@@ -1091,6 +1101,41 @@ func (sm *SessionManager) FindPeer(clientID string) *ClientConn {
 		return session.Share
 	}
 	return nil
+}
+
+// p2pLeaseDuration P2P 租约有效期：share 心跳每 30s 上报一次，租约设为 2 分钟
+// （约 4 个心跳间隔），允许丢 1-2 拍心跳后仍保持 P2P 状态，之后自动失效。
+const p2pLeaseDuration = 2 * time.Minute
+
+// UpdateP2PStatus 更新会话的 P2P 租约。由 register / heartbeat 处理路径调用，
+// alive 是 share 端报告的 P2P 隧道是否存活。按墙钟（now.Unix()）记账。
+// 只有该会话当前 share 连接的上报生效：byConnID 里也登记着协助端连接，
+// 被顶替的旧 share 连接的迟到上报同样不得当作现役 share 的状态。
+func (sm *SessionManager) UpdateP2PStatus(shareConnID string, alive bool, now time.Time) {
+	sm.mu.Lock()
+	session := sm.byConnID[shareConnID]
+	if session == nil || session.Share == nil || session.Share.ID != shareConnID {
+		sm.mu.Unlock()
+		return
+	}
+	nowUnix := now.Unix()
+	if alive {
+		if !session.p2pAlive || nowUnix > session.p2pLeaseExp {
+			// 首次报告存活，或租约已过期后重新存活：起始时间重新计，
+			// 不沿用上一段早已失效的直连时间。
+			session.p2pSince = nowUnix
+		}
+		session.p2pAlive = true
+		session.p2pLastReport = nowUnix
+		session.p2pLeaseExp = nowUnix + int64(p2pLeaseDuration.Seconds())
+		session.p2pReportedBy = shareConnID
+	} else {
+		// share 报告 P2P 已断开：立即清租约，快照不再显示 P2P。
+		session.p2pAlive = false
+		session.p2pLeaseExp = 0
+	}
+	// 事件的版本号递增点：事件投递在后续步骤接入。
+	sm.mu.Unlock()
 }
 
 // p2pInferUDPBytes 旧客户端不报路径时，首次上报 P2P 之后 relay 又为该会话中转的 UDP 达到
