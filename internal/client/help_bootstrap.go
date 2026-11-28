@@ -520,9 +520,9 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 		case errors.As(err, &ce):
 			return nil, fmt.Errorf("relay connect failed: %w", ce.err)
 		}
-		// join 失败已经有面向用户的明确文案（含「已有协助端」的可识别错误），
+		// join 失败已经有面向用户的明确文案（含「已有协助端」、服务暂停的可识别错误），
 		// 不再包一层 "join failed"，否则会出现 "join failed: join failed: ..." 的嵌套。
-		if errors.Is(err, ErrJoinFailed) || errors.Is(err, ErrSessionBusySameAddr) {
+		if errors.Is(err, ErrJoinFailed) || errors.Is(err, ErrSessionBusySameAddr) || errors.Is(err, ErrJoinUnavailable) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("join failed: %w", err)

@@ -199,6 +199,7 @@ func (h *HelpMode) connectAndJoin() (*proto.JoinResponse, error) {
 	}
 	d := defaultNodeForHelp(r.v)
 	// 过渡期回退只接 relay 不说原因的拒绝（ErrJoinFailed：码不对、已过期、节点停用等）。连不上、读写失败、封禁不回退；
+	// 服务暂停（ErrJoinUnavailable）也不回退——暂停时对所有 join 一律回同一句话，去默认节点结果一样，白多一次加入；
 	// 「同源已有协助端」（ErrSessionBusySameAddr）说明会话就在这台上，去默认节点只会多记一次失败。
 	if !r.routed || !errors.Is(err, ErrJoinFailed) || (d != nil && d.Prefix == r.node.Prefix) {
 		return nil, err
@@ -245,8 +246,8 @@ func (h *HelpMode) joinVia(connect func() error) (*proto.JoinResponse, error) {
 	switch {
 	case rerr == nil:
 		return resp, nil
-	case isJoinRejected(rerr) || errors.Is(rerr, proto.ErrBlocked):
-		return nil, rerr // relay 这次答复了，按它的答复报
+	case isJoinRejected(rerr) || errors.Is(rerr, proto.ErrBlocked) || errors.Is(rerr, ErrJoinUnavailable):
+		return nil, rerr // relay 这次答复了，按它的答复报（服务暂停保持原样，不加「重试后」前缀）
 	}
 	return nil, fmt.Errorf("%v；重试后：%w", err, rerr)
 }

@@ -455,6 +455,20 @@ func TestHelpNoFallbackWhenSessionBusy(t *testing.T) {
 	wantUntouched(t, d, "默认节点 D")
 }
 
+// 服务暂停（relay 对所有 join 一律回同一标记）不回退：去默认节点得到的是同一句话，
+// 只会多一次徒劳的加入。
+func TestHelpNoFallbackWhenUnavailable(t *testing.T) {
+	d, w := startJoinRelay(t, joinOK(nil)), startJoinRelay(t, joinRejected(proto.ErrJoinUnavailable))
+	e := newDirEnv(t)
+	m := e.manager()
+	e.publish(m, 42, "", e.nodeEntry("D", d.node(), directory.StatusActive, 100), e.nodeEntry("W", w.node(), directory.StatusActive, 100))
+	h := nodeHelp(t, e, m, d.addr, "W23456789ABC")
+	if _, err := join5s(t, h); !errors.Is(err, ErrJoinUnavailable) {
+		t.Fatalf("应报服务暂停: %v", err)
+	}
+	wantUntouched(t, d, "默认节点 D")
+}
+
 // 连不上按前缀找到的节点不回退（回退只接住加入失败）；报的是连接失败，不是加入失败。
 func TestHelpNoFallbackWhenNodeUnreachable(t *testing.T) {
 	d := startJoinRelay(t, joinOK(nil))

@@ -75,18 +75,26 @@ var (
 	ErrJoinFailed = errors.New("连接失败：协助码错误或已失效、被协助端未在线，或该协助码已有另一个协助端在连接。请核对协助码，并确认对端 share 仍在等待")
 	// ErrSessionBusySameAddr relay 明确下发「已有协助端，且与本次连接来自同一来源地址」。
 	ErrSessionBusySameAddr = errors.New("该协助码已有协助端在连接（与当前连接来自同一地址，通常是本机另一个客户端或网页未断开）。同一协助码同时只允许一个协助端，请先在已连接的协助端断开后重试")
+	// ErrJoinUnavailable 服务端暂停接受新的加入：对所有 join 一律回 proto.ErrJoinUnavailable
+	// （不论协助码对错，不给枚举信号），与码和被协助端无关，稍后重试即可。文案刻意不含
+	// join failed / 拒绝 / timeout 之类的词——错误经 MCP 传给界面时只剩文本，那些词会被
+	// 文本分类归成协助码错误或网络问题。
+	ErrJoinUnavailable = errors.New("服务暂时不可用，请稍后重试")
 )
 
 // joinFailureError 把 JoinResponse.Error 映射为面向用户的错误。被 relay 封禁最先判：
-// 返回 proto.ErrBlocked，不归入 join 失败，免得被当成协助码错误。只有 relay 明确下发
-// 「同源地址已有协助端」时才用专用文案，其余（含旧 relay 的统一 "join failed"）都用
-// 并列原因提示，防止用户只怀疑协助码。
+// 返回 proto.ErrBlocked，不归入 join 失败，免得被当成协助码错误。relay 明确下发
+// 「同源地址已有协助端」时用专用文案；暂停接受新的加入时（对所有 join 一律回同一
+// 标记，见 proto.ErrJoinUnavailable）用「稍后重试」，同样不归入 join 失败。其余（含
+// 旧 relay 的统一 "join failed"）都用并列原因提示，防止用户只怀疑协助码。
 func joinFailureError(respErr string) error {
 	switch respErr {
 	case proto.BlockedMessage:
 		return proto.ErrBlocked
 	case proto.ErrJoinSessionBusySameAddr:
 		return ErrSessionBusySameAddr
+	case proto.ErrJoinUnavailable:
+		return ErrJoinUnavailable
 	}
 	return ErrJoinFailed
 }
@@ -99,7 +107,9 @@ func (h *HelpMode) join() (*proto.JoinResponse, error) {
 
 // isJoinRejected 判断 join 是否被 relay 拒绝（码不存在、被协助端不在线、已有协助端等），
 // 区别于连不上 relay、读写出错。被拒的 join relay 会累计失败次数，其中码不对的还按来源 IP
-// 计分，重试方要节制。封禁（proto.ErrBlocked）不算在内，调用方另行处理。
+// 计分，重试方要节制。封禁（proto.ErrBlocked）不算在内，调用方另行处理；服务暂停
+// （ErrJoinUnavailable）也不算——relay 对暂停期间的每次加入都回同一句话，没有为它计失败，
+// 重连循环按普通失败退避即可。
 func isJoinRejected(err error) bool {
 	return errors.Is(err, ErrJoinFailed) || errors.Is(err, ErrSessionBusySameAddr)
 }
