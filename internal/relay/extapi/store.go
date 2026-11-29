@@ -313,6 +313,7 @@ func (l *EventLog) enforceDiskCap() {
 			ToTsMs:   sr.toTsMs,
 		})
 		l.mu.Unlock()
+		l.forgetOffsets(sr)
 		sr.markDelete()
 	}
 }
