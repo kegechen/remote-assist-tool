@@ -328,3 +328,41 @@ func TestJoinsPauseNotPersistedAcrossRestart(t *testing.T) {
 		t.Fatalf("新进程上小 gen 应直接执行：%v", err)
 	}
 }
+
+// TestJoinPausedRateLimitedClosesConn 暂停期间仍受 join 限流约束：突发上限内不断连，
+// 超出限流后应要求断开连接（防单连接高频刷请求），同时保持返回 proto.ErrJoinUnavailable
+// 且不计封禁分。
+func TestJoinPausedRateLimitedClosesConn(t *testing.T) {
+	bl := newTestBlocklist(t)
+	srv, err := NewServer(&Config{CodeTTL: 30 * time.Minute, CodeLength: 10, Blocklist: bl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.PauseJoins("维护窗口", 2*time.Minute, 0)
+
+	conn := &capturingConn{remoteAddr: "192.0.2.50:6000"}
+	help := &ClientConn{ID: "help-flood", Conn: conn}
+	closedAt := -1
+	burst := int(srv.limits.JoinBurstPerIP)
+	for i := 0; i < burst+5; i++ {
+		conn.buf.Reset()
+		closeConn := srv.handleJoin(help, proto.JoinRequest{Code: "WHATEVER01"})
+		resp := parseLastJoinResponse(t, &conn.buf)
+		if resp.Success || resp.Error != proto.ErrJoinUnavailable {
+			t.Fatalf("第 %d 次响应 = %+v，应为失败且 Error=%q", i+1, resp, proto.ErrJoinUnavailable)
+		}
+		if closeConn {
+			closedAt = i + 1
+			break
+		}
+	}
+	if closedAt < 0 {
+		t.Fatalf("连续发送 %d 次 join 均未触发限流断连", burst+5)
+	}
+	if closedAt <= burst {
+		t.Fatalf("突发上限 %d 以内（第 %d 次）不应断连", burst, closedAt)
+	}
+	if help.realJoinFailures != 0 || bl.IsBanned("192.0.2.50") {
+		t.Fatalf("暂停期触发限流不应计真实失败或封禁：realJoinFailures=%d banned=%v", help.realJoinFailures, bl.IsBanned("192.0.2.50"))
+	}
+}

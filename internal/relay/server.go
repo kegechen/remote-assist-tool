@@ -1517,10 +1517,15 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 		return s.rejectBlockedDevice(client)
 	}
 
-	// 暂停期：所有 join 一律回固定标记（原因 joins_paused）。判断在协助码查找与限流之前，
-	// 不论协助码对错、对端在不在都只有这一个响应，不给枚举信号；不计失败、不断连。
+	// 暂停期：所有 join 一律回固定标记（原因 joins_paused），判断在协助码查找之前，
+	// 不论协助码对错、对端在不在都只有这一个响应，不给枚举信号；不计失败、不计封禁分。
+	// 仍受 per-IP / 全局 join 限流约束，突发上限以内不断连，超出限流后回同样标记并断开，
+	// 防止暂停窗口内单连接高频刷请求。
 	if s.JoinsPaused() {
-		return s.rejectJoinWithMessage(client, code, joinsPausedReason, proto.ErrJoinUnavailable)
+		rateLimited := (!s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(host)) ||
+			(s.joinLimiterGlobal != nil && !s.joinLimiterGlobal.Allow())
+		s.rejectJoinWithMessage(client, code, joinsPausedReason, proto.ErrJoinUnavailable)
+		return rateLimited
 	}
 
 	// per-IP 限流（可旁路）：拒绝后不扣全局令牌，但仍计一次失败。
