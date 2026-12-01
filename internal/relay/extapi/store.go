@@ -106,8 +106,8 @@ type EventLog struct {
 	// failSeg 测试注入点（生产恒为 nil）：返回非 nil 时模拟一次段文件写失败。
 	failSeg atomic.Pointer[func() error]
 
-	wakeChs    []chan struct{} // 挂起读者的唤醒通道，操作都在 l.mu 下
-	ackWake    chan struct{}   // 确认推进时关闭并换新（关停等确认用），在 l.mu 下
+	wakeCh     chan struct{} // 新事件或关停时关闭并换新（挂起读者用），在 l.mu 下
+	ackWake    chan struct{} // 确认推进时关闭并换新（关停等确认用），在 l.mu 下
 	lastReadAt time.Time       // 最近一次读取的时刻（关停判断要不要等确认），在 l.mu 下
 
 	cacheMu     sync.Mutex // 保护读者偏移缓存（读者之间并发）
@@ -180,6 +180,7 @@ func newEventLog(cfg Config) *EventLog {
 		ctlCh:      make(chan ctlMsg, 16),
 		stopCh:     make(chan struct{}),
 		doneCh:     make(chan struct{}),
+		wakeCh:     make(chan struct{}),
 		ackWake:    make(chan struct{}),
 		nextSeq:    1,
 		spillState: relayext.SpillOK,
@@ -265,7 +266,9 @@ func (l *EventLog) afterBatch() {
 	if err := l.persistMeta(false); err != nil {
 		log.Printf("ext api: write meta: %v", err)
 	}
+	l.mu.Lock()
 	l.wakeReaders()
+	l.mu.Unlock()
 }
 
 // enforceDiskCap 磁盘占用超过落盘上限时删除最旧的段：事件序号只能向前删，删除前
@@ -734,22 +737,16 @@ func (l *EventLog) firstRetained() uint64 {
 	return l.head + 1
 }
 
-// waitCh 返回一个在下一次唤醒时关闭的通道（长轮询挂起用）。调用方持有 l.mu。
+// waitCh 返回在下一次唤醒时关闭的广播通道（长轮询挂起用）。不随等待者递增分配，
+// 超时或取消退出时也不需要清理。调用方持有 l.mu。
 func (l *EventLog) waitCh() <-chan struct{} {
-	ch := make(chan struct{})
-	l.wakeChs = append(l.wakeChs, ch)
-	return ch
+	return l.wakeCh
 }
 
 // wakeReaders 唤醒所有挂起的读者。调用方持有 l.mu。
 func (l *EventLog) wakeReaders() {
-	if len(l.wakeChs) == 0 {
-		return
-	}
-	for _, ch := range l.wakeChs {
-		close(ch)
-	}
-	l.wakeChs = nil
+	close(l.wakeCh)
+	l.wakeCh = make(chan struct{})
 }
 
 // now 返回当前墙钟（可注入）。

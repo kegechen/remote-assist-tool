@@ -292,6 +292,11 @@ func (c *nonceCache) pruneLocked(now time.Time) {
 		}
 	}
 	if i > 0 {
-		c.order = c.order[i:]
+		clear(c.order[:i])
+		if i == len(c.order) {
+			c.order = c.order[:0]
+		} else {
+			c.order = c.order[i:]
+		}
 	}
 }
