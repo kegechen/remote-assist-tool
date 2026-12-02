@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os/exec"
@@ -51,8 +52,20 @@ func (t *ProcessKillTool) Run(ctx context.Context, raw json.RawMessage, _ agent.
 	// 温和信号可能卡在无响应的窗口消息上，给个上限避免占死请求。
 	kctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(kctx, argv[0], argv[1:]...).CombinedOutput()
-	msg := strings.TrimSpace(string(out))
+	// taskkill 是原生 Windows 程序，管道输出按活动代码页（中文 Windows CP936 等），与 exec
+	// 同样要过 decodingWriter 转成 UTF-8，否则 Message 里的「拒绝访问」之类全是乱码。
+	// stdout/stderr 各配独立的转码器（os/exec 两条复制 goroutine 会并发写，共用一个
+	// bytes.Buffer 会数据竞争）；taskkill 输出就一两行，不需要截断。
+	var outBuf, errBuf bytes.Buffer
+	outDec := newDecodingWriter(&outBuf)
+	errDec := newDecodingWriter(&errBuf)
+	cmd := exec.CommandContext(kctx, argv[0], argv[1:]...)
+	cmd.Stdout = outDec
+	cmd.Stderr = errDec
+	err := cmd.Run()
+	_ = outDec.Flush()
+	_ = errDec.Flush()
+	msg := strings.TrimSpace(strings.Join([]string{strings.TrimSpace(outBuf.String()), strings.TrimSpace(errBuf.String())}, "\n"))
 	switch {
 	case kctx.Err() == context.DeadlineExceeded:
 		return json.Marshal(ProcessKillResult{OK: false, Message: "结束命令超时（目标可能无响应）"})

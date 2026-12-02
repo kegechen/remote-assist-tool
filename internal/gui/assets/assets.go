@@ -1209,21 +1209,27 @@ function openProc(){openTab('proc','进程','proc-box',async()=>{renderProc();if
 $('#btnProc').onclick=()=>openProc();
 $('#procRefresh').onclick=()=>loadProc(false);
 // ---- exec 读取脚本 ----
-// Windows：Get-Process 双采样 CPU 秒数（差/间隔/核数），拿 PID/名称/内存；命令行另取。
+// Windows：Get-Process 双采样 CPU 秒数（差/实测间隔/核数），拿 PID/名称/内存；命令行另取。
+// 分母必须用实测的采样窗口（$dt），不能按 sleep 时长算：两次枚举本身在被安全软件拖慢的
+// 机器上就要几百 ms 甚至更久，按固定 300ms 算会把 CPU% 系统性虚高。窗口内新起的进程没有
+// 基线（累计 CPU 会被当成窗口增量），跳过不报——那行的 CPU 显示为 '—'。
 const PROC_WIN_CPU=[
   "$ErrorActionPreference='SilentlyContinue'",
   "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
   "$cores=[int]$env:NUMBER_OF_PROCESSORS; if($cores -le 0){$cores=1}",
-  "$gap=300",
-  "$s1=@{}; $names=@{}; Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $s1[[int]$_.Id]=[double]$_.CPU; $names[[int]$_.Id]=[string]$_.ProcessName }",
-  "Start-Sleep -Milliseconds $gap",
+  "$s1=@{}; Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $s1[[int]$_.Id]=[double]$_.CPU }",
+  "$t0=[DateTime]::Now",
+  "Start-Sleep -Milliseconds 300",
+  "$s2=@(); Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $s2 += @([int]$_.Id,[double]$_.CPU,[string]$_.ProcessName,[long]$_.WorkingSet64) }",
+  "$t1=[DateTime]::Now",
+  "$dt=($t1-$t0).TotalSeconds; if($dt -le 0){$dt=0.3}",
   "$rows=@()",
-  "Get-Process -ErrorAction SilentlyContinue | ForEach-Object {",
-  "  $id=[int]$_.Id",
-  "  $a=0.0; if($s1.ContainsKey($id)){$a=[double]$s1[$id]}",
-  "  $cpu=([double]$_.CPU-$a)/($gap/1000.0)/$cores*100",
+  "for($i=0;$i -lt $s2.Count;$i+=4){",
+  "  $id=$s2[$i]",
+  "  if(-not $s1.ContainsKey($id)){ continue }",
+  "  $cpu=($s2[$i+1]-[double]$s1[$id])/$dt/$cores*100",
   "  if($cpu -lt 0){$cpu=0}; if($cpu -gt 999.9){$cpu=999.9}",
-  "  $rows += [pscustomobject]@{ pid=$id; name=[string]$_.ProcessName; cpu=[math]::Round($cpu,1); mem=[long]$_.WorkingSet64 }",
+  "  $rows += [pscustomobject]@{ pid=$id; name=[string]$s2[$i+2]; cpu=[math]::Round($cpu,1); mem=$s2[$i+3] }",
   "}",
   "$rows | ConvertTo-Json -Compress -Depth 2"
 ].join('\n');
@@ -1239,17 +1245,22 @@ const PROC_WIN_CMD=[
   "$rows | ConvertTo-Json -Compress -Depth 2"
 ].join('\n');
 // Linux：一次 shell 双扫描 /proc，输出 JSON 数组。用 mktemp 放在 /tmp，脚本结束即删。
+// CPU 分母用 /proc/uptime 实测的采样窗口（/proc 双扫描本身可能耗时数百 ms，按固定 0.4s
+// 算会系统性虚高）；窗口内新起的进程没有基线（累计 CPU 会被当成窗口增量），跳过不报。
 const PROC_LINUX=[
   "CLK=$(getconf CLK_TCK 2>/dev/null || echo 100); [ -z \"$CLK\" ] && CLK=100",
   "CORES=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1); [ -z \"$CORES\" ] && CORES=1",
   "PAGE=$(getconf PAGESIZE 2>/dev/null || echo 4096)",
   "A=$(mktemp); B=$(mktemp)",
   "snap() { for d in /proc/[0-9]*; do [ -r \"$d/stat\" ] || continue; line=$(cat \"$d/stat\" 2>/dev/null) || continue; rest=${line##*) }; set -- $rest; echo \"${d##*/} $12 $13 $22\"; done; }",
+  "U0=$(cut -d' ' -f1 /proc/uptime 2>/dev/null); [ -z \"$U0\" ] && U0=0",
   "snap > \"$A\"; sleep 0.4; snap > \"$B\"",
+  "U1=$(cut -d' ' -f1 /proc/uptime 2>/dev/null); [ -z \"$U1\" ] && U1=0",
+  "DT=$(awk -v a=\"$U0\" -v b=\"$U1\" 'BEGIN{d=b-a; if(d<=0)d=0.4; printf \"%.3f\", d}')",
   "echo '['",
-  "awk -v clk=\"$CLK\" -v cores=\"$CORES\" -v page=\"$PAGE\" '",
+  "awk -v clk=\"$CLK\" -v cores=\"$CORES\" -v page=\"$PAGE\" -v dt=\"$DT\" '",
   "NR==FNR { u[$1]=$2; s[$1]=$3; next }",
-  "{ id=$1; du=($2-u[id])+($3-s[id]); if(du<0)du=0; cpu=du/clk/0.4/cores*100; if(cpu>999.9)cpu=999.9;",
+  "{ if(!($1 in u)) next; id=$1; du=($2-u[id])+($3-s[id]); if(du<0)du=0; cpu=du/clk/dt/cores*100; if(cpu>999.9)cpu=999.9;",
   "  if(k++)printf \",\"; printf \"{\\\"pid\\\":%s,\\\"cpu\\\":%.1f,\\\"mem\\\":%d}\", id, cpu, $4*page }",
   "' \"$A\" \"$B\"",
   "echo ']'",
@@ -1257,7 +1268,7 @@ const PROC_LINUX=[
 ].join('\n');
 // macOS：BSD ps 一次拿 %cpu 与 rss
 const PROC_MAC=[
-  "ps -eo pid=,comm=,args=,%cpu=,rss= | awk 'BEGIN{print \"[\"; n=0} {cmd=\"\"; for(i=3;i<=NF-2;i++) cmd=cmd (i>3?\" \":\"\") $i; gsub(/\"/,\"\\\\\\\\\\\"\",cmd); gsub(/\"/,\"\\\\\\\\\\\"\",$2); if(n++)printf \",\"; printf \"{\\\"pid\\\":%d,\\\"name\\\":\\\"%s\\\",\\\"cmd\\\":\\\"%s\\\",\\\"cpu\\\":%.1f,\\\"mem\\\":%d}\", $1,$2,cmd,$(NF-1),$NF*1024} END{print \"]\"}'"
+  "ps -eo pid=,comm=,args=,%cpu=,rss= | awk 'BEGIN{print \"[\"; n=0} {cmd=\"\"; for(i=3;i<=NF-2;i++) cmd=cmd (i>3?\" \":\"\") $i; gsub(/\\\\/,\"\\\\\\\\\\\\\\\\\",cmd); gsub(/\\\\/,\"\\\\\\\\\\\\\\\\\",$2); gsub(/\"/,\"\\\\\\\\\\\"\",cmd); gsub(/\"/,\"\\\\\\\\\\\"\",$2); if(n++)printf \",\"; printf \"{\\\"pid\\\":%d,\\\"name\\\":\\\"%s\\\",\\\"cmd\\\":\\\"%s\\\",\\\"cpu\\\":%.1f,\\\"mem\\\":%d}\", $1,$2,cmd,$(NF-1),$NF*1024} END{print \"]\"}'"
 ].join('\n');
 const PROC_GPU_WIN=[
   "nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>nul"
@@ -1266,8 +1277,9 @@ const PROC_GPU_POSIX=[
   "nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null || true"
 ].join('\n');
 
-async function callTool(tool,args,timeoutMs){
-  return await api('/api/call',{tool,args,timeout_ms:timeoutMs||15000});
+async function callTool(tool,args){
+  // 注意：/api/call 只认 tool/args，顶层没有 timeout_ms（服务端按工具默认上限兜底）。
+  return await api('/api/call',{tool,args});
 }
 function decodeToolText(v){
   if(typeof v==='string'){
@@ -1320,9 +1332,10 @@ async function loadProc(silent){
       if(base.some(x=>x.gpu>0)&&!procState.gpu){procState.gpu=true;renderProc()}
     };
     const parseJson=t=>{try{return JSON.parse(String(t).trim())}catch(e){return null}};
+    const plP=callTool('process_list',{max_count:10000});
     const cpuP=callTool('exec',win
       ?{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CPU],timeout_ms:12000,max_output_bytes:2*1024*1024}
-      :{argv:['sh','-c',/darwin|mac/i.test(peerHost)?PROC_MAC:PROC_LINUX],timeout_ms:12000,max_output_bytes:2*1024*1024},15000).then(r=>{
+      :{argv:['sh','-c',/darwin|mac/i.test(peerHost)?PROC_MAC:PROC_LINUX],timeout_ms:12000,max_output_bytes:2*1024*1024}).then(r=>{
       if(bail())return;
       const v=parseJson(execResultText(r));if(!Array.isArray(v))return;
       if(base)applyCpu(v);else pend.cpu=v;
@@ -1334,7 +1347,7 @@ async function loadProc(silent){
       const text=execResultText(r);
       if(base)applyGpu(text);else pend.gpu=text;
     }).catch(()=>{});
-    const cmdP=win?callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CMD],timeout_ms:12000,max_output_bytes:2*1024*1024},15000).then(r=>{
+    const cmdP=win?callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CMD],timeout_ms:12000,max_output_bytes:2*1024*1024}).then(r=>{
       if(bail())return;
       const v=parseJson(execResultText(r));if(!v)return;
       const m={};for(const c of (Array.isArray(v)?v:[]))m[c.pid]=String(c.cmd||'');
@@ -1347,21 +1360,18 @@ async function loadProc(silent){
     const plData=pl.ok?parseMCP(pl.result):null;
     let rows=(plData&&Array.isArray(plData.procs))?plData.procs.map(p=>({
       pid:Number(p.pid)||0,name:String(p.name||''),user:String(p.user||''),
-      cmdline:String(p.cmdline||p.cmd||''),cpu:null,mem:Number(p.mem_bytes||0),gpu:0
+      cmdline:String(p.cmdline||p.cmd||''),
+      // Linux/macOS 新版 share 把 cpu/mem_bytes 直接放在每个 procs 行上；mem 各平台都读
+      // （Windows 新版基础列表也带工作集）。在 map 阶段读，避免 filter(pid>0) 后按下标回读错位。
+      cpu:(!win&&typeof p.cpu==='number')?p.cpu:null,
+      mem:Number(p.mem_bytes)||0,
+      gpu:0
     })).filter(x=>x.pid>0):[];
-    // Linux/macOS：新版 share 把 cpu/mem_bytes 直接放在每个 procs 行上。
-    if(!win&&plData){
-      for(let i=0;i<rows.length;i++){
-        const p=plData.procs[i];if(!p)continue;
-        if(typeof p.cpu==='number')rows[i].cpu=p.cpu;
-        if(p.mem_bytes)rows[i].mem=Number(p.mem_bytes)||0;
-      }
-      statsMode=rows.some(r=>r.cpu!=null);
-    }
+    statsMode=rows.some(r=>r.cpu!=null);
     // 2) 旧版 share 没有 process_list 时，直接从系统进程表取 PID / 名称 / 命令行。
     if(!rows.length){
-      const fallback=win?await callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command','Get-CimInstance Win32_Process -Property ProcessId,Name,CommandLine,WorkingSetSize | Sort-Object ProcessId | Select-Object -First 60 | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; name=[string]$_.Name; cmd=[string]$_.CommandLine; mem=[long]$_.WorkingSetSize } } | ConvertTo-Json -Compress -Depth 2'],timeout_ms:12000,max_output_bytes:2*1024*1024},15000)
-        :await callTool('exec',{argv:['sh','-c',"ps -eo pid=,comm=,rss=,args= | head -60"],timeout_ms:12000,max_output_bytes:2*1024*1024},15000);
+      const fallback=win?await callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command','Get-CimInstance Win32_Process -Property ProcessId,Name,CommandLine,WorkingSetSize | Sort-Object ProcessId | Select-Object -First 60 | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; name=[string]$_.Name; cmd=[string]$_.CommandLine; mem=[long]$_.WorkingSetSize } } | ConvertTo-Json -Compress -Depth 2'],timeout_ms:12000,max_output_bytes:2*1024*1024})
+        :await callTool('exec',{argv:['sh','-c',"ps -eo pid=,comm=,rss=,args= | head -60"],timeout_ms:12000,max_output_bytes:2*1024*1024});
       if(bail())return;
       const fd=fallback.ok?parseMCP(fallback.result):null;
       const text=execResultText(fallback);
@@ -1377,7 +1387,8 @@ async function loadProc(silent){
     procState.rows=base;procState.stats=statsMode;
     procState.gpu=base.some(x=>x.gpu>0);
     procState.selfPid=plData?Number(plData.self_pid||0):0;
-    procState.truncated=base.length>=2000;
+    // 截断标志：share 明确告知优先；走了 fallback（无 process_list，First 60）也必然不完整。
+    procState.truncated=!!(plData&&plData.truncated)||!plData;
     procState.total=base.length;
     procState.mode=statsMode?'hybrid':'legacy';
     renderProc();
@@ -1388,7 +1399,12 @@ async function loadProc(silent){
     await Promise.allSettled(cmdP?[cpuP,gpuP,cmdP]:[cpuP,gpuP]);
     if(bail())return;
     procState.mode=statsMode?'hybrid':'legacy';
-  }finally{if(gen===loadProc.gen){procState.loading=false;$('#procRefresh').disabled=false}}
+  }finally{
+    if(gen===loadProc.gen){
+      procState.loading=false;$('#procRefresh').disabled=false;
+      if(procState.refreshAfterLoad){procState.refreshAfterLoad=false;loadProc(false)}
+    }
+  }
 }
 // 结束进程：右键菜单里触发；只负责发送 taskkill / kill，成败走非阻塞提示。
 // 杀被控端进程自己（名字含 remote）会立刻断线，先弹确认。
@@ -1463,7 +1479,13 @@ async function killProc(pid,pname){
   }
   if(!r.ok){procToast('结束进程 '+pid+' 失败：'+(r.error||'请求失败'),true);return}
   const d=parseMCP(r.result);
-  if(d.ok){procToast('已向进程 '+pid+' 发送结束命令'+(d.message?'：'+d.message:''),false);loadProc(true)}
+  if(d.ok){
+    procToast('已向进程 '+pid+' 发送结束命令'+(d.message?'：'+d.message:''),false);
+    // 采样常态要跑几秒；这期间 loadProc 会因 loading 直接 return，杀掉的进程看起来还在。
+    // 记下「待刷新」，本轮采样收尾后再补一次。
+    if(procState.loading)procState.refreshAfterLoad=true;
+    else loadProc(false);
+  }
   else procToast('结束进程 '+pid+' 失败：'+(d.message||'被拒绝或权限不足'),true);
 }
 $('#procHead').addEventListener('click',e=>{
