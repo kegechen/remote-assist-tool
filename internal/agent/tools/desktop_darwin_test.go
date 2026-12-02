@@ -225,7 +225,7 @@ func TestMacErrors(t *testing.T) {
 // 在非 Mac 真机（如 CI）之外也应能构造后端；不调用系统 API。
 func TestMacPlatformOps(t *testing.T) {
 	o := platformDesktopOps()
-	if o == nil || o.Capture == nil || o.Mouse == nil || o.Key == nil || o.Text == nil || o.Bounds == nil || o.Displays == nil {
+	if o == nil || o.Capture == nil || o.CaptureHint == nil || o.Mouse == nil || o.Key == nil || o.Text == nil || o.Bounds == nil || o.Displays == nil {
 		t.Fatal("后端函数不完整")
 	}
 }

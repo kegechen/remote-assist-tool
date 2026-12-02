@@ -12,6 +12,11 @@ package tools
 import (
 	"fmt"
 	"image"
+	"image/draw"
+	"image/png"
+	"os"
+	"os/exec"
+	"strconv"
 	"sync"
 	"time"
 	"unsafe"
@@ -245,6 +250,49 @@ func macBoundsOf(display int) (image.Rectangle, error) {
 	return macBounds(a, id), nil
 }
 
+var macTracker = newMacFrameTracker()
+
+// macCaptureFallbackCLI 在 macOS 15+ 上 CGDisplayCreateImage 被系统限制/移除时，
+// 退回调用系统内置 /usr/sbin/screencapture（走 ScreenCaptureKit）作为无依赖兜底。
+func macCaptureFallbackCLI(display int) (*image.RGBA, error) {
+	tmp, err := os.CreateTemp("", "rat-mac-cap-*.png")
+	if err != nil {
+		return nil, err
+	}
+	path := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(path)
+	cmd := exec.Command("/usr/sbin/screencapture", "-x", "-C", "-D", strconv.Itoa(display+1), "-t", "png", path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("screencapture fallback failed: %w (%s)", err, string(out))
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	src, err := png.Decode(f)
+	if err != nil {
+		return nil, err
+	}
+	if rgba, ok := src.(*image.RGBA); ok {
+		return rgba, nil
+	}
+	b := src.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
+	return dst, nil
+}
+
+func macCaptureHint(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
+	img, rect, err := macCapture(display)
+	if err != nil {
+		return nil, rect, nil, image.Rectangle{}, err
+	}
+	out, prev, dirty := macTracker.update(display, img)
+	return out, rect, prev, dirty, nil
+}
+
 func macCapture(display int) (*image.RGBA, image.Rectangle, error) {
 	a, id, err := macResolve(display)
 	if err != nil {
@@ -256,6 +304,9 @@ func macCapture(display int) (*image.RGBA, image.Rectangle, error) {
 	rect := macBounds(a, id)
 	img := a.CGDisplayCreateImage(id)
 	if img == 0 {
+		if fb, fbErr := macCaptureFallbackCLI(display); fbErr == nil {
+			return fb, rect, nil
+		}
 		return nil, image.Rectangle{}, fmt.Errorf("CGDisplayCreateImage 返回空（显示器 %d）。若刚授权“屏幕录制”，请重启运行 remote 的终端后重试；%w", display, macErrScreenRecording())
 	}
 	defer a.CFRelease(img)
@@ -419,14 +470,17 @@ func macText(s string) error {
 // platformDesktopOps macOS 后端。
 func platformDesktopOps() *DesktopOps {
 	return &DesktopOps{
-		Displays: macDisplays,
-		Capture:  macCapture,
-		Bounds:   macBoundsOf,
-		Mouse:    macMouse,
-		Key:      macKey,
-		Text:     macText,
+		Displays:    macDisplays,
+		Capture:     macCapture,
+		CaptureHint: macCaptureHint,
+		Bounds:      macBoundsOf,
+		Mouse:       macMouse,
+		Key:         macKey,
+		Text:        macText,
 	}
 }
 
-// platformReleaseIdle macOS 后端无需空闲回收的缓存（库句柄按需加载，常驻占用很小）。
-func platformReleaseIdle() {}
+// platformReleaseIdle 释放 macOS 帧变化跟踪器持有的整帧缓存，避免 Retina 屏常驻占用内存。
+func platformReleaseIdle() {
+	macTracker.releaseAll()
+}

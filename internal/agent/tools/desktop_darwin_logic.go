@@ -6,10 +6,12 @@ package tools
 // 所有标识符统一加 mac 前缀，避免与其他平台文件重名。
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"image"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 )
@@ -371,4 +373,108 @@ func macRectFromCG(x, y, w, h float64) (image.Rectangle, bool) {
 	}
 	x0, y0 := round(x), round(y)
 	return image.Rect(x0, y0, x0+round(w), y0+round(h)), true
+}
+
+// ---------- 帧变化跟踪与脏区提示 ----------
+
+// macFrameTracker 缓存每个显示器上一帧图像，按行并行对比计算变化包围盒，
+// 让 macOS 在无需跨线程 purego 回调的情况下也能向 CaptureHint 提供脏区提示与静止零拷贝复用。
+type macFrameTracker struct {
+	mu   sync.Mutex
+	last map[int]*image.RGBA
+}
+
+func newMacFrameTracker() *macFrameTracker {
+	return &macFrameTracker{last: map[int]*image.RGBA{}}
+}
+
+func (tr *macFrameTracker) releaseAll() {
+	tr.mu.Lock()
+	tr.last = map[int]*image.RGBA{}
+	tr.mu.Unlock()
+}
+
+func (tr *macFrameTracker) update(display int, cur *image.RGBA) (img, prev *image.RGBA, dirty image.Rectangle) {
+	if cur == nil {
+		return nil, nil, image.Rectangle{}
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	p := tr.last[display]
+	if p == nil || p.Bounds() != cur.Bounds() || p.Stride != cur.Stride {
+		tr.last[display] = cur
+		return cur, nil, image.Rectangle{}
+	}
+	d := macDiffDirtyRect(p, cur)
+	if d.Empty() {
+		return p, p, image.Rectangle{}
+	}
+	tr.last[display] = cur
+	return cur, p, d
+}
+
+// macDiffDirtyRect 按行并行找出两幅同尺寸 RGBA 图像的变化包围盒；完全一致时返回空矩形。
+func macDiffDirtyRect(a, b *image.RGBA) image.Rectangle {
+	bounds := a.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return image.Rectangle{}
+	}
+	rowBytes := w * 4
+	rowMinX := make([]int, h)
+	rowMaxX := make([]int, h)
+	for i := range rowMinX {
+		rowMinX[i] = w
+		rowMaxX[i] = -1
+	}
+	parallelRows(h, 64, func(lo, hi int) {
+		for y := lo; y < hi; y++ {
+			off := y * a.Stride
+			sa := a.Pix[off : off+rowBytes]
+			sb := b.Pix[off : off+rowBytes]
+			if bytes.Equal(sa, sb) {
+				continue
+			}
+			minX := 0
+			for minX < w {
+				i := minX * 4
+				if sa[i] != sb[i] || sa[i+1] != sb[i+1] || sa[i+2] != sb[i+2] {
+					break
+				}
+				minX++
+			}
+			maxX := w - 1
+			for maxX > minX {
+				i := maxX * 4
+				if sa[i] != sb[i] || sa[i+1] != sb[i+1] || sa[i+2] != sb[i+2] {
+					break
+				}
+				maxX--
+			}
+			rowMinX[y] = minX
+			rowMaxX[y] = maxX + 1
+		}
+	})
+	minX, minY, maxX, maxY := w, h, -1, -1
+	for y := 0; y < h; y++ {
+		if rowMaxX[y] < 0 {
+			continue
+		}
+		if y < minY {
+			minY = y
+		}
+		if y+1 > maxY {
+			maxY = y + 1
+		}
+		if rowMinX[y] < minX {
+			minX = rowMinX[y]
+		}
+		if rowMaxX[y] > maxX {
+			maxX = rowMaxX[y]
+		}
+	}
+	if maxX <= minX || maxY <= minY {
+		return image.Rectangle{}
+	}
+	return image.Rect(minX, minY, maxX, maxY)
 }
