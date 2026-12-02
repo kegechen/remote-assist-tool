@@ -1110,10 +1110,12 @@ $('#grepRun').onclick=async()=>{
 };
 
 // ========== 进程（任务管理器样式）==========
-// 进程信息通过 exec 工具在远端直接读取系统命令结果（所有 share 版本都有 exec，不依赖新版
-// process_list.stats），分三段独立降级：
-//   1) CPU/内存/PID/名称：Windows 用 Get-Process 双采样，Linux 读 /proc 双扫描，macOS 用 ps
-//   2) 命令行/用户：Windows 用 CIM Win32_Process（慢时可失败，其他列照常显示）
+// 数据分两层到位：process_list（常驻工具）一次来回先渲染第一帧（PID/名称/用户/命令行，
+// 新版 share 的行里还带内存）；CPU/内存/GPU/（仅 Windows 的）命令行再由 exec 并行采样，
+// 每路各自到货就合并重渲、互不阻塞——命令行的 CIM 在被安全软件拖慢的机器上可能十几秒，
+// 不能挡住 CPU/内存显示。分平台脚本：
+//   1) CPU/内存：Windows 用 Get-Process 双采样，Linux 读 /proc 双扫描，macOS 用 ps
+//   2) 命令行：仅 Windows 需要（CIM Win32_Process；POSIX 基础列表已含 args）
 //   3) GPU 显存：nvidia-smi（无 N 卡时静默跳过）
 // 搜索/排序/分页全在本地做，键入与翻页才有任务管理器的手感；「刷新」按钮重新采样。
 var procState={rows:[],stats:false,gpu:false,selfPid:0,q:'',sortKey:null,sortDir:-1,page:1,size:20,truncated:false,total:0,loading:false,mode:'exec'};
@@ -1295,65 +1297,34 @@ async function loadProc(silent){
   if(!connected||procState.loading)return;
   const gen=++loadProc.gen;
   procState.loading=true;$('#procRefresh').disabled=true;
-  if(!silent)$('#procBody').innerHTML='<tr><td class="p-empty" colspan="8"><span class="meta">加载中，正在远端采样进程…</span></td></tr>';
+  if(!silent)$('#procBody').innerHTML='<tr><td class="p-empty" colspan="8"><span class="meta">正在加载进程列表…</span></td></tr>';
   try{
     const win=peerHostIsWindows(peerHost);
-    // 1) PID / 名称 / 用户 / 命令行：走常驻工具；显式给足上限，避免默认只返回前 50 条。
-    // 搜索/分页在浏览器本地做，命令行里的 remote 也能搜到。
+    const bail=()=>!connected||gen!==loadProc.gen;
+    // 1) 基础列表：常驻工具一次来回，先渲染第一帧（PID/名称/用户/命令行；显式给足上限，
+    //    避免默认只返回前 50 条）。搜索/分页在浏览器本地做，命令行里的 remote 也能搜到。
     const pl=await callTool('process_list',{max_count:10000},15000);
-    if(!connected||gen!==loadProc.gen)return;
+    if(bail())return;
     const plData=pl.ok?parseMCP(pl.result):null;
     let base=(plData&&Array.isArray(plData.procs))?plData.procs.map(p=>({
       pid:Number(p.pid)||0,name:String(p.name||''),user:String(p.user||''),
-      cmdline:String(p.cmdline||p.cmd||''),cpu:null,mem:0,gpu:0
+      cmdline:String(p.cmdline||p.cmd||''),cpu:null,mem:Number(p.mem_bytes||0),gpu:0
     })).filter(x=>x.pid>0):[];
-    // 2) CPU / 内存 / 命令行：并行取三组数据；Windows 脚本枚举全部进程，不截断列表。
     let statsMode=false;
-    if(win&&base.length){
-      const [snapshot,cpu,cmds,gpu]=await Promise.all([
-        callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command','$ErrorActionPreference=\'SilentlyContinue\'; Get-Process | Sort-Object Id | Select-Object -First 60 | Select-Object Id,ProcessName,CPU,WorkingSet64 | ConvertTo-Json -Compress -Depth 1'],timeout_ms:12000,max_output_bytes:2*1024*1024},15000),
-        callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CPU],timeout_ms:12000,max_output_bytes:2*1024*1024},15000),
-        callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CMD],timeout_ms:12000,max_output_bytes:2*1024*1024},15000),
-        callTool('exec',{argv:['cmd.exe','/c',PROC_GPU_WIN],timeout_ms:8000,max_output_bytes:1024*1024},10000)
-      ]);
-      if(!connected||gen!==loadProc.gen)return;
-      const snapText=execResultText(snapshot);
-      try{
-        const arr=JSON.parse(snapText.trim());
-        const m={};for(const x of (Array.isArray(arr)?arr:[])){const id=Number(x.Id||x.pid);if(!id)continue;m[id]={mem:Number(x.WorkingSet64||x.mem_bytes||0),name:String(x.ProcessName||x.name||'')}}
-        for(const r of base){const x=m[r.pid];if(x){if(x.mem)r.mem=x.mem;if(x.name&&!r.name)r.name=x.name}}
-      }catch(e){}
-      const cpuText=execResultText(cpu);
-      try{for(const x of (JSON.parse(cpuText.trim())||[])){const r=base.find(y=>y.pid===Number(x.pid));if(r){r.cpu=Number(x.cpu)||0;if(x.mem)r.mem=Number(x.mem)||r.mem;if(x.name&&!r.name)r.name=String(x.name);if(x.cmd&&!r.cmdline)r.cmdline=String(x.cmd)}}statsMode=true}catch(e){}
-      const cmdText=execResultText(cmds);
-      try{const m={};for(const c of (JSON.parse(cmdText.trim())||[]))m[c.pid]=String(c.cmd||'');for(const r of base)if(!r.cmdline&&m[r.pid])r.cmdline=m[r.pid]}catch(e){}
-      applyGPU(base,execResultText(gpu));
-    }else if(!win&&base.length){
-      // Linux/macOS：新版 share 把 cpu/mem_bytes 直接放在每个 procs 行上。
-      if(plData){
-        for(let i=0;i<base.length;i++){
-          const p=plData.procs[i];if(!p)continue;
-          if(typeof p.cpu==='number')base[i].cpu=p.cpu;
-          if(p.mem_bytes)base[i].mem=Number(p.mem_bytes)||0;
-        }
-        statsMode=base.some(r=>r.cpu!=null);
+    // Linux/macOS：新版 share 把 cpu/mem_bytes 直接放在每个 procs 行上。
+    if(!win&&plData){
+      for(let i=0;i<base.length;i++){
+        const p=plData.procs[i];if(!p)continue;
+        if(typeof p.cpu==='number')base[i].cpu=p.cpu;
+        if(p.mem_bytes)base[i].mem=Number(p.mem_bytes)||0;
       }
-      if(base.some(r=>r.cpu==null)){
-        const [cpu,gpu]=await Promise.all([
-          callTool('exec',{argv:['sh','-c',/darwin|mac/i.test(peerHost)?PROC_MAC:PROC_LINUX],timeout_ms:12000,max_output_bytes:2*1024*1024},15000),
-          callTool('exec',{argv:['sh','-c',PROC_GPU_POSIX],timeout_ms:8000,max_output_bytes:1024*1024},10000)
-        ]);
-        if(!connected||gen!==loadProc.gen)return;
-        const cpuText=execResultText(cpu);
-        try{for(const x of (JSON.parse(cpuText.trim())||[])){const r=base.find(y=>y.pid===Number(x.pid));if(r){r.cpu=Number(x.cpu)||0;if(x.mem)r.mem=Number(x.mem)||r.mem;if(x.name&&!r.name)r.name=String(x.name);if(x.cmd&&!r.cmdline)r.cmdline=String(x.cmd)}}statsMode=true}catch(e){}
-        applyGPU(base,execResultText(gpu));
-      }
+      statsMode=base.some(r=>r.cpu!=null);
     }
-    // 3) 旧版 share 没有 process_list 时，直接从系统进程表取 PID / 名称 / 命令行。
+    // 2) 旧版 share 没有 process_list 时，直接从系统进程表取 PID / 名称 / 命令行。
     if(!base.length){
       const fallback=win?await callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command','Get-CimInstance Win32_Process -Property ProcessId,Name,CommandLine,WorkingSetSize | Sort-Object ProcessId | Select-Object -First 60 | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; name=[string]$_.Name; cmd=[string]$_.CommandLine; mem=[long]$_.WorkingSetSize } } | ConvertTo-Json -Compress -Depth 2'],timeout_ms:12000,max_output_bytes:2*1024*1024},15000)
         :await callTool('exec',{argv:['sh','-c',"ps -eo pid=,comm=,rss=,args= | head -60"],timeout_ms:12000,max_output_bytes:2*1024*1024},15000);
-      if(!connected||gen!==loadProc.gen)return;
+      if(bail())return;
       const fd=fallback.ok?parseMCP(fallback.result):null;
       const text=execResultText(fallback);
       if(fallback.ok&&(!fd||!fd.error)&&(typeof fd.exit_code!=='number'||fd.exit_code===0)&&text.trim()){
@@ -1364,14 +1335,41 @@ async function loadProc(silent){
     if(!base.length){
       $('#procBody').innerHTML='<tr><td class="p-empty" colspan="8"><span class="err">远端未返回进程列表</span></td></tr>';return;
     }
-    const selfPid=plData&&plData.ok!==false?Number(plData.self_pid||0):0;
     procState.rows=base;procState.stats=statsMode;
     procState.gpu=base.some(x=>x.gpu>0);
-    procState.selfPid=selfPid;
+    procState.selfPid=plData?Number(plData.self_pid||0):0;
     procState.truncated=base.length>=2000;
     procState.total=base.length;
     procState.mode=statsMode?'hybrid':'legacy';
     renderProc();
+    // 3) 采样补全：CPU/内存、GPU、（Windows）命令行三路并行，谁先到谁先合并重渲、
+    //    互不阻塞；每路独立失败静默跳过，不影响其余列。
+    const merges=[];
+    if(base.some(r=>r.cpu==null)){
+      const cpuP=callTool('exec',win
+        ?{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CPU],timeout_ms:12000,max_output_bytes:2*1024*1024}
+        :{argv:['sh','-c',/darwin|mac/i.test(peerHost)?PROC_MAC:PROC_LINUX],timeout_ms:12000,max_output_bytes:2*1024*1024},15000);
+      merges.push(cpuP.then(r=>{
+        if(bail())return;
+        try{for(const x of (JSON.parse(execResultText(r).trim())||[])){const b=base.find(y=>y.pid===Number(x.pid));if(!b)continue;if(typeof x.cpu==='number')b.cpu=x.cpu;if(x.mem)b.mem=Number(x.mem)||b.mem;if(x.name&&!b.name)b.name=String(x.name);if(x.cmd&&!b.cmdline)b.cmdline=String(x.cmd)}statsMode=true;procState.stats=true;renderProc()}catch(e){}
+      }).catch(()=>{}));
+    }
+    {
+      const gpuP=callTool('exec',win
+        ?{argv:['cmd.exe','/c',PROC_GPU_WIN],timeout_ms:8000,max_output_bytes:1024*1024}
+        :{argv:['sh','-c',PROC_GPU_POSIX],timeout_ms:8000,max_output_bytes:1024*1024},10000);
+      merges.push(gpuP.then(r=>{if(bail())return;applyGPU(base,execResultText(r));if(base.some(x=>x.gpu>0)&&!procState.gpu){procState.gpu=true;renderProc()}}).catch(()=>{}));
+    }
+    if(win){
+      const cmdP=callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CMD],timeout_ms:12000,max_output_bytes:2*1024*1024},15000);
+      merges.push(cmdP.then(r=>{
+        if(bail())return;
+        try{const m={};for(const c of (JSON.parse(execResultText(r).trim())||[]))m[c.pid]=String(c.cmd||'');let n=0;for(const b of base)if(!b.cmdline&&m[b.pid]){b.cmdline=m[b.pid];n++}if(n)renderProc()}catch(e){}
+      }).catch(()=>{}));
+    }
+    await Promise.allSettled(merges);
+    if(bail())return;
+    procState.mode=statsMode?'hybrid':'legacy';
   }finally{if(gen===loadProc.gen){procState.loading=false;$('#procRefresh').disabled=false}}
 }
 // 结束进程：右键菜单里触发；只负责发送 taskkill / kill，成败走非阻塞提示。
