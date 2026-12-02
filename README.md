@@ -403,7 +403,8 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `exec` | Run a command on the remote side by argv (not through a shell) |
 | `read_file` / `write_file` | Read / write remote files (limited to the `--root` subtree if set; at most 1 MiB per call) |
 | `list_dir` / `stat` / `glob` / `grep` | Explore the remote file system |
-| `process_list` | List remote processes |
+| `process_list` | List remote processes; `stats=true` also samples per-process CPU%/memory (and NVIDIA GPU memory), and the result carries `self_pid` (the share's own PID) |
+| `process_kill` | Terminate a remote process by PID (`taskkill` on Windows, `kill` on POSIX); best-effort, raw tool output is returned on failure |
 | `tail_log` | Read the last N lines of a remote log |
 | `upload_file` | Push a local file to the remote side in chunks (512 KiB) — binaries such as DLL/EXE/zip |
 | `download_file` | Pull a remote file to the local machine in chunks — crash dumps / log archives, etc. |

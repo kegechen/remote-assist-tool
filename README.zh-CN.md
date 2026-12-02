@@ -402,7 +402,8 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `exec` | 远端按 argv 运行命令（不过 shell） |
 | `read_file` / `write_file` | 读 / 写远端文件（设了 `--root` 则限于该子树；单次最多 1 MiB） |
 | `list_dir` / `stat` / `glob` / `grep` | 远端文件系统探索 |
-| `process_list` | 列远端进程 |
+| `process_list` | 列远端进程；`stats=true` 还会采样每进程 CPU%/内存（含 NVIDIA 显存），结果带 `self_pid`（share 自身 PID） |
+| `process_kill` | 按 PID 结束远端进程（Windows `taskkill`、POSIX `kill`）；尽力而为，失败时带回工具原话 |
 | `tail_log` | 读远端日志末尾 N 行 |
 | `upload_file` | 把本地文件分块（512 KiB）推送到远端 —— DLL/EXE/zip 等二进制 |
 | `download_file` | 把远端文件分块拉到本地 —— crash dump / 日志归档等 |

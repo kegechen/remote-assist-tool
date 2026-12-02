@@ -152,6 +152,10 @@ main{flex:1;display:flex;min-height:0;min-width:0}
 #resizer:hover::after,#resizer.dragging::after{background:var(--accent);height:56px;margin-top:-28px}
 #tree-hdr{padding:10px 12px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim);display:flex;align-items:center;gap:8px}
 #tree-hdr span{font-weight:600;color:var(--muted);letter-spacing:.04em}
+#treeToggle{width:24px;height:24px;display:grid;place-items:center;border:0;border-radius:7px;background:transparent;color:var(--dim);cursor:pointer;padding:0;flex-shrink:0}
+#treeToggle:hover{background:var(--fill-hover);color:var(--text)}
+#treeToggle svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 #treePath{flex:1;min-width:0;height:28px;font-size:12px;border-radius:8px}
 #tree{flex:1;overflow:auto;padding:8px}
 .tdir,.tfile{padding:0 8px;height:28px;cursor:pointer;white-space:nowrap;border-radius:8px;font-size:12.5px;display:flex;align-items:center;gap:6px;transition:background .12s}
@@ -182,7 +186,7 @@ main{flex:1;display:flex;min-height:0;min-width:0}
 #term-box .input-row{display:flex;align-items:baseline;gap:6px;margin-top:2px}
 #term-box .prompt{color:var(--term-green);font-weight:bold;user-select:none;font-size:12.5px;line-height:1.5}
 #termInput{flex:1;min-width:0;background:transparent;border:none;color:var(--term-fg);font-family:var(--mono);font-size:12.5px;line-height:1.5;height:auto;padding:0;outline:none;caret-color:var(--term-green)}
-#term-output,#search-output,#proc-output,#file-content{font-family:var(--mono);font-size:12.5px;line-height:1.5}
+#term-output,#search-output,#file-content{font-family:var(--mono);font-size:12.5px;line-height:1.5}
 #term-output{flex:1;min-height:0;overflow:auto;padding:14px 18px;background:var(--term-bg);color:var(--term-fg);cursor:text}
 #term-output .err{color:var(--term-red)}#term-output .meta{color:var(--term-dim)}#term-output .ok,#term-output .cmd{color:var(--term-green)}
 #term-log{white-space:pre-wrap;word-break:break-all}
@@ -206,8 +210,38 @@ main{flex:1;display:flex;min-height:0;min-width:0}
 #file-content.image-preview img{display:block;position:absolute;max-width:none;max-height:none;object-fit:contain;user-select:none;-webkit-user-drag:none}
 #file-editor{display:none;flex:1;min-height:0}
 #file-editor textarea{width:100%;height:100%;background:var(--field);border:none;color:var(--text);font-family:var(--mono);font-size:12.5px;padding:12px 18px;resize:none;outline:none;line-height:1.55}
+/* ===== 进程页（任务管理器样式）：工具栏 + 表格 + 分页 ===== */
 #proc-box{display:none;flex-direction:column;flex:1;min-height:0}
-#proc-output{flex:1;min-height:0;overflow:auto;padding:12px 18px;background:var(--field);white-space:pre-wrap}
+#proc-bar{display:flex;align-items:center;gap:8px;padding:9px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+#procQ{flex:0 1 300px;min-width:160px;height:30px;font-size:12.5px}
+#procSize{height:30px;font-size:12px}
+#procRefresh{height:30px}
+#procMeta{margin-left:auto;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+#proc-wrap{flex:1;min-height:0;overflow:auto;background:var(--field)}
+#procTable{width:100%;table-layout:fixed;border-collapse:collapse;font-family:var(--mono);font-size:12.5px;line-height:1.5}
+#procTable th{position:sticky;top:0;z-index:1;background:var(--glass-solid);text-align:left;font-weight:600;color:var(--muted);padding:7px 10px;border-bottom:1px solid var(--line-hi);white-space:nowrap;cursor:pointer;user-select:none;font-size:12px}
+#procTable th:hover{color:var(--text)}
+#procTable th.sort-active{color:var(--accent)}
+#procTable th .p-arr{margin-left:4px;font-size:10px}
+#procTable td{padding:5px 10px;border-bottom:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#procTable tbody tr:hover{background:var(--fill-hover)}
+#procTable .p-num{text-align:right;font-variant-numeric:tabular-nums}
+#procTable .p-name{color:var(--text)}
+#procTable .p-badge{display:inline-block;margin-left:6px;padding:0 6px;border-radius:8px;font-size:10.5px;line-height:16px;font-family:var(--ui);background:rgba(var(--warn-rgb),.16);color:var(--warn);vertical-align:1px}
+#procTable .p-cmd{color:var(--dim)}
+#procTable .p-warm{color:var(--warn)}
+#procTable .p-hot{color:var(--err)}
+#procTable .p-empty{text-align:center;padding:24px;color:var(--muted);white-space:normal}
+#procTable .p-kill{height:24px;padding:0 10px;font-size:12px}
+#procTable .p-kill:hover{color:var(--err);border-color:rgba(var(--err-rgb),.5)}
+#procTable .p-kill:disabled{opacity:.5}
+#procPager{display:flex;align-items:center;gap:10px;padding:8px 14px;border-top:1px solid var(--line);font-size:12px}
+#procPager .meta{font-variant-numeric:tabular-nums}
+#procPager button{height:26px;padding:0 10px;font-size:12px}
+#procPager button:disabled{opacity:.45;cursor:default}
+/* 进程操作提示：复用桌面页 toast 的形态与配色，非阻塞自动消失 */
+#procToast{position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:2500;display:none;max-width:min(560px,calc(100vw - 32px));padding:7px 14px;border-radius:var(--r-md);background:var(--toast-bg);border:1px solid var(--line-hi);color:var(--text);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+#procToast.bad{border-color:rgba(var(--err-rgb),.5);color:var(--err)}
 .err{color:var(--err)}.meta{color:var(--muted)}.ok{color:var(--ok)}.cmd{color:var(--ok)}
 /* 右键菜单 */
 #ctxmenu{display:none;position:fixed;background:var(--pop);border-radius:12px;padding:5px;z-index:999;min-width:150px}
@@ -347,6 +381,7 @@ main{flex:1;display:flex;min-height:0;min-width:0}
     <div class="hgrp hacts"><button id="connect">连接</button><button class="sm ghost" id="btnProc">进程</button><button class="sm ghost" id="btnDesk" title="查看并操控对端桌面（对端需 share --enable-desktop，且在已登录的图形会话中运行）">远程桌面</button></div>
     <span id="compat" hidden><span class="cm-txt">当前为兼容模式连接</span><button type="button" class="qm" id="qmCompat" data-tip="tipCompat" aria-label="兼容模式说明" aria-describedby="tipCompat" aria-expanded="false">?</button></span>
     <button id="status" title="连接详情" disabled>未连接</button>
+    <button id="treeToggle" title="收起 / 展开远端目录树" aria-label="收起远端目录树" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="M5.5 3v10"/></svg></button>
     <button class="sm" id="themeBtn" title="主题" aria-label="切换主题" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor"/></svg></button>
   </header>
   <div id="upgrade-notice"><span class="msg" id="upgrade-msg"></span><button class="sm" id="upgrade-select">选择升级包</button><input type="file" id="upgrade-file" style="display:none"></div>
@@ -361,7 +396,7 @@ main{flex:1;display:flex;min-height:0;min-width:0}
       <div class="tabcontent">
         <div id="term-box"><div id="pty-keys" role="toolbar" aria-label="终端快捷键"><button type="button" id="ptyK-ctrl-c" data-b="3" title="发送 Ctrl+C（中断）">Ctrl+C</button><button type="button" id="ptyK-ctrl-d" data-b="4" title="发送 Ctrl+D（EOF）">Ctrl+D</button><button type="button" id="ptyK-ctrl-z" data-b="26" title="发送 Ctrl+Z（挂起）">Ctrl+Z</button><button type="button" id="ptyK-esc" data-b="27" title="发送 Esc">Esc</button><button type="button" id="ptyK-tab" data-b="9" title="发送 Tab">Tab</button><span class="pk-msg" id="ptyKeyMsg" role="status" aria-live="polite"></span></div><div id="term-output"><div id="term-log"></div><div class="input-row"><span class="prompt" id="termPrompt">$</span><input id="termInput" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="命令输入"></div></div><div id="term-status"><span id="term-state" class="meta">未连接</span><button id="termStop" class="sec" type="button">中断 (Ctrl+C)</button><span class="spacer"></span><span class="meta" id="termNote"></span></div></div>
         <div id="search-box"><div class="sp"><label>正则:</label><input id="grepPattern" placeholder="TODO"><label>目录:</label><input id="grepRoot" placeholder="C:\\"><button class="sm" id="grepRun">搜索</button></div><div id="search-output"></div></div>
-        <div id="proc-box"><div id="proc-output"></div></div>
+        <div id="proc-box"><div id="proc-bar"><input id="procQ" placeholder="搜索名称 / 命令行 / 用户 / PID" aria-label="搜索进程"><select id="procSize" aria-label="每页条数"><option value="20">每页 20</option><option value="50">每页 50</option><option value="100">每页 100</option></select><button class="sm" id="procRefresh" type="button">刷新</button><span class="meta" id="procMeta"></span></div><div id="proc-wrap"><table id="procTable"><colgroup id="procCols"></colgroup><thead id="procHead"></thead><tbody id="procBody"></tbody></table></div><div id="procPager"><button class="sm" id="procPrev" type="button">‹ 上一页</button><span class="meta" id="procPage"></span><button class="sm" id="procNext" type="button">下一页 ›</button></div></div>
         <div id="desk-box"><div id="desk-bar"><div class="dk-grp"><span class="dk-pill" id="deskPill" data-s="idle"><i class="dk-dot"></i><span id="deskPillTxt">未连接</span></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">画质</span><div class="dk-seg" data-for="deskQ" role="group" aria-label="画质"></div><span class="dk-lbl">帧率</span><div class="dk-seg" data-for="deskFps" role="group" aria-label="帧率"></div><span class="dk-stat" id="deskStat" aria-live="off"></span><select id="deskW" class="dk-hide" aria-label="画面宽度"><option value="800">800</option><option value="1024">1024</option><option value="1280" selected>1280</option><option value="1600">1600</option><option value="1920">1920</option></select><select id="deskDisp" aria-label="显示器"><option value="0">显示器 1（主）</option></select></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><button class="dk-btn" id="deskFull" title="全屏"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><span class="dk-sep"></span><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label></div><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><button class="dk-btn" id="deskK-ctrl-c" title="发送 Ctrl+C（macOS 对端为 Cmd+C）">Ctrl+C</button><button class="dk-btn" id="deskK-ctrl-v" title="发送 Ctrl+V（macOS 对端为 Cmd+V）">Ctrl+V</button><button class="dk-btn" id="deskK-alt-tab" title="发送 Alt+Tab（macOS 对端为 Cmd+Tab）">Alt+Tab</button><button class="dk-btn" id="deskK-win" title="发送 Win 键（macOS 对端为 Cmd）">Win</button><button class="dk-btn" id="deskK-esc" title="发送 Esc">Esc</button></div><select id="deskFps" class="dk-hide" aria-label="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="desk-view" data-s="idle"><canvas id="deskCv" width="640" height="360"></canvas><textarea id="deskKb" aria-label="remote keyboard input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
         <div id="file-box"><div id="file-hdr"><span class="path" id="fpath"></span><span class="info" id="finfo"></span><button class="sm image-tool" id="fZoomOut" title="缩小" aria-label="缩小">−</button><button class="sm image-tool" id="fZoomFit" title="适合窗口">适配</button><button class="sm image-tool" id="fZoomIn" title="放大" aria-label="放大">+</button><button class="sm image-tool" id="fDownload" title="另存为" aria-label="另存为">⇩</button><button class="sm" id="fEdit" style="display:none">编辑</button><button class="sm" id="fSave" style="display:none">保存</button><button class="sm" id="fCancel" style="display:none">取消</button></div><div id="file-content"></div><div id="file-editor"><textarea id="fEditor"></textarea></div></div>
       </div>
@@ -369,6 +404,7 @@ main{flex:1;display:flex;min-height:0;min-width:0}
   </main>
 </div>
 <div id="connToast" role="status" aria-live="polite" data-state=""><div class="ct-row"><span class="spin" aria-hidden="true"></span><span class="ct-ico" aria-hidden="true">!</span><div><div class="ct-msg" id="connToastMsg"></div><div class="ct-sub" id="connToastSub"></div></div></div><div class="ct-act c"><button type="button" class="sm" id="connCancel">取消连接 (Esc)</button></div><div class="ct-act f"><button type="button" class="sm" id="connLegacyNo">取消</button><button type="button" id="connLegacyOk">以兼容模式继续</button></div></div>
+<div id="procToast" role="status" aria-live="polite"></div>
 <div class="tip" id="tipNoauth" role="tooltip"><b>NoAuth（免协助码）</b><br>不输入协助码直接连接。仅当被控端以 share --standalone --no-auth 启动、且网络完全可信（内网）时使用：任何能连到该中继的设备都能控制被控端。</div>
 <div class="tip" id="tipCompat" role="tooltip"><b>兼容模式（协议 v1）</b><br>对端是 0.0.x 旧版，已自动用 v1 兼容模式连接。该模式关闭了 AAD 绑定、强制密文参数与抗重放，仅限可信网络使用。建议升级被控端到新版。</div>
 <div id="conn-info"></div>
@@ -578,6 +614,8 @@ async function doConnect(allowLegacy){
     const d=parseMCP(r.result);
     protoLegacy=String(d.proto_version||'')==='1';
     setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();window.PtyTerm&&PtyTerm.connected();openTerm();termOnConnected();
+    // 进程页预热：连接成功就开始取列表，用户点开时通常已经就绪。
+    if(typeof loadProc==='function'&&typeof procState!=='undefined'&&!procState.rows.length)loadProc(true);
     if(protoLegacy||r.fallback){
       const m='对端是旧版，已用兼容模式连接：安全性较低，仅限可信网络';
       connToastShow('warn',m,'协议版本 v1（AAD 绑定、强制密文参数、抗重放已关闭）',9000);
@@ -625,6 +663,13 @@ function resetRemoteState(){
   remoteOS='';protoLegacy=false;
   $('#treePath').value='';
   peerVersion='';helpVersion='';peerHost='';$('#upgrade-notice').style.display='none';$('#upgrade-notice').className='';
+  // 进程页缓存一并作废：连到另一台机器后，旧列表/旧 self_pid 都是错的
+  // procState 声明在本文件后段，首次 doConnect 前可能还没初始化，判空再动。
+  if(window.procState){
+    window.procState.rows=[];window.procState.stats=false;window.procState.gpu=false;window.procState.selfPid=0;
+    window.procState.q='';window.procState.sortKey=null;window.procState.page=1;
+    $('#procQ').value='';
+  }
 }
 $('#connect').onclick=async()=>{
   if(connecting)return;
@@ -1066,23 +1111,362 @@ $('#grepRun').onclick=async()=>{
   out.innerHTML=h;out.scrollTop=out.scrollHeight;
 };
 
-// ========== 进程 ==========
-function openProc(){openTab('proc','进程','proc-box',async()=>{$('#proc-output').innerHTML='<span class="meta">加载中...</span>';await loadProc()})}
-$('#btnProc').onclick=()=>openProc();
-async function loadProc(){
-  if(!connected)return;const out=$('#proc-output');
-  const r=await api('/api/call',{tool:'process_list',args:{max_count:100}});
-  if(!r.ok){out.innerHTML='<span class="err">'+esc(r.error)+'</span>';return}
-  const d=parseMCP(r.result);
-  // 字段名以 ProcessListResult/ProcInfo 为准：procs（不是 processes），且没有 cpu 字段
-  if(!Array.isArray(d.procs)){out.textContent=JSON.stringify(d,null,2);return}
-  let h='<span class="meta">'+d.procs.length+' 个进程'+(d.truncated?'（共 '+esc(d.total)+'，已截断；可调 max_count）':'')+'</span>\n';
-  h+='<span class="meta">'+'PID'.padStart(8)+'  '+'NAME'.padEnd(28)+' USER</span>\n';
-  for(const p of d.procs){
-    h+=esc(String(p.pid||'').padStart(8))+'  '+esc(String(p.name||'').padEnd(28))+' '+esc(p.user||'')+'\n';
-  }
-  out.innerHTML=h;out.scrollTop=0;
+// ========== 进程（任务管理器样式）==========
+// 进程信息通过 exec 工具在远端直接读取系统命令结果（所有 share 版本都有 exec，不依赖新版
+// process_list.stats），分三段独立降级：
+//   1) CPU/内存/PID/名称：Windows 用 Get-Process 双采样，Linux 读 /proc 双扫描，macOS 用 ps
+//   2) 命令行/用户：Windows 用 CIM Win32_Process（慢时可失败，其他列照常显示）
+//   3) GPU 显存：nvidia-smi（无 N 卡时静默跳过）
+// 搜索/排序/分页全在本地做，键入与翻页才有任务管理器的手感；「刷新」按钮重新采样。
+var procState={rows:[],stats:false,gpu:false,selfPid:0,q:'',sortKey:null,sortDir:-1,page:1,size:20,truncated:false,total:0,loading:false,mode:'exec'};
+try{const s=parseInt(localStorage.getItem('ra-proc-size'),10);if(s===20||s===50||s===100)procState.size=s}catch(e){}
+const PROC_COLS=[
+  {k:'pid',label:'PID',num:1},
+  {k:'name',label:'名称'},
+  {k:'user',label:'用户',opt:'user'},
+  {k:'cpu',label:'CPU',num:1},
+  {k:'mem',label:'内存',num:1},
+  {k:'gpu',label:'GPU 显存',num:1,opt:'gpu'},
+  {k:'cmdline',label:'命令行'},
+  {k:'act',label:'',act:1}
+];
+const PROC_W={pid:76,name:172,user:100,cpu:110,mem:96,gpu:104,act:60};
+function procAutoSort(){return procState.stats?{k:'cpu',d:-1}:{k:'pid',d:1}}
+function procVisibleCols(){
+  // CPU/内存始终显示：老版被控端没有 stats 字段时也要显示列，值拿不到就显示破折号。
+  return PROC_COLS.filter(c=>c.act||((c.opt!=='user'||procState.rows.some(r=>r.user))&&(c.opt!=='gpu'||procState.gpu)));
 }
+function fmtMem(b){
+  b=Number(b)||0;if(b<=0)return '0 B';
+  const u=['B','KiB','MiB','GiB','TiB'];let i=0;
+  while(b>=1024&&i<u.length-1){b/=1024;i++}
+  return (i===0?b:b.toFixed(1))+' '+u[i];
+}
+function procFiltered(){
+  const q=procState.q.trim().toLowerCase();
+  if(!q)return procState.rows;
+  return procState.rows.filter(r=>(r.name||'').toLowerCase().indexOf(q)>=0||(r.cmdline||'').toLowerCase().indexOf(q)>=0||(r.user||'').toLowerCase().indexOf(q)>=0||String(r.pid||'').indexOf(q)>=0);
+}
+function procSorted(list){
+  const s=procState.sortKey?{k:procState.sortKey,d:procState.sortDir}:procAutoSort();
+  const num=s.k==='pid'||s.k==='cpu'||s.k==='mem'||s.k==='gpu';
+  const coll=num?null:new Intl.Collator();
+  const get=r=>num?(s.k==='pid'?(r.pid||0):s.k==='cpu'?(r.cpu==null?0:r.cpu):s.k==='mem'?(r.mem||0):(r.gpu||0)):String(r[s.k]||'');
+  return list.slice().sort((x,y)=>{
+    const vx=get(x),vy=get(y);
+    let d=num?vx-vy:coll.compare(vx,vy);
+    if(!d)d=(x.pid||0)-(y.pid||0);
+    return d*s.d;
+  });
+}
+function renderProc(){
+  const cols=procVisibleCols();
+  $('#procCols').innerHTML=cols.map(c=>'<col'+(PROC_W[c.k]?' style="width:'+PROC_W[c.k]+'px"':'')+'>').join('');
+  const eff=procState.sortKey?{k:procState.sortKey,d:procState.sortDir}:procAutoSort();
+  $('#procHead').innerHTML='<tr>'+cols.map(c=>{
+    if(c.act)return '<th style="cursor:default"></th>';
+    const on=eff.k===c.k,d=on?eff.d:0;
+    return '<th class="p-th'+(on?' sort-active':'')+'" data-k="'+c.k+'">'+c.label+(on?'<span class="p-arr">'+(d<0?'▼':'▲')+'</span>':'')+'</th>';
+  }).join('')+'</tr>';
+  const list=procSorted(procFiltered());
+  const pages=Math.max(1,Math.ceil(list.length/procState.size));
+  if(procState.page>pages)procState.page=pages;
+  if(procState.page<1)procState.page=1;
+  const slice=list.slice((procState.page-1)*procState.size,(procState.page-1)*procState.size+procState.size);
+  let rows='';
+  for(const r of slice){
+    const self=r.pid===procState.selfPid&&procState.selfPid>0;
+    let tds='';
+    for(const c of cols){
+      if(c.act){tds+='<td class="p-act"></td>';continue}
+      if(c.k==='pid'){tds+='<td class="p-num">'+(r.pid||0)+'</td>';continue}
+      if(c.k==='name'){tds+='<td class="p-name">'+esc(r.name||'—')+(self?'<span class="p-badge">被控端</span>':'')+'</td>';continue}
+      if(c.k==='cpu'){
+        const v=r.cpu==null?null:Math.max(0,r.cpu);
+        const cls=v==null?'':(v>=70?' p-hot':(v>=30?' p-warm':''));
+        const pct=v==null?0:Math.min(100,v);
+        tds+='<td class="p-num'+cls+'"'+(v!=null?' style="background:linear-gradient(90deg,rgba(var(--accent-rgb),.16) '+pct+'%,transparent '+pct+'%)"':'')+'>'+(v==null?'—':v.toFixed(1)+'%')+'</td>';continue}
+      if(c.k==='mem'){tds+='<td class="p-num">'+(r.mem?fmtMem(r.mem):'—')+'</td>';continue}
+      if(c.k==='gpu'){tds+='<td class="p-num">'+fmtMem(r.gpu)+'</td>';continue}
+      if(c.k==='cmdline'){tds+='<td class="p-cmd" title="'+esc(r.cmdline||'')+'">'+esc(r.cmdline||'')+'</td>';continue}
+      tds+='<td>'+esc(r[c.k]||'—')+'</td>';
+    }
+    rows+='<tr data-pid="'+r.pid+'">'+tds+'</tr>';
+  }
+  $('#procBody').innerHTML=rows||'<tr><td class="p-empty" colspan="'+cols.length+'">无匹配进程</td></tr>';
+  $('#procMeta').textContent='共 '+procState.total+' 个进程'+(procState.q.trim()?'，匹配 '+list.length:'')+(procState.truncated?'（超出采样上限，列表不完整）':'');
+  $('#procPage').textContent='第 '+procState.page+' / '+pages+' 页';
+  $('#procPrev').disabled=procState.page<=1;
+  $('#procNext').disabled=procState.page>=pages;
+}
+// 进程操作提示：复用桌面页 toast 的形态与配色，非阻塞自动消失。
+function procToast(msg,bad){
+  const t=$('#procToast');t.textContent=msg;t.className=bad?'bad':'';t.style.display='block';
+  clearTimeout(procToast._t);
+  procToast._t=setTimeout(()=>{t.style.display='none'},bad?6000:3000);
+}
+function openProc(){openTab('proc','进程','proc-box',async()=>{renderProc();if(!procState.rows.length&&!procState.loading)await loadProc(false)})}
+$('#btnProc').onclick=()=>openProc();
+$('#procRefresh').onclick=()=>loadProc(false);
+// ---- exec 读取脚本 ----
+// Windows：Get-Process 双采样 CPU 秒数（差/间隔/核数），拿 PID/名称/内存；命令行另取。
+const PROC_WIN_CPU=[
+  "$ErrorActionPreference='SilentlyContinue'",
+  "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+  "$cores=[int]$env:NUMBER_OF_PROCESSORS; if($cores -le 0){$cores=1}",
+  "$gap=300",
+  "$s1=@{}; $names=@{}; Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $s1[[int]$_.Id]=[double]$_.CPU; $names[[int]$_.Id]=[string]$_.ProcessName }",
+  "Start-Sleep -Milliseconds $gap",
+  "$rows=@()",
+  "Get-Process -ErrorAction SilentlyContinue | ForEach-Object {",
+  "  $id=[int]$_.Id",
+  "  $a=0.0; if($s1.ContainsKey($id)){$a=[double]$s1[$id]}",
+  "  $cpu=([double]$_.CPU-$a)/($gap/1000.0)/$cores*100",
+  "  if($cpu -lt 0){$cpu=0}; if($cpu -gt 999.9){$cpu=999.9}",
+  "  $rows += [pscustomobject]@{ pid=$id; name=[string]$_.ProcessName; cpu=[math]::Round($cpu,1); mem=[long]$_.WorkingSet64 }",
+  "}",
+  "$rows | ConvertTo-Json -Compress -Depth 2"
+].join('\n');
+// Windows：命令行/用户（CIM，通常比 tasklist 慢；单独一次调用，失败不影响主列表）
+const PROC_WIN_CMD=[
+  "$ErrorActionPreference='SilentlyContinue'",
+  "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+  "$rows=@()",
+  "Get-CimInstance Win32_Process -Property ProcessId,Name,CommandLine | ForEach-Object {",
+  "  $id=[int]$_.ProcessId",
+  "  $rows += [pscustomobject]@{ pid=$id; cmd=[string]$_.CommandLine }",
+  "}",
+  "$rows | ConvertTo-Json -Compress -Depth 2"
+].join('\n');
+// Linux：一次 shell 双扫描 /proc，输出 JSON 数组。用 mktemp 放在 /tmp，脚本结束即删。
+const PROC_LINUX=[
+  "CLK=$(getconf CLK_TCK 2>/dev/null || echo 100); [ -z \"$CLK\" ] && CLK=100",
+  "CORES=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1); [ -z \"$CORES\" ] && CORES=1",
+  "PAGE=$(getconf PAGESIZE 2>/dev/null || echo 4096)",
+  "A=$(mktemp); B=$(mktemp)",
+  "snap() { for d in /proc/[0-9]*; do [ -r \"$d/stat\" ] || continue; line=$(cat \"$d/stat\" 2>/dev/null) || continue; rest=${line##*) }; set -- $rest; echo \"${d##*/} $12 $13 $22\"; done; }",
+  "snap > \"$A\"; sleep 0.4; snap > \"$B\"",
+  "echo '['",
+  "awk -v clk=\"$CLK\" -v cores=\"$CORES\" -v page=\"$PAGE\" '",
+  "NR==FNR { u[$1]=$2; s[$1]=$3; next }",
+  "{ id=$1; du=($2-u[id])+($3-s[id]); if(du<0)du=0; cpu=du/clk/0.4/cores*100; if(cpu>999.9)cpu=999.9;",
+  "  if(k++)printf \",\"; printf \"{\\\"pid\\\":%s,\\\"cpu\\\":%.1f,\\\"mem\\\":%d}\", id, cpu, $4*page }",
+  "' \"$A\" \"$B\"",
+  "echo ']'",
+  "rm -f \"$A\" \"$B\""
+].join('\n');
+// macOS：BSD ps 一次拿 %cpu 与 rss
+const PROC_MAC=[
+  "ps -eo pid=,comm=,args=,%cpu=,rss= | awk 'BEGIN{print \"[\"; n=0} {cmd=\"\"; for(i=3;i<=NF-2;i++) cmd=cmd (i>3?\" \":\"\") $i; gsub(/\"/,\"\\\\\\\\\\\"\",cmd); gsub(/\"/,\"\\\\\\\\\\\"\",$2); if(n++)printf \",\"; printf \"{\\\"pid\\\":%d,\\\"name\\\":\\\"%s\\\",\\\"cmd\\\":\\\"%s\\\",\\\"cpu\\\":%.1f,\\\"mem\\\":%d}\", $1,$2,cmd,$(NF-1),$NF*1024} END{print \"]\"}'"
+].join('\n');
+const PROC_GPU_WIN=[
+  "nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>nul"
+].join('\n');
+const PROC_GPU_POSIX=[
+  "nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null || true"
+].join('\n');
+
+async function callTool(tool,args,timeoutMs){
+  return await api('/api/call',{tool,args,timeout_ms:timeoutMs||15000});
+}
+function decodeToolText(v){
+  if(typeof v==='string'){
+    // exec 的 stdout 在 MCP 结果里是普通文本（少数路径才是 base64 / 字节数组）。
+    if(/^[\s]*[\[{]/.test(v)||!/^[A-Za-z0-9+/=\r\n]+$/.test(v))return v;
+    try{return new TextDecoder().decode(b64bytes(v))}catch(e){return v}
+  }
+  if(Array.isArray(v))return new TextDecoder().decode(new Uint8Array(v));
+  return '';
+}
+function execResultText(r){
+  if(!r||!r.ok)return '';
+  const d=parseMCP(r.result);
+  if(d.error||(typeof d.exit_code==='number'&&d.exit_code!==0))return '';
+  return decodeToolText(d.stdout);
+}
+function applyGPU(rows,text){
+  const gm={};for(const line of String(text||'').split('\n')){
+    const f=line.split(',');if(f.length<2)continue;
+    const pid=Number(f[0].trim()),mib=Number(f[1].trim());
+    if(pid>0&&mib>0)gm[pid]=(gm[pid]||0)+mib*1048576;
+  }
+  for(const r of rows)if(gm[r.pid])r.gpu=gm[r.pid];
+}
+loadProc.gen=0;
+async function loadProc(silent){
+  if(!connected||procState.loading)return;
+  const gen=++loadProc.gen;
+  procState.loading=true;$('#procRefresh').disabled=true;
+  if(!silent)$('#procBody').innerHTML='<tr><td class="p-empty" colspan="8"><span class="meta">加载中，正在远端采样进程…</span></td></tr>';
+  try{
+    const win=peerHostIsWindows(peerHost);
+    // 1) PID / 名称 / 用户 / 命令行：走常驻工具；显式给足上限，避免默认只返回前 50 条。
+    // 搜索/分页在浏览器本地做，命令行里的 remote 也能搜到。
+    const pl=await callTool('process_list',{max_count:10000},15000);
+    if(!connected||gen!==loadProc.gen)return;
+    const plData=pl.ok?parseMCP(pl.result):null;
+    let base=(plData&&Array.isArray(plData.procs))?plData.procs.map(p=>({
+      pid:Number(p.pid)||0,name:String(p.name||''),user:String(p.user||''),
+      cmdline:String(p.cmdline||p.cmd||''),cpu:null,mem:0,gpu:0
+    })).filter(x=>x.pid>0):[];
+    // 2) CPU / 内存 / 命令行：并行取三组数据；Windows 脚本枚举全部进程，不截断列表。
+    let statsMode=false;
+    if(win&&base.length){
+      const [snapshot,cpu,cmds,gpu]=await Promise.all([
+        callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command','$ErrorActionPreference=\'SilentlyContinue\'; Get-Process | Sort-Object Id | Select-Object -First 60 | Select-Object Id,ProcessName,CPU,WorkingSet64 | ConvertTo-Json -Compress -Depth 1'],timeout_ms:12000,max_output_bytes:2*1024*1024},15000),
+        callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CPU],timeout_ms:12000,max_output_bytes:2*1024*1024},15000),
+        callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command',PROC_WIN_CMD],timeout_ms:12000,max_output_bytes:2*1024*1024},15000),
+        callTool('exec',{argv:['cmd.exe','/c',PROC_GPU_WIN],timeout_ms:8000,max_output_bytes:1024*1024},10000)
+      ]);
+      if(!connected||gen!==loadProc.gen)return;
+      const snapText=execResultText(snapshot);
+      try{
+        const arr=JSON.parse(snapText.trim());
+        const m={};for(const x of (Array.isArray(arr)?arr:[])){const id=Number(x.Id||x.pid);if(!id)continue;m[id]={mem:Number(x.WorkingSet64||x.mem_bytes||0),name:String(x.ProcessName||x.name||'')}}
+        for(const r of base){const x=m[r.pid];if(x){if(x.mem)r.mem=x.mem;if(x.name&&!r.name)r.name=x.name}}
+      }catch(e){}
+      const cpuText=execResultText(cpu);
+      try{for(const x of (JSON.parse(cpuText.trim())||[])){const r=base.find(y=>y.pid===Number(x.pid));if(r){r.cpu=Number(x.cpu)||0;if(x.mem)r.mem=Number(x.mem)||r.mem;if(x.name&&!r.name)r.name=String(x.name);if(x.cmd&&!r.cmdline)r.cmdline=String(x.cmd)}}statsMode=true}catch(e){}
+      const cmdText=execResultText(cmds);
+      try{const m={};for(const c of (JSON.parse(cmdText.trim())||[]))m[c.pid]=String(c.cmd||'');for(const r of base)if(!r.cmdline&&m[r.pid])r.cmdline=m[r.pid]}catch(e){}
+      applyGPU(base,execResultText(gpu));
+    }else if(!win&&base.length){
+      // Linux/macOS：新版 share 的 stats 优先；旧版用短采样脚本。
+      if(plData&&plData.stats){
+        const m={};for(const x of (Array.isArray(plData.stats)?plData.stats:[])){const id=Number(x.pid);if(!id)continue;m[id]={cpu:typeof x.cpu==='number'?x.cpu:null,mem:Number(x.mem_bytes||x.mem||0)}}
+        for(const r of base){const x=m[r.pid];if(!x)continue;if(x.cpu!=null)r.cpu=x.cpu;if(x.mem)r.mem=x.mem}
+        statsMode=base.some(r=>r.cpu!=null);
+      }
+      if(base.some(r=>r.cpu==null)){
+        const [cpu,gpu]=await Promise.all([
+          callTool('exec',{argv:['sh','-c',/darwin|mac/i.test(peerHost)?PROC_MAC:PROC_LINUX],timeout_ms:12000,max_output_bytes:2*1024*1024},15000),
+          callTool('exec',{argv:['sh','-c',PROC_GPU_POSIX],timeout_ms:8000,max_output_bytes:1024*1024},10000)
+        ]);
+        if(!connected||gen!==loadProc.gen)return;
+        const cpuText=execResultText(cpu);
+        try{for(const x of (JSON.parse(cpuText.trim())||[])){const r=base.find(y=>y.pid===Number(x.pid));if(r){r.cpu=Number(x.cpu)||0;if(x.mem)r.mem=Number(x.mem)||r.mem;if(x.name&&!r.name)r.name=String(x.name);if(x.cmd&&!r.cmdline)r.cmdline=String(x.cmd)}}statsMode=true}catch(e){}
+        applyGPU(base,execResultText(gpu));
+      }
+    }
+    // 3) 旧版 share 没有 process_list 时，直接从系统进程表取 PID / 名称 / 命令行。
+    if(!base.length){
+      const fallback=win?await callTool('exec',{argv:['powershell','-NoProfile','-NonInteractive','-Command','Get-CimInstance Win32_Process -Property ProcessId,Name,CommandLine,WorkingSetSize | Sort-Object ProcessId | Select-Object -First 60 | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; name=[string]$_.Name; cmd=[string]$_.CommandLine; mem=[long]$_.WorkingSetSize } } | ConvertTo-Json -Compress -Depth 2'],timeout_ms:12000,max_output_bytes:2*1024*1024},15000)
+        :await callTool('exec',{argv:['sh','-c',"ps -eo pid=,comm=,rss=,args= | head -60"],timeout_ms:12000,max_output_bytes:2*1024*1024},15000);
+      if(!connected||gen!==loadProc.gen)return;
+      const fd=fallback.ok?parseMCP(fallback.result):null;
+      const text=execResultText(fallback);
+      if(fallback.ok&&(!fd||!fd.error)&&(typeof fd.exit_code!=='number'||fd.exit_code===0)&&text.trim()){
+        if(win){try{for(const x of (JSON.parse(text.trim())||[]))base.push({pid:Number(x.pid)||0,name:String(x.name||''),user:'',cmdline:String(x.cmd||''),cpu:null,mem:Number(x.mem||0),gpu:0})}catch(e){}}
+        else{for(const line of text.split('\n')){const a=line.trim().split(/\s+/);if(a.length<4)continue;const pid=Number(a[0]);if(!pid)continue;base.push({pid,name:a[1],user:'',cmdline:a.slice(3).join(' '),cpu:null,mem:(Number(a[2])||0)*1024,gpu:0})}}
+      }
+    }
+    if(!base.length){
+      $('#procBody').innerHTML='<tr><td class="p-empty" colspan="8"><span class="err">远端未返回进程列表</span></td></tr>';return;
+    }
+    procState.rows=base;procState.stats=statsMode;
+    procState.gpu=base.some(x=>x.gpu>0);
+    procState.selfPid=0;
+    procState.truncated=base.length>=2000;
+    procState.total=base.length;
+    procState.mode=statsMode?'hybrid':'legacy';
+    renderProc();
+  }finally{if(gen===loadProc.gen){procState.loading=false;$('#procRefresh').disabled=false}}
+}
+// 结束进程：右键菜单里触发；只负责发送 taskkill / kill，成败走非阻塞提示。
+// 杀被控端进程自己（名字含 remote）会立刻断线，先弹确认。
+$('#procBody').addEventListener('contextmenu',async e=>{
+  e.preventDefault();
+  const tr=e.target.closest('tr[data-pid]');
+  if(!tr)return;
+  const pid=parseInt(tr.dataset.pid,10);
+  if(!pid)return;
+  const pname=(tr.querySelector('.p-name')?.textContent||'').replace('被控端','').trim();
+  const items=[
+    ['📋 复制 PID',()=>{navigator.clipboard?.writeText(String(pid));procToast('已复制 PID '+pid,false)}],
+    ['🔎 按名称筛选',()=>{$('#procQ').value=pname;procState.q=pname;procState.page=1;renderProc()}],
+    ['ℹ 进程信息',()=>showProcInfo(pid,pname)],
+    ['⏹ 结束进程',()=>killProc(pid,pname)]
+  ];
+  showCtxMenuAt(e,items);
+});
+function showProcInfo(pid,pname){
+  const r=procState.rows.find(x=>x.pid===pid)||{};
+  const lines=[];
+  const add=(k,v)=>lines.push(k+': '+(v||'—'));
+  add('PID',pid);
+  add('名称',pname||r.name);
+  add('用户',r.user);
+  add('CPU',r.cpu==null?'—':r.cpu.toFixed(1)+'%');
+  add('内存',r.mem?fmtMem(r.mem):'—');
+  add('GPU 显存',r.gpu?fmtMem(r.gpu):'—');
+  add('完整命令行',r.cmdline);
+  openTab('proc-info:'+pid,'进程信息 '+pid,'file-box',()=>{
+    currentFilePath='';
+    $('#fpath').textContent='进程 '+pid+'（'+(pname||r.name||'未知')+'）';
+    $('#finfo').textContent='';
+    resetFileView();
+    $('#file-content').textContent='加载中...';
+    loadProcInfo(pid,lines,r);
+  });
+}
+async function loadProcInfo(pid,lines,row){
+  const win=peerHostIsWindows(peerHost);
+  const info=win
+    ?"$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $p=Get-CimInstance Win32_Process -Filter \"ProcessId="+pid+"\"; if(!$p){'NOT_FOUND';exit}; $exe=''; try{$exe=$p.ExecutablePath}catch{}; $par=[int]$p.ParentProcessId; $own=''; try{$o=$p.GetOwner(); $own=$o.Domain+'\\'+$o.User}catch{}; $st=Get-Process -Id "+pid+" -ErrorAction SilentlyContinue; $threads=if($st){$st.Threads.Count}else{0}; $started=''; try{$started=$p.CreationDate.ToString('yyyy-MM-dd HH:mm:ss')}catch{}; [pscustomobject]@{ executable=$exe; commandline=[string]$p.CommandLine; parent=$par; owner=$own; started=$started; threads=$threads; working=[long]$p.WorkingSetSize; private=[long]$p.PrivatePageCount } | ConvertTo-Json -Compress -Depth 2"
+    :"ps -p "+pid+" -o pid=,ppid=,user=,lstart=,etime=,comm=,args= 2>/dev/null || true";
+  const r=await api('/api/call',{tool:'exec',args:{argv:win?['powershell','-NoProfile','-NonInteractive','-Command',info]:['sh','-c',info],timeout_ms:12000,max_output_bytes:1024*1024}});
+  const detailText=execResultText(r);
+  const all=lines.slice();
+  try{
+    if(win){const d=JSON.parse(detailText.trim());all.push('路径: '+(d.executable||'—'),'父进程 PID: '+(d.parent||'—'),'启动用户: '+(d.owner||'—'),'创建时间: '+(d.started||'—'),'线程数: '+(d.threads||'—'),'工作集: '+(d.working?fmtMem(d.working):'—'));}
+    else{for(const line of detailText.split('\n'))if(line.trim())all.push('系统信息: '+line.trim());}
+  }catch(e){if(detailText.trim())all.push('系统信息: '+detailText.trim())}
+  if(!win){
+    const envArgv=['sh','-c',"tr '\\0' '\\n' < /proc/"+pid+"/environ 2>/dev/null | head -200"];
+    const envResult=await api('/api/call',{tool:'exec',args:{argv:envArgv,timeout_ms:12000,max_output_bytes:2*1024*1024}});
+    const envText=execResultText(envResult);
+    if(envText.trim())all.push('', '环境变量:', envText.trim());
+  }
+  if(!$('#file-content').isConnected||currentFilePath)return;
+  $('#file-content').textContent=all.join('\n');
+}
+async function killProc(pid,pname){
+  const looksSelf=/^(remote|remote-assist-cli)/i.test(pname);
+  if(looksSelf&&!confirm('PID '+pid+' 可能是当前协助会话的被控端进程，结束后连接会立即断开。确定要结束它吗？'))return;
+  procToast('正在向 PID '+pid+' 发送结束命令…',false);
+  let r;
+  try{r=await api('/api/call',{tool:'process_kill',args:{pid}})}catch(err){r={ok:false,error:String(err)}}
+  if(!r.ok&&/unknown_tool|not registered/i.test(r.error||'')){
+    const argv=peerHostIsWindows(peerHost)?['taskkill','/PID',String(pid),'/F']:['kill','-KILL',String(pid)];
+    try{r=await api('/api/call',{tool:'exec',args:{argv,timeout_ms:15000}})}catch(err){r={ok:false,error:String(err)}}
+    if(r.ok){const d=parseMCP(r.result);
+      r={ok:true,result:JSON.stringify({ok:Number(d.exit_code||0)===0,message:d.exit_code===0?'':new TextDecoder().decode(b64bytes(d.stderr||''))})};
+    }
+  }
+  if(!r.ok){procToast('结束进程 '+pid+' 失败：'+(r.error||'请求失败'),true);return}
+  const d=parseMCP(r.result);
+  if(d.ok){procToast('已向进程 '+pid+' 发送结束命令'+(d.message?'：'+d.message:''),false);loadProc(true)}
+  else procToast('结束进程 '+pid+' 失败：'+(d.message||'被拒绝或权限不足'),true);
+}
+$('#procHead').addEventListener('click',e=>{
+  const th=e.target.closest('.p-th');
+  if(!th)return;
+  const k=th.dataset.k;
+  if(!k)return;
+  if(procState.sortKey===k)procState.sortDir=-procState.sortDir;
+  else{procState.sortKey=k;procState.sortDir=(k==='pid'||k==='cpu'||k==='mem'||k==='gpu')?-1:1}
+  procState.page=1;renderProc();
+});
+let procQT=0;
+$('#procQ').addEventListener('input',()=>{clearTimeout(procQT);procQT=setTimeout(()=>{procState.q=$('#procQ').value;procState.page=1;renderProc()},150)});
+$('#procSize').value=String(procState.size);
+$('#procSize').addEventListener('change',()=>{
+  procState.size=parseInt($('#procSize').value,10)||20;procState.page=1;
+  try{localStorage.setItem('ra-proc-size',String(procState.size))}catch(e){}
+  renderProc();
+});
+$('#procPrev').onclick=()=>{if(procState.page>1){procState.page--;renderProc()}};
+$('#procNext').onclick=()=>{procState.page++;renderProc()};
 
 // ========== 文件 ==========
 // read_file 单次默认只给 64 KiB 并用 bytes_len/eof 描述本次实际返回的内容，
@@ -1307,17 +1691,22 @@ $('#treePath').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefau
 // Windows 里极常见的 C:\temp / C:\node 就会被解释成 <TAB>emp / <换行>ode；而且
 // esc() 产生的 &#39; 在 HTML 属性里会被解码回单引号，反而能闭合字符串。
 const ctx=$('#ctxmenu');
+function showCtxMenuAt(ev,items){
+  ctx.innerHTML='';
+  for(const [label,fn] of items){
+    const d=document.createElement('div');d.className='ci'+(/结束|删除|终止/.test(label)?' danger':'');d.textContent=label;
+    d.onclick=e=>{e.stopPropagation();ctx.style.display='none';fn()};
+    ctx.appendChild(d);
+  }
+  ctx.style.display='block';
+  ctx.style.left=Math.min(ev.clientX,window.innerWidth-180)+'px';
+  ctx.style.top=Math.min(ev.clientY,window.innerHeight-40-items.length*30)+'px';
+}
 function showCtxMenu(ev,path,kind){
   const items=kind==='file'
     ?[['📖 读取',()=>showFile(path,null)],['⬇ 下载到本地',()=>ctxDownload(path)],['📜 Tail 日志',()=>ctxTail(path)]]
     :[['📂 列出内容',()=>ctxListDir(path)],['🔎 在当前目录搜索',()=>openSearch(path)],['⬆ 上传到此目录',()=>ctxUpload(path)]];
-  ctx.innerHTML='';
-  for(const [label,fn] of items){
-    const d=document.createElement('div');d.className='ci';d.textContent=label;
-    d.onclick=e=>{e.stopPropagation();ctx.style.display='none';fn()};
-    ctx.appendChild(d);
-  }
-  ctx.style.display='block';ctx.style.left=ev.clientX+'px';ctx.style.top=ev.clientY+'px';
+  showCtxMenuAt(ev,items);
 }
 document.addEventListener('click',()=>ctx.style.display='none');
 
@@ -1748,6 +2137,13 @@ function b64FromText(s){return b64FromBytes(new TextEncoder().encode(s))}
 (function(){
   const rz=$('#resizer'),panel=$('#tree-panel');
   if(!rz||!panel)return;
+  const toggle=$('#treeToggle');
+  if(toggle)toggle.onclick=()=>{
+    const collapsed=document.body.classList.toggle('tree-collapsed');
+    toggle.setAttribute('aria-label',collapsed?'展开远端目录树':'收起远端目录树');
+    toggle.setAttribute('aria-pressed',collapsed?'true':'false');
+    toggle.title=collapsed?'展开远端目录树':'收起远端目录树';
+  };
   let dragging=false;
   rz.addEventListener('pointerdown',e=>{
     dragging=true;

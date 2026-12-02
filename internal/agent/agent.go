@@ -87,7 +87,7 @@ const PTYOpenTimeout = 24 * time.Hour
 // mcp.fallbackTimeoutFor 呼应，但更紧（share 端先于 host 兜底返回，避免误报 tunnel_lost）。
 func defaultToolTimeout(tool string) time.Duration {
 	switch tool {
-	case "stat", "list_dir", "process_list", "tail_log", "glob", "screen_capture", "input",
+	case "stat", "list_dir", "process_list", "process_kill", "tail_log", "glob", "screen_capture", "input",
 		"pty_write", "pty_resize", "pty_close":
 		return 30 * time.Second
 	case "pty_open":
@@ -523,6 +523,11 @@ func summarizeArgs(tool string, raw json.RawMessage) string {
 		json.Unmarshal(generic["path"], &p)
 		json.Unmarshal(generic["content"], &content)
 		return fmt.Sprintf("write_file %s bytes=%d", p, len(content))
+	case "process_kill":
+		// 结束进程对被协助方是敏感动作，活动记录里必须能看到目标 PID。
+		var p int
+		json.Unmarshal(generic["pid"], &p)
+		return fmt.Sprintf("process_kill pid=%d", p)
 	default:
 		return tool
 	}

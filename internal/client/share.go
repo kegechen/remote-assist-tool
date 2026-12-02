@@ -1814,6 +1814,7 @@ func (s *ShareMode) ensureDaemon(sess proto.Session) {
 		reg.Register(tools.NewGlob(sb))
 		reg.Register(tools.NewGrep(sb))
 		reg.Register(tools.NewProcessList())
+		reg.Register(tools.NewProcessKill())
 		reg.Register(tools.NewTailLog(sb))
 		// 远程桌面工具始终注册，未启用时调用会返回 desktop_disabled 并提示开关，便于排查。
 		reg.Register(tools.NewScreenCapture(s.enableDesktop))
