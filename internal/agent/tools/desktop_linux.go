@@ -662,24 +662,27 @@ func keysymForKey(key string) (xproto.Keysym, bool) {
 
 func platformDesktopOps() *DesktopOps {
 	return &DesktopOps{
-		Displays:          x11.displays,
-		Capture:           x11.capture,
-		CaptureHint:       x11.captureHint,
-		CaptureScaledHint: x11.captureScaledHint,
-		Bounds:            x11.bounds,
-		Mouse:             x11.mouse,
-		Key:               x11.key,
-		Text:              x11.text,
+		Displays:          linuxSession.displays,
+		Capture:           linuxSession.capture,
+		CaptureHint:       linuxSession.captureHint,
+		CaptureScaledHint: linuxSession.captureScaledHint,
+		Bounds:            linuxSession.bounds,
+		Mouse:             linuxSession.mouse,
+		Key:               linuxSession.key,
+		Text:              linuxSession.text,
 	}
 }
 
-// platformReleaseIdle 空闲时关闭 X 连接（先还原借用的键码映射），下次调用自动重连。
+// platformReleaseIdle 空闲时关闭 X11 与 Wayland/uinput 连接，下次调用自动重新探测并重连。
 func platformReleaseIdle() {
 	x11.mu.Lock()
-	defer x11.mu.Unlock()
-	if x11.conn == nil {
-		return
+	if x11.conn != nil {
+		_ = x11.restoreSpare()
+		x11.drop()
 	}
-	_ = x11.restoreSpare()
-	x11.drop()
+	x11.mu.Unlock()
+
+	wayland.mu.Lock()
+	wayland.drop()
+	wayland.mu.Unlock()
 }

@@ -1,0 +1,486 @@
+//go:build linux
+
+package tools
+
+import (
+	"errors"
+	"fmt"
+	"image"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// 纯 Go Wayland 抓屏后端（zwlr_screencopy_manager_v1 + wl_shm）：
+// 无需 cgo 与 libwayland-client，直接通过 Unix socket 收发 Wayland wire 协议，
+// 优先使用 copy_with_damage 返回增量脏区；适用于 wlroots / treeland 等合成器。
+
+type wlOutputInfo struct {
+	globalName uint32
+	objID      uint32
+	x, y       int
+	w, h       int
+}
+
+type waylandBackend struct {
+	mu           sync.Mutex
+	conn         *net.UnixConn
+	nextID       uint32
+	shmID        uint32
+	screencopyID uint32
+	screencopyV  uint32
+	outputs      []*wlOutputInfo
+	lastFrames   map[int]*image.RGBA
+	rxBuf        []byte
+	uinput       linuxUinput
+}
+
+var wayland = &waylandBackend{lastFrames: map[int]*image.RGBA{}}
+
+func waylandSocketPath() string {
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		dir = fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+	disp := os.Getenv("WAYLAND_DISPLAY")
+	if disp == "" {
+		disp = "wayland-0"
+	}
+	if filepath.IsAbs(disp) {
+		return disp
+	}
+	return filepath.Join(dir, disp)
+}
+
+func waylandSocketExists() bool {
+	p := waylandSocketPath()
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode()&os.ModeSocket != 0
+}
+
+func (w *waylandBackend) allocID() uint32 {
+	w.nextID++
+	return w.nextID
+}
+
+func (w *waylandBackend) drop() {
+	if w.conn != nil {
+		w.conn.Close()
+		w.conn = nil
+	}
+	w.nextID = 1
+	w.shmID = 0
+	w.screencopyID = 0
+	w.screencopyV = 0
+	w.outputs = nil
+	w.lastFrames = map[int]*image.RGBA{}
+	w.rxBuf = nil
+	w.uinput.close()
+}
+
+func (w *waylandBackend) send(msg []byte, fds ...int) error {
+	var oob []byte
+	if len(fds) > 0 {
+		oob = syscall.UnixRights(fds...)
+	}
+	_, _, err := w.conn.WriteMsgUnix(msg, oob, nil)
+	return err
+}
+
+func (w *waylandBackend) nextEvent(deadline time.Time) (objID uint32, opcode uint16, body []byte, err error) {
+	_ = w.conn.SetReadDeadline(deadline)
+	tmp := make([]byte, 4096)
+	for {
+		if len(w.rxBuf) >= 8 {
+			id, op, sz, decErr := wlDecodeHeader(w.rxBuf)
+			if decErr != nil {
+				return 0, 0, nil, decErr
+			}
+			if len(w.rxBuf) >= int(sz) {
+				b := append([]byte(nil), w.rxBuf[8:sz]...)
+				w.rxBuf = w.rxBuf[sz:]
+				return id, op, b, nil
+			}
+		}
+		n, _, _, _, rerr := w.conn.ReadMsgUnix(tmp, nil)
+		if rerr != nil {
+			return 0, 0, nil, rerr
+		}
+		if n == 0 {
+			return 0, 0, nil, errors.New("wayland socket closed")
+		}
+		w.rxBuf = append(w.rxBuf, tmp[:n]...)
+	}
+}
+
+func (w *waylandBackend) roundtrip(timeout time.Duration, onEvent func(objID uint32, op uint16, body []byte)) error {
+	cbID := w.allocID()
+	// wl_display(1).sync(op=0, callback=cbID)
+	if err := w.send(wlEncodeMsg(1, 0, wlAppendUint32(nil, cbID))); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		objID, op, body, err := w.nextEvent(deadline)
+		if err != nil {
+			return err
+		}
+		if objID == 1 && op == 0 { // wl_display.error
+			errObj, rest, _ := wlReadUint32(body)
+			errCode, rest, _ := wlReadUint32(rest)
+			errMsg, _, _ := wlReadString(rest)
+			return fmt.Errorf("wayland protocol error on obj %d code %d: %s", errObj, errCode, errMsg)
+		}
+		if objID == cbID && op == 0 { // wl_callback.done
+			return nil
+		}
+		if onEvent != nil {
+			onEvent(objID, op, body)
+		}
+	}
+}
+
+func (w *waylandBackend) ensureConn() error {
+	if w.conn != nil {
+		return nil
+	}
+	sock := waylandSocketPath()
+	c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		return fmt.Errorf("连接 Wayland 合成器 %s 失败: %w", sock, err)
+	}
+	w.conn = c
+	w.nextID = 1
+
+	regID := w.allocID()
+	// wl_display(1).get_registry(op=1, registry=regID)
+	if err := w.send(wlEncodeMsg(1, 1, wlAppendUint32(nil, regID))); err != nil {
+		w.drop()
+		return err
+	}
+
+	bindGlobal := func(name uint32, iface string, ver uint32) (uint32, error) {
+		id := w.allocID()
+		var p []byte
+		p = wlAppendUint32(p, name)
+		p = wlAppendString(p, iface)
+		p = wlAppendUint32(p, ver)
+		p = wlAppendUint32(p, id)
+		// wl_registry.bind(op=0)
+		return id, w.send(wlEncodeMsg(regID, 0, p))
+	}
+
+	err = w.roundtrip(3*time.Second, func(objID uint32, op uint16, body []byte) {
+		if objID != regID || op != 0 { // wl_registry.global
+			return
+		}
+		name, rest, ok := wlReadUint32(body)
+		if !ok {
+			return
+		}
+		iface, rest, ok := wlReadString(rest)
+		if !ok {
+			return
+		}
+		ver, _, ok := wlReadUint32(rest)
+		if !ok {
+			return
+		}
+		switch iface {
+		case "wl_shm":
+			if w.shmID == 0 {
+				if id, e := bindGlobal(name, iface, 1); e == nil {
+					w.shmID = id
+				}
+			}
+		case "zwlr_screencopy_manager_v1":
+			if w.screencopyID == 0 {
+				useVer := ver
+				if useVer > 3 {
+					useVer = 3
+				}
+				if id, e := bindGlobal(name, iface, useVer); e == nil {
+					w.screencopyID = id
+					w.screencopyV = useVer
+				}
+			}
+		case "wl_output":
+			useVer := ver
+			if useVer > 2 {
+				useVer = 2
+			}
+			if id, e := bindGlobal(name, iface, useVer); e == nil {
+				w.outputs = append(w.outputs, &wlOutputInfo{globalName: name, objID: id})
+			}
+		}
+	})
+	if err != nil {
+		w.drop()
+		return err
+	}
+	if w.shmID == 0 || w.screencopyID == 0 {
+		w.drop()
+		return errors.New("当前 Wayland 合成器不支持 zwlr_screencopy_manager_v1（支持 wlroots/treeland；GNOME/Mutter 请切 X11 或等待 portal 支持）")
+	}
+	// 第二次 roundtrip 收齐 wl_output geometry & mode 事件
+	err = w.roundtrip(3*time.Second, func(objID uint32, op uint16, body []byte) {
+		var out *wlOutputInfo
+		for _, o := range w.outputs {
+			if o.objID == objID {
+				out = o
+				break
+			}
+		}
+		if out == nil {
+			return
+		}
+		switch op {
+		case 0: // wl_output.geometry(x, y, ...)
+			x, rest, ok1 := wlReadInt32(body)
+			y, _, ok2 := wlReadInt32(rest)
+			if ok1 && ok2 {
+				out.x, out.y = int(x), int(y)
+			}
+		case 1: // wl_output.mode(flags, width, height, refresh)
+			flags, rest, ok1 := wlReadUint32(body)
+			mw, rest, ok2 := wlReadInt32(rest)
+			mh, _, ok3 := wlReadInt32(rest)
+			if ok1 && ok2 && ok3 && (flags&1 != 0 || out.w == 0) {
+				out.w, out.h = int(mw), int(mh)
+			}
+		}
+	})
+	if err != nil {
+		w.drop()
+		return err
+	}
+	if len(w.outputs) == 0 {
+		w.drop()
+		return errors.New("Wayland 合成器未上报任何显示器输出")
+	}
+	return nil
+}
+
+func (w *waylandBackend) displays() (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.ensureConn(); err != nil {
+		return 0, err
+	}
+	return len(w.outputs), nil
+}
+
+func (w *waylandBackend) bounds(display int) (image.Rectangle, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.ensureConn(); err != nil {
+		return image.Rectangle{}, err
+	}
+	if display < 0 || display >= len(w.outputs) {
+		return image.Rectangle{}, fmt.Errorf("display %d out of range (have %d)", display, len(w.outputs))
+	}
+	o := w.outputs[display]
+	return image.Rect(o.x, o.y, o.x+o.w, o.y+o.h), nil
+}
+
+func (w *waylandBackend) virtualBoundsLocked() image.Rectangle {
+	var all image.Rectangle
+	for _, o := range w.outputs {
+		r := image.Rect(o.x, o.y, o.x+o.w, o.y+o.h)
+		all = all.Union(r)
+	}
+	return all
+}
+
+func (w *waylandBackend) capture(display int) (*image.RGBA, image.Rectangle, error) {
+	img, r, _, _, err := w.captureHint(display)
+	return img, r, err
+}
+
+func (w *waylandBackend) captureHint(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.ensureConn(); err != nil {
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+	if display < 0 || display >= len(w.outputs) {
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, fmt.Errorf("display %d out of range (have %d)", display, len(w.outputs))
+	}
+	out := w.outputs[display]
+	frameID := w.allocID()
+	// zwlr_screencopy_manager_v1.capture_output(op=0: frame=new_id, overlay_cursor=1, output=objID)
+	var p []byte
+	p = wlAppendUint32(p, frameID)
+	p = wlAppendInt32(p, 1) // overlay_cursor = true
+	p = wlAppendUint32(p, out.objID)
+	if err := w.send(wlEncodeMsg(w.screencopyID, 0, p)); err != nil {
+		w.drop()
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+
+	var (
+		fmtID, fw, fh, stride uint32
+		gotBuf                bool
+		flags                 uint32
+		dirty                 image.Rectangle
+		ready, failed         bool
+	)
+	deadline := time.Now().Add(3 * time.Second)
+	for !gotBuf && !failed {
+		objID, op, body, err := w.nextEvent(deadline)
+		if err != nil {
+			w.drop()
+			return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+		}
+		if objID != frameID {
+			continue
+		}
+		switch op {
+		case 0: // buffer(format, width, height, stride)
+			f, rest, ok1 := wlReadUint32(body)
+			bw, rest, ok2 := wlReadUint32(rest)
+			bh, rest, ok3 := wlReadUint32(rest)
+			st, _, ok4 := wlReadUint32(rest)
+			if ok1 && ok2 && ok3 && ok4 {
+				fmtID, fw, fh, stride = f, bw, bh, st
+				gotBuf = true
+			}
+		case 3: // failed
+			failed = true
+		}
+	}
+	if failed || !gotBuf || fw == 0 || fh == 0 {
+		_ = w.send(wlEncodeMsg(frameID, 1, nil)) // destroy
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, errors.New("wayland screencopy failed before buffer")
+	}
+
+	// 在 XDG_RUNTIME_DIR 创建匿名 SHM 临时文件并 mmap
+	bufSize := int(stride) * int(fh)
+	tmpFile, err := os.CreateTemp(filepath.Dir(waylandSocketPath()), ".rat-wl-shm-*")
+	if err != nil {
+		_ = w.send(wlEncodeMsg(frameID, 1, nil))
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+	_ = os.Remove(tmpFile.Name())
+	defer tmpFile.Close()
+	if err := tmpFile.Truncate(int64(bufSize)); err != nil {
+		_ = w.send(wlEncodeMsg(frameID, 1, nil))
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+	mem, err := syscall.Mmap(int(tmpFile.Fd()), 0, bufSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		_ = w.send(wlEncodeMsg(frameID, 1, nil))
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+	defer syscall.Munmap(mem)
+
+	poolID := w.allocID()
+	// wl_shm.create_pool(op=0: id, fd via SCM_RIGHTS, size)
+	var pp []byte
+	pp = wlAppendUint32(pp, poolID)
+	pp = wlAppendInt32(pp, int32(bufSize))
+	if err := w.send(wlEncodeMsg(w.shmID, 0, pp), int(tmpFile.Fd())); err != nil {
+		w.drop()
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+
+	bufID := w.allocID()
+	// wl_shm_pool.create_buffer(op=0: id, offset, width, height, stride, format)
+	var bp []byte
+	bp = wlAppendUint32(bp, bufID)
+	bp = wlAppendInt32(bp, 0)
+	bp = wlAppendInt32(bp, int32(fw))
+	bp = wlAppendInt32(bp, int32(fh))
+	bp = wlAppendInt32(bp, int32(stride))
+	bp = wlAppendUint32(bp, fmtID)
+	if err := w.send(wlEncodeMsg(poolID, 0, bp)); err != nil {
+		w.drop()
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+
+	// 有上一帧且合成器支持 v2+ 时优先使用 copy_with_damage(op=2)，否则 copy(op=0)
+	copyOp := uint16(0)
+	prev := w.lastFrames[display]
+	if w.screencopyV >= 2 && prev != nil && prev.Bounds().Dx() == int(fw) && prev.Bounds().Dy() == int(fh) {
+		copyOp = 2
+	}
+	if err := w.send(wlEncodeMsg(frameID, copyOp, wlAppendUint32(nil, bufID))); err != nil {
+		w.drop()
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+
+	for !ready && !failed {
+		objID, op, body, err := w.nextEvent(deadline)
+		if err != nil {
+			w.drop()
+			return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+		}
+		if objID != frameID {
+			continue
+		}
+		switch op {
+		case 1: // flags(flags)
+			if fl, _, ok := wlReadUint32(body); ok {
+				flags = fl
+			}
+		case 2: // ready(tv_sec_hi, tv_sec_lo, tv_nsec)
+			ready = true
+		case 3: // failed
+			failed = true
+		case 4: // damage(x, y, width, height)
+			dx, rest, ok1 := wlReadUint32(body)
+			dy, rest, ok2 := wlReadUint32(rest)
+			dw, rest, ok3 := wlReadUint32(rest)
+			dh, _, ok4 := wlReadUint32(rest)
+			if ok1 && ok2 && ok3 && ok4 {
+				dirty = dirty.Union(image.Rect(int(dx), int(dy), int(dx+dw), int(dy+dh)))
+			}
+		}
+	}
+
+	// 销毁本帧 Wayland 对象（buffer/pool/frame）
+	_ = w.send(wlEncodeMsg(bufID, 0, nil))   // wl_buffer.destroy
+	_ = w.send(wlEncodeMsg(poolID, 1, nil))  // wl_shm_pool.destroy
+	_ = w.send(wlEncodeMsg(frameID, 1, nil)) // zwlr_screencopy_frame_v1.destroy
+
+	if failed || !ready {
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, errors.New("wayland screencopy copy failed")
+	}
+
+	img := image.NewRGBA(image.Rect(0, 0, int(fw), int(fh)))
+	if err := wlShmConvertToRGBA(img, mem, int(stride), fmtID, flags&1 != 0); err != nil {
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+	w.lastFrames[display] = img
+	rect := image.Rect(out.x, out.y, out.x+int(fw), out.y+int(fh))
+	if copyOp == 2 && prev != nil && !dirty.Empty() {
+		dirty = dirty.Intersect(img.Bounds())
+		return img, rect, prev, dirty, nil
+	}
+	return img, rect, nil, image.Rectangle{}, nil
+}
+
+func (w *waylandBackend) mouse(kind string, x, y int, button string, delta int) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.ensureConn(); err != nil {
+		return err
+	}
+	vb := w.virtualBoundsLocked()
+	return w.uinput.mouse(kind, x, y, vb, button, delta)
+}
+
+func (w *waylandBackend) key(name string, up bool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.uinput.key(name, up)
+}
+
+func (w *waylandBackend) text(s string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.uinput.text(s)
+}
