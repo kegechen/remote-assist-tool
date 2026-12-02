@@ -92,6 +92,11 @@ func (b *x11Backend) shmRelease() {
 
 // shmGetImage 抓取根窗口矩形，返回指向共享内存的只读视图（下一次抓取前有效，调用方须在持锁期间拷走）。
 func (b *x11Backend) shmGetImage(x, y int16, w, h uint16) ([]byte, error) {
+	return b.shmGetImageFrom(xproto.Drawable(b.root), x, y, w, h)
+}
+
+// shmGetImageFrom 从任意 Drawable（如根窗口或 XRender 离屏 Pixmap）经 MIT-SHM 读回像素。
+func (b *x11Backend) shmGetImageFrom(drawable xproto.Drawable, x, y int16, w, h uint16) ([]byte, error) {
 	if err := b.shmInit(); err != nil {
 		return nil, err
 	}
@@ -100,7 +105,7 @@ func (b *x11Backend) shmGetImage(x, y int16, w, h uint16) ([]byte, error) {
 		b.shm.ok = false
 		return nil, err
 	}
-	rep, err := shm.GetImage(b.conn, xproto.Drawable(b.root), x, y, w, h, 0xffffffff, xproto.ImageFormatZPixmap, b.shm.seg, 0).Reply()
+	rep, err := shm.GetImage(b.conn, drawable, x, y, w, h, 0xffffffff, xproto.ImageFormatZPixmap, b.shm.seg, 0).Reply()
 	if err != nil {
 		b.shm.ok = false
 		return nil, err

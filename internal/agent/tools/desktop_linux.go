@@ -40,6 +40,9 @@ type x11Backend struct {
 	shm        x11Shm
 	shmTried   bool
 	dmg        x11Damage
+	xr         x11Render
+	cur        x11Cursor
+	throttle   compositorThrottle
 }
 
 var x11 = &x11Backend{}
@@ -111,6 +114,9 @@ func (b *x11Backend) checkImageFormat(setup *xproto.SetupInfo, scr *xproto.Scree
 
 // drop 丢弃出错的连接，下次调用重连（X 服务器重启/注销后自动恢复）。
 func (b *x11Backend) drop() {
+	b.xrenderRelease()
+	b.cur = x11Cursor{}
+	b.throttle = compositorThrottle{}
 	b.dmg = x11Damage{}
 	b.monCache = nil
 	b.shmRelease()
@@ -203,6 +209,38 @@ func (b *x11Backend) bounds(display int) (image.Rectangle, error) {
 
 var errShortImage = errors.New("GetImage 返回数据不足")
 
+// captureScaledHint 优先尝试 XRender 服务端 GPU 缩放（大分辨率屏直降读屏拷贝与缩放开销）；
+// 无需缩放或 XRender 不可用时回落原 XDamage+MIT-SHM 路径，并按需叠加 XFixes 远端光标。
+func (b *x11Backend) captureScaledHint(display, maxWidth int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.ensureConn(); err != nil {
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+	}
+	ms := b.monitors()
+	if display < 0 || display >= len(ms) {
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, fmt.Errorf("display %d out of range (have %d)", display, len(ms))
+	}
+	r := ms[display]
+	if _, _, need := xrenderTargetSize(r.Dx(), r.Dy(), maxWidth); need {
+		if img, ok := b.xrenderCaptureScaled(r, maxWidth); ok {
+			b.overlayCursor(img, r, true)
+			return img, r, nil, image.Rectangle{}, nil
+		}
+	}
+	if display == 0 && len(ms) == 1 && ms[0] == image.Rect(0, 0, b.width, b.height) {
+		if img, prev, dirty, ok := b.captureHinted(ms[0]); ok {
+			out, prevOut, combinedDirty := b.overlayCursorHinted(img, prev, dirty, ms[0])
+			return out, ms[0], prevOut, combinedDirty, nil
+		}
+	}
+	img, rect, err := b.captureLocked(display, ms)
+	if err == nil {
+		b.overlayCursor(img, rect, true)
+	}
+	return img, rect, nil, image.Rectangle{}, err
+}
+
 // captureHint 与 capture 相同，另外在单显示器 + XDamage 可用时给出「相对上一幅的变化区域」提示。
 func (b *x11Backend) captureHint(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
 	b.mu.Lock()
@@ -286,6 +324,7 @@ func (b *x11Backend) mouse(kind string, x, y int, button string, delta int) erro
 	if err := b.ensureConn(); err != nil {
 		return err
 	}
+	b.throttle.wake(time.Now())
 	switch kind {
 	case "move":
 		return b.fake(xMotionNotify, 0, clampInt16(x), clampInt16(y))
@@ -386,6 +425,7 @@ func (b *x11Backend) key(name string, up bool) error {
 	if err := b.ensureConn(); err != nil {
 		return err
 	}
+	b.throttle.wake(time.Now())
 	ks, per, err := b.keymap()
 	if err != nil {
 		return err
@@ -410,6 +450,7 @@ func (b *x11Backend) text(s string) (err error) {
 	if err = b.ensureConn(); err != nil {
 		return err
 	}
+	b.throttle.wake(time.Now())
 	// 无论中途是否出错都要还原借用的键码映射，否则它会一直绑在某个中文字符上
 	defer func() {
 		if e := b.restoreSpare(); err == nil {
@@ -621,13 +662,14 @@ func keysymForKey(key string) (xproto.Keysym, bool) {
 
 func platformDesktopOps() *DesktopOps {
 	return &DesktopOps{
-		Displays:    x11.displays,
-		Capture:     x11.capture,
-		CaptureHint: x11.captureHint,
-		Bounds:      x11.bounds,
-		Mouse:       x11.mouse,
-		Key:         x11.key,
-		Text:        x11.text,
+		Displays:          x11.displays,
+		Capture:           x11.capture,
+		CaptureHint:       x11.captureHint,
+		CaptureScaledHint: x11.captureScaledHint,
+		Bounds:            x11.bounds,
+		Mouse:             x11.mouse,
+		Key:               x11.key,
+		Text:              x11.text,
 	}
 }
 

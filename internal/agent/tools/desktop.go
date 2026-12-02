@@ -41,6 +41,9 @@ type DesktopOps struct {
 	// CaptureHint 可选：同 Capture，另返回本幅所基于的上一幅图像 prev 及相对 prev 的变化区域 dirty（图像坐标），
 	// 让调用方只重算变化部分的哈希；prev 为 nil 表示没有提示。返回的图像不得被调用方或后端再修改。
 	CaptureHint func(display int) (img *image.RGBA, r image.Rectangle, prev *image.RGBA, dirty image.Rectangle, err error)
+	// CaptureScaledHint 可选：在 CaptureHint 基础上接收目标 maxWidth，允许后端（如 Linux XRender）
+	// 在服务端直接缩放后再读回像素；r 仍为显示器真实物理矩形。
+	CaptureScaledHint func(display, maxWidth int) (img *image.RGBA, r image.Rectangle, prev *image.RGBA, dirty image.Rectangle, err error)
 	// Bounds 返回指定显示器在虚拟桌面中的矩形。
 	Bounds func(display int) (image.Rectangle, error)
 	// Mouse kind: move | down | up | wheel；button: left|right|middle；wheel 用 delta（>0 向下滚）。
@@ -178,7 +181,9 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 		tm = newDesktopTrace()
 		began = time.Now()
 		var err error
-		if ops.CaptureHint != nil {
+		if ops.CaptureScaledHint != nil {
+			img, rect, prevImg, dirty, err = ops.CaptureScaledHint(a.Display, a.MaxWidth)
+		} else if ops.CaptureHint != nil {
 			img, rect, prevImg, dirty, err = ops.CaptureHint(a.Display)
 		} else {
 			img, rect, err = ops.Capture(a.Display)
@@ -204,7 +209,7 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 		}
 		poll := 2 * time.Since(began)
 		pollMin := desktopWaitPoll
-		if ops.CaptureHint == nil {
+		if ops.CaptureHint == nil && ops.CaptureScaledHint == nil {
 			// 无 CaptureHint：每轮整幅抓屏 + 整幅哈希，静止时按轮次退避，降低空转 CPU。
 			pollMin = desktopWaitPollNoHint
 			if idleRounds > 0 {

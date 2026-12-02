@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"bytes"
 	"image"
 	"time"
 
@@ -86,10 +87,16 @@ func (b *x11Backend) captureHinted(root image.Rectangle) (img, prev *image.RGBA,
 		return nil, nil, image.Rectangle{}, false
 	}
 	b.drainDamage()
-	full := b.dmg.fb == nil || b.dmg.fb.Bounds() != root || time.Since(b.dmg.fullAt) >= damageFullRefresh
+	now := time.Now()
+	full := b.dmg.fb == nil || b.dmg.fb.Bounds() != root || now.Sub(b.dmg.fullAt) >= damageFullRefresh
 	d := b.dmg.dirty.Intersect(root)
 	if !full && d.Empty() {
 		return b.dmg.fb, b.dmg.fb, image.Rectangle{}, true // 没有变化：同一个对象
+	}
+	// 合成器整屏 damage 退化节流：在低频间隔内跳过重复整屏抓取，避免空烧 CPU。
+	fullDamage := d == root
+	if !full && fullDamage && b.dmg.fb != nil && b.dmg.fb.Bounds() == root && b.throttle.shouldSkipGrab(now) {
+		return b.dmg.fb, b.dmg.fb, image.Rectangle{}, true
 	}
 	if full {
 		d = root
@@ -103,8 +110,14 @@ func (b *x11Backend) captureHinted(root image.Rectangle) (img, prev *image.RGBA,
 	}
 	prev = b.dmg.fb
 	b.dmg.fb, b.dmg.dirty = next, image.Rectangle{}
+	changed := prev == nil || prev.Bounds() != root || !bytes.Equal(next.Pix, prev.Pix)
+	b.throttle.observe(fullDamage && !full, changed, now)
+	if !changed && prev != nil {
+		b.dmg.fb = prev // 像素未变：复用 prev 引用，避免后续无效重哈希
+		return prev, prev, image.Rectangle{}, true
+	}
 	if full {
-		b.dmg.fullAt = time.Now()
+		b.dmg.fullAt = now
 		if prev == nil || prev.Bounds() != root {
 			return next, nil, image.Rectangle{}, true
 		}
