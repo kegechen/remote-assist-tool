@@ -139,8 +139,9 @@ type DesktopStreamArgs struct {
 
 // DesktopStreamTool 被控端主动二进制推流工具（消除请求-应答 RTT 天花板）。
 type DesktopStreamTool struct {
-	enabled bool
-	ops     *DesktopOps
+	enabled        bool
+	ops            *DesktopOps
+	encoderFactory func(w, h, bitrateBps, fps int) (VideoEncoder, error)
 }
 
 func NewDesktopStream(enabled bool) *DesktopStreamTool {
@@ -284,6 +285,30 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	fk := frameKey{a.Display, a.MaxWidth, a.Quality}
 	frameInterval := time.Second / time.Duration(a.MaxFPS)
 
+	wantH264 := false
+	for _, c := range a.Codecs {
+		if c == "h264" || c == "H264" {
+			wantH264 = true
+			break
+		}
+	}
+	encFactory := t.encoderFactory
+	if encFactory == nil {
+		encFactory = newSystemH264Encoder
+	}
+	ladder := newVideoLadder(a.MaxWidth)
+	cb := newEncoderCircuitBreaker(3, 120, 45*time.Millisecond)
+	var (
+		venc         VideoEncoder
+		vencW, vencH int
+		h264Disabled = !wantH264
+	)
+	defer func() {
+		if venc != nil {
+			venc.Close()
+		}
+	}()
+
 	var (
 		sentSeq       uint64
 		sentFrames    uint64
@@ -386,8 +411,79 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				dh = 1
 			}
 		}
+
+		// 若客户端协商了 H.264 且尚未熔断，优先尝试 H.264 编码；失败或熔断则在同帧无缝切回 JPEG。
+		sentH264 := false
+		if !h264Disabled && !cb.tripped() {
+			scaled := scaleToWidth(img, a.MaxWidth)
+			ew, eh := scaled.Bounds().Dx()&^1, scaled.Bounds().Dy()&^1
+			if ew >= 16 && eh >= 16 {
+				if ew != scaled.Bounds().Dx() || eh != scaled.Bounds().Dy() {
+					scaled = scaled.SubImage(image.Rect(0, 0, ew, eh)).(*image.RGBA)
+				}
+				if venc == nil {
+					if e, err := encFactory(ew, eh, ladder.current().BitrateBps, a.MaxFPS); err == nil {
+						venc, vencW, vencH = e, ew, eh
+					} else {
+						h264Disabled = true
+					}
+				} else if vencW != ew || vencH != eh {
+					if err := venc.Reconfigure(ew, eh, ladder.current().BitrateBps, a.MaxFPS); err != nil {
+						venc.Close()
+						venc = nil
+						h264Disabled = true
+					} else {
+						vencW, vencH = ew, eh
+					}
+				}
+				if venc != nil && !h264Disabled {
+					encT0 := time.Now()
+					nal, isKey, encErr := venc.Encode(scaled, needFullFrame)
+					if encErr != nil || len(nal) == 0 {
+						cb.recordFailure()
+						// 本帧编码失败立即关闭并回落 JPEG，保证流内无缝衔接不卡顿
+						venc.Close()
+						venc = nil
+						h264Disabled = true
+						needFullFrame = true
+					} else {
+						cb.recordSuccess(time.Since(encT0))
+						if cb.tripped() {
+							venc.Close()
+							venc = nil
+							h264Disabled = true
+							needFullFrame = true
+						} else {
+							var fl uint8
+							if isKey {
+								fl |= DesktopFlagKeyframe
+							}
+							hdr = DesktopFrameHeader{
+								Version:  desktopFrameVersion,
+								Codec:    DesktopCodecH264,
+								Flags:    fl,
+								Displays: clampU8(n),
+								Seq:      seq,
+								CanvasW:  clampU16(ew),
+								CanvasH:  clampU16(eh),
+								X:        0,
+								Y:        0,
+								W:        clampU16(ew),
+								H:        clampU16(eh),
+								ScreenW:  clampU16(rect.Dx()),
+								ScreenH:  clampU16(rect.Dy()),
+								ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+							}
+							data = nal
+							sentH264 = true
+						}
+					}
+				}
+			}
+		}
+
 		sentDelta := false
-		if allowDelta && !needFullFrame && canDelta && !reg.Empty() {
+		if !sentH264 && allowDelta && !needFullFrame && canDelta && !reg.Empty() {
 			if dr := srcRectToDst(reg, sw, sh, dw, dh); !dr.Empty() && deltaWorth(dr, dw, dh) {
 				part := scaleRect(img, dw, dh, dr)
 				data, err = encodeJPEGCapped(part, a.Quality, desktopMaxJPEGBytes)
@@ -415,7 +511,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				sentDelta = true
 			}
 		}
-		if !sentDelta {
+		if !sentH264 && !sentDelta {
 			out := scaleToWidth(img, a.MaxWidth)
 			data, err = encodeJPEGCapped(out, a.Quality, desktopMaxJPEGBytes)
 			if err != nil {

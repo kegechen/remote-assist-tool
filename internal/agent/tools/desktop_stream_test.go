@@ -147,3 +147,79 @@ func TestDesktopStreamPushesFramesAndHonorsCancel(t *testing.T) {
 		t.Fatal("取消后推流未及时退出")
 	}
 }
+
+type fakeH264Enc struct {
+	failAfter int
+	calls     int
+}
+
+func (f *fakeH264Enc) Name() string { return "fake-h264" }
+func (f *fakeH264Enc) Encode(_ *image.RGBA, _ bool) ([]byte, bool, error) {
+	f.calls++
+	if f.failAfter > 0 && f.calls > f.failAfter {
+		return nil, false, errors.New("simulated encoder failure")
+	}
+	// 最小合法 Annex-B SPS + PPS + IDR
+	return []byte{0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88}, true, nil
+}
+func (f *fakeH264Enc) Reconfigure(_, _, _, _ int) error { return nil }
+func (f *fakeH264Enc) Close()                           {}
+
+func TestDesktopStreamH264AndFallbackToJPEG(t *testing.T) {
+	var frame atomic.Pointer[image.RGBA]
+	frame.Store(image.NewRGBA(image.Rect(0, 0, 128, 96)))
+
+	enc := &fakeH264Enc{failAfter: 1}
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     waitOps(&frame),
+		encoderFactory: func(_, _, _, _ int) (VideoEncoder, error) {
+			return enc, nil
+		},
+	}
+	sink := newMemStreamSink()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		_, _ = tool.Run(ctx, json.RawMessage(`{"max_fps":30,"codecs":["h264","jpeg"]}`), sink)
+	}()
+
+	// 第 1 帧应为 H.264 关键帧
+	select {
+	case pkt := <-sink.ch:
+		h, payload, err := DecodeDesktopFrame(pkt)
+		if err != nil {
+			t.Fatalf("解码 H.264 帧失败: %v", err)
+		}
+		if h.Codec != DesktopCodecH264 || h.Flags&DesktopFlagKeyframe == 0 || len(payload) == 0 {
+			t.Fatalf("首帧应为 H.264 关键帧: %+v len=%d", h, len(payload))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("等待 H.264 首帧超时")
+	}
+
+	// 修改画面 → fakeH264Enc 第 2 次调用报错，应在同一流内无缝回落到 JPEG 全帧
+	b := image.NewRGBA(image.Rect(0, 0, 128, 96))
+	b.Pix[0] = 250
+	b.Pix[3] = 255
+	frame.Store(b)
+	notifyDesktopInput()
+
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case pkt := <-sink.ch:
+			h, payload, err := DecodeDesktopFrame(pkt)
+			if err != nil {
+				t.Fatalf("解码降级帧失败: %v", err)
+			}
+			if h.Codec == DesktopCodecJPEG && len(payload) > 0 {
+				cancel()
+				return
+			}
+		case <-deadline:
+			t.Fatal("H.264 失败后未在同流内无缝降级到 JPEG")
+		}
+	}
+}
