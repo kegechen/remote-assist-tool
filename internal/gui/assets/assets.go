@@ -614,8 +614,6 @@ async function doConnect(allowLegacy){
     const d=parseMCP(r.result);
     protoLegacy=String(d.proto_version||'')==='1';
     setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();window.PtyTerm&&PtyTerm.connected();openTerm();termOnConnected();
-    // 进程页预热：连接成功就开始取列表，用户点开时通常已经就绪。
-    if(typeof loadProc==='function'&&typeof procState!=='undefined'&&!procState.rows.length)loadProc(true);
     if(protoLegacy||r.fallback){
       const m='对端是旧版，已用兼容模式连接：安全性较低，仅限可信网络';
       connToastShow('warn',m,'协议版本 v1（AAD 绑定、强制密文参数、抗重放已关闭）',9000);
@@ -1191,7 +1189,7 @@ function renderProc(){
       if(c.k==='cmdline'){tds+='<td class="p-cmd" title="'+esc(r.cmdline||'')+'">'+esc(r.cmdline||'')+'</td>';continue}
       tds+='<td>'+esc(r[c.k]||'—')+'</td>';
     }
-    rows+='<tr data-pid="'+r.pid+'">'+tds+'</tr>';
+    rows+='<tr data-pid="'+r.pid+'"'+(r.name?' data-name="'+esc(r.name)+'"':'')+'>'+tds+'</tr>';
   }
   $('#procBody').innerHTML=rows||'<tr><td class="p-empty" colspan="'+cols.length+'">无匹配进程</td></tr>';
   $('#procMeta').textContent='共 '+procState.total+' 个进程'+(procState.q.trim()?'，匹配 '+list.length:'')+(procState.truncated?'（超出采样上限，列表不完整）':'');
@@ -1331,10 +1329,13 @@ async function loadProc(silent){
       try{const m={};for(const c of (JSON.parse(cmdText.trim())||[]))m[c.pid]=String(c.cmd||'');for(const r of base)if(!r.cmdline&&m[r.pid])r.cmdline=m[r.pid]}catch(e){}
       applyGPU(base,execResultText(gpu));
     }else if(!win&&base.length){
-      // Linux/macOS：新版 share 的 stats 优先；旧版用短采样脚本。
-      if(plData&&plData.stats){
-        const m={};for(const x of (Array.isArray(plData.stats)?plData.stats:[])){const id=Number(x.pid);if(!id)continue;m[id]={cpu:typeof x.cpu==='number'?x.cpu:null,mem:Number(x.mem_bytes||x.mem||0)}}
-        for(const r of base){const x=m[r.pid];if(!x)continue;if(x.cpu!=null)r.cpu=x.cpu;if(x.mem)r.mem=x.mem}
+      // Linux/macOS：新版 share 把 cpu/mem_bytes 直接放在每个 procs 行上。
+      if(plData){
+        for(let i=0;i<base.length;i++){
+          const p=plData.procs[i];if(!p)continue;
+          if(typeof p.cpu==='number')base[i].cpu=p.cpu;
+          if(p.mem_bytes)base[i].mem=Number(p.mem_bytes)||0;
+        }
         statsMode=base.some(r=>r.cpu!=null);
       }
       if(base.some(r=>r.cpu==null)){
@@ -1363,9 +1364,10 @@ async function loadProc(silent){
     if(!base.length){
       $('#procBody').innerHTML='<tr><td class="p-empty" colspan="8"><span class="err">远端未返回进程列表</span></td></tr>';return;
     }
+    const selfPid=plData&&plData.ok!==false?Number(plData.self_pid||0):0;
     procState.rows=base;procState.stats=statsMode;
     procState.gpu=base.some(x=>x.gpu>0);
-    procState.selfPid=0;
+    procState.selfPid=selfPid;
     procState.truncated=base.length>=2000;
     procState.total=base.length;
     procState.mode=statsMode?'hybrid':'legacy';
@@ -1380,7 +1382,7 @@ $('#procBody').addEventListener('contextmenu',async e=>{
   if(!tr)return;
   const pid=parseInt(tr.dataset.pid,10);
   if(!pid)return;
-  const pname=(tr.querySelector('.p-name')?.textContent||'').replace('被控端','').trim();
+  const pname=tr.dataset.name||((tr.querySelector('.p-name')?.textContent||'').replace('被控端','').trim());
   const items=[
     ['📋 复制 PID',()=>{navigator.clipboard?.writeText(String(pid));procToast('已复制 PID '+pid,false)}],
     ['🔎 按名称筛选',()=>{$('#procQ').value=pname;procState.q=pname;procState.page=1;renderProc()}],
@@ -1431,7 +1433,7 @@ async function loadProcInfo(pid,lines,row){
   $('#file-content').textContent=all.join('\n');
 }
 async function killProc(pid,pname){
-  const looksSelf=/^(remote|remote-assist-cli)/i.test(pname);
+  const looksSelf=(pid===procState.selfPid&&procState.selfPid>0)||/^(remote|remote-assist-cli)/i.test(pname);
   if(looksSelf&&!confirm('PID '+pid+' 可能是当前协助会话的被控端进程，结束后连接会立即断开。确定要结束它吗？'))return;
   procToast('正在向 PID '+pid+' 发送结束命令…',false);
   let r;
@@ -1699,8 +1701,10 @@ function showCtxMenuAt(ev,items){
     ctx.appendChild(d);
   }
   ctx.style.display='block';
-  ctx.style.left=Math.min(ev.clientX,window.innerWidth-180)+'px';
-  ctx.style.top=Math.min(ev.clientY,window.innerHeight-40-items.length*30)+'px';
+  ctx.style.left='0px';ctx.style.top='0px';
+  const box=ctx.getBoundingClientRect();
+  ctx.style.left=Math.max(0,Math.min(ev.clientX,window.innerWidth-box.width-4))+'px';
+  ctx.style.top=Math.max(0,Math.min(ev.clientY,window.innerHeight-box.height-4))+'px';
 }
 function showCtxMenu(ev,path,kind){
   const items=kind==='file'
