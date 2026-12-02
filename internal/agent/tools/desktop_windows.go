@@ -406,8 +406,9 @@ func platformDesktopOps() *DesktopOps {
 			ms, err := listMonitors()
 			return len(ms), err
 		},
-		Capture: winCaptureAuto,
-		Bounds:  monitorRect,
+		Capture:     winCaptureAuto,
+		CaptureHint: winCaptureAutoHint,
+		Bounds:      monitorRect,
 		Mouse:   winMouse,
 		Key:     winKey,
 		Text:    winText,

@@ -115,3 +115,41 @@ func TestScreenCaptureWaitedFalseWithoutSince(t *testing.T) {
 		t.Fatalf("since==0 不应等待: %+v", r)
 	}
 }
+
+// 长轮询进入退避等待时，收到输入注入应立即唤醒重查，不必等满整轮退避间隔。
+func TestScreenCaptureWaitWokenByInput(t *testing.T) {
+	var frame atomic.Pointer[image.RGBA]
+	a := image.NewRGBA(image.Rect(0, 0, 128, 96))
+	frame.Store(a)
+
+	ops := waitOps(&frame)
+	ops.Key = func(key string, up bool) error {
+		// 模拟输入注入后画面随即变化
+		b := image.NewRGBA(image.Rect(0, 0, 128, 96))
+		b.Pix[0] = 240
+		frame.Store(b)
+		return nil
+	}
+	capTool := &ScreenCaptureTool{enabled: true, ops: ops}
+	inTool := &InputTool{enabled: true, ops: ops}
+	first := lpCap(t, capTool, `{"quality":60}`)
+
+	// 先让长轮询运行 350ms 进入最大退避（200ms/轮），在刚进入一轮 200ms 等待时发输入。
+	// 若无输入唤醒，最坏需再等 200ms 才返回；有唤醒则 50ms 内即可返回。
+	go func() {
+		time.Sleep(320 * time.Millisecond)
+		if _, err := inTool.Run(context.Background(), json.RawMessage(`{"events":[{"type":"key_down","key":"a"}]}`), nil); err != nil {
+			t.Errorf("input failed: %v", err)
+		}
+	}()
+	t0 := time.Now()
+	r := lpCap(t, capTool, `{"quality":60,"since":`+u64s(first.Seq)+`,"wait":2000}`)
+	elapsed := time.Since(t0)
+	if r.Unchanged || r.Seq == first.Seq {
+		t.Fatalf("输入引发画面变化后应返回新帧: %+v", r)
+	}
+	// 输入在 320ms 触发，唤醒后应在 390ms 内返回（远小于 320+200=520ms）
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("输入唤醒未生效：耗时 %v（预期 < 400ms）", elapsed)
+	}
+}

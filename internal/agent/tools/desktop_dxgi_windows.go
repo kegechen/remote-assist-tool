@@ -42,6 +42,7 @@ const (
 	hrWaitTimeout  = 0x887A0027 // DXGI_ERROR_WAIT_TIMEOUT
 	hrAccessLost   = 0x887A0026 // DXGI_ERROR_ACCESS_LOST
 	hrNotFound     = 0x887A0002 // DXGI_ERROR_NOT_FOUND（枚举结束）
+	hrMoreData     = 0x887A002A // DXGI_ERROR_MORE_DATA（元数据缓冲区不足）
 	dxgiFormatBGRA = 87         // DXGI_FORMAT_B8G8R8A8_UNORM
 
 	dxAcquireTimeoutMs = 20 // 无变化时最多等这么久再返回缓存帧
@@ -129,20 +130,29 @@ type mappedRes struct {
 	depthPitch uint32
 }
 
+// dxgiMoveRect 对应 DXGI_OUTDUPL_MOVE_RECT（POINT SourcePoint + RECT DestinationRect，24 字节）。
+type dxgiMoveRect struct {
+	SrcX, SrcY int32
+	Dst        windows.Rect
+}
+
 // dxScratch：COM 调用的出参/入参存放处（包级变量地址稳定），由 dxgiMu 保护。
 var dxScratch struct {
-	out1, out2 unsafe.Pointer
-	featLevel  uint32
-	od         outputDesc
-	td         texDesc
-	fi         frameInfo
-	mapped     mappedRes
+	out1, out2   unsafe.Pointer
+	featLevel    uint32
+	metaRequired uint32
+	od           outputDesc
+	td           texDesc
+	fi           frameInfo
+	mapped       mappedRes
 }
 
 type dxgiDisplay struct {
 	device, ctx, dup, staging comObj
 	rect                      image.Rectangle
 	last                      *image.RGBA
+	dirtyBuf                  []windows.Rect
+	moveBuf                   []dxgiMoveRect
 	retryAt                   time.Time
 	lastErr                   error
 }
@@ -169,22 +179,29 @@ func dxgiEnabled() bool {
 
 // winCaptureAuto 是 DesktopOps.Capture 的实现：优先 DXGI，失败回退 GDI。
 func winCaptureAuto(display int) (*image.RGBA, image.Rectangle, error) {
+	img, rect, _, _, err := winCaptureAutoHint(display)
+	return img, rect, err
+}
+
+// winCaptureAutoHint 是 DesktopOps.CaptureHint 的实现：DXGI 路径返回脏区提示，GDI 回退路径 prev=nil。
+func winCaptureAutoHint(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
 	if !dxgiEnabled() {
-		return winCapture(display)
+		img, r, err := winCapture(display)
+		return img, r, nil, image.Rectangle{}, err
 	}
 	rect, err := monitorRect(display)
 	if err != nil {
-		return nil, rect, err
+		return nil, rect, nil, image.Rectangle{}, err
 	}
-	if img, ok := dxgiCapture(display, rect); ok {
-		return img, rect, nil
+	if img, prev, dirty, ok := dxgiCaptureHint(display, rect); ok {
+		return img, rect, prev, dirty, nil
 	}
 	dxgiStats.gdiFrames.Add(1)
 	img, r, err := winCapture(display)
 	if err == nil {
 		dxgiSeed(display, rect, img)
 	}
-	return img, r, err
+	return img, r, nil, image.Rectangle{}, err
 }
 
 // dxgiSeed 在 duplication 已建立但还没有桌面帧（屏幕静止）时，用 GDI 帧作为缓存，
@@ -198,6 +215,11 @@ func dxgiSeed(display int, rect image.Rectangle, img *image.RGBA) {
 }
 
 func dxgiCapture(display int, rect image.Rectangle) (*image.RGBA, bool) {
+	img, _, _, ok := dxgiCaptureHint(display, rect)
+	return img, ok
+}
+
+func dxgiCaptureHint(display int, rect image.Rectangle) (*image.RGBA, *image.RGBA, image.Rectangle, bool) {
 	dxgiMu.Lock()
 	defer dxgiMu.Unlock()
 	d := dxgiDisplays[display]
@@ -211,33 +233,34 @@ func dxgiCapture(display int, rect image.Rectangle) (*image.RGBA, bool) {
 	}
 	if d.dup.nil() {
 		if time.Now().Before(d.retryAt) {
-			return nil, false
+			return nil, nil, image.Rectangle{}, false
 		}
 		if err := d.init(rect); err != nil {
 			d.fail(err)
-			return nil, false
+			return nil, nil, image.Rectangle{}, false
 		}
 	}
-	img, err := d.grab()
+	img, prev, dirty, err := d.grabHint()
 	if errors.Is(err, errDXTimeoutNoCache) {
-		return nil, false // 首帧即超时：本次用 GDI，不算失败
+		return nil, nil, image.Rectangle{}, false // 首帧即超时：本次用 GDI，不算失败
 	}
 	if errors.Is(err, errDXAccessLost) { // 分辨率切换/UAC/锁屏：立即重建一次
 		d.close()
+		d.last = nil
 		if e := d.init(rect); e == nil {
-			img, err = d.grab()
+			img, prev, dirty, err = d.grabHint()
 		} else {
 			err = e
 		}
 	}
 	if err != nil {
 		if errors.Is(err, errDXTimeoutNoCache) {
-			return nil, false
+			return nil, nil, image.Rectangle{}, false
 		}
 		d.fail(err)
-		return nil, false
+		return nil, nil, image.Rectangle{}, false
 	}
-	return img, true
+	return img, prev, dirty, true
 }
 
 // fail 释放资源并安排 dxgiRetryInterval 之后才重试。
@@ -257,6 +280,7 @@ func (d *dxgiDisplay) close() {
 	d.ctx.release()
 	d.device.release()
 	d.staging, d.dup, d.ctx, d.device = comObj{}, comObj{}, comObj{}, comObj{}
+	d.dirtyBuf, d.moveBuf = nil, nil
 }
 
 // dxgiReleaseAll 释放所有显示器的 COM 对象与缓存帧（空闲回收调用）。
@@ -378,14 +402,125 @@ func dxOutputMatches(od *outputDesc, r image.Rectangle) bool {
 		int(c.Right) == r.Max.X && int(c.Bottom) == r.Max.Y
 }
 
-// grab 取一帧。屏幕无变化返回缓存帧（可能与上次是同一个 *image.RGBA，调用方只读）。
+// mergeDXGIMetaRects 将 DXGI 返回的 dirty rects 与 move rects（含源区域与目标区域）
+// 合并为一个裁剪到 [0,w)x[0,h) 内的脏包围盒。
+func mergeDXGIMetaRects(w, h int, dirty []windows.Rect, move []dxgiMoveRect) image.Rectangle {
+	bounds := image.Rect(0, 0, w, h)
+	var out image.Rectangle
+	for _, r := range dirty {
+		ir := image.Rect(int(r.Left), int(r.Top), int(r.Right), int(r.Bottom)).Intersect(bounds)
+		if !ir.Empty() {
+			out = out.Union(ir)
+		}
+	}
+	for _, m := range move {
+		dst := image.Rect(int(m.Dst.Left), int(m.Dst.Top), int(m.Dst.Right), int(m.Dst.Bottom))
+		mw, mh := dst.Dx(), dst.Dy()
+		if mw > 0 && mh > 0 {
+			src := image.Rect(int(m.SrcX), int(m.SrcY), int(m.SrcX)+mw, int(m.SrcY)+mh).Intersect(bounds)
+			if !src.Empty() {
+				out = out.Union(src)
+			}
+		}
+		dst = dst.Intersect(bounds)
+		if !dst.Empty() {
+			out = out.Union(dst)
+		}
+	}
+	return out
+}
+
+// readMetaDirty 在 ReleaseFrame 之前查询本帧的 dirty/move 元数据。
+// ok=false 表示元数据不可用，调用方应退回全帧哈希（prev=nil）。
+func (d *dxgiDisplay) readMetaDirty(w, h int, metaSize uint32) (image.Rectangle, bool) {
+	if metaSize == 0 {
+		return image.Rectangle{}, false
+	}
+	sc := &dxScratch
+	rectSize := uint32(unsafe.Sizeof(windows.Rect{}))
+	moveSize := uint32(unsafe.Sizeof(dxgiMoveRect{}))
+
+	// 1. GetFrameDirtyRects (vtable[9])
+	dirtyNeed := int((metaSize + rectSize - 1) / rectSize)
+	if dirtyNeed < 16 {
+		dirtyNeed = 16
+	}
+	if cap(d.dirtyBuf) < dirtyNeed {
+		d.dirtyBuf = make([]windows.Rect, dirtyNeed)
+	}
+	dirtySlice := d.dirtyBuf[:cap(d.dirtyBuf)]
+	sc.metaRequired = 0
+	hr := d.dup.call(9, uintptr(uint32(len(dirtySlice))*rectSize), uintptr(unsafe.Pointer(&dirtySlice[0])), uintptr(unsafe.Pointer(&sc.metaRequired)))
+	runtime.KeepAlive(dirtySlice)
+	if uint32(hr) == hrMoreData && sc.metaRequired > 0 {
+		n := int((sc.metaRequired + rectSize - 1) / rectSize)
+		d.dirtyBuf = make([]windows.Rect, n)
+		dirtySlice = d.dirtyBuf
+		sc.metaRequired = 0
+		hr = d.dup.call(9, uintptr(uint32(len(dirtySlice))*rectSize), uintptr(unsafe.Pointer(&dirtySlice[0])), uintptr(unsafe.Pointer(&sc.metaRequired)))
+		runtime.KeepAlive(dirtySlice)
+	}
+	if failed(hr) {
+		return image.Rectangle{}, false
+	}
+	dirtyCount := int(sc.metaRequired / rectSize)
+	if dirtyCount > len(dirtySlice) {
+		dirtyCount = len(dirtySlice)
+	}
+	dirtyRects := dirtySlice[:dirtyCount]
+
+	// 2. GetFrameMoveRects (vtable[10])
+	moveNeed := int((metaSize + moveSize - 1) / moveSize)
+	if moveNeed < 8 {
+		moveNeed = 8
+	}
+	if cap(d.moveBuf) < moveNeed {
+		d.moveBuf = make([]dxgiMoveRect, moveNeed)
+	}
+	moveSlice := d.moveBuf[:cap(d.moveBuf)]
+	sc.metaRequired = 0
+	hr = d.dup.call(10, uintptr(uint32(len(moveSlice))*moveSize), uintptr(unsafe.Pointer(&moveSlice[0])), uintptr(unsafe.Pointer(&sc.metaRequired)))
+	runtime.KeepAlive(moveSlice)
+	if uint32(hr) == hrMoreData && sc.metaRequired > 0 {
+		n := int((sc.metaRequired + moveSize - 1) / moveSize)
+		d.moveBuf = make([]dxgiMoveRect, n)
+		moveSlice = d.moveBuf
+		sc.metaRequired = 0
+		hr = d.dup.call(10, uintptr(uint32(len(moveSlice))*moveSize), uintptr(unsafe.Pointer(&moveSlice[0])), uintptr(unsafe.Pointer(&sc.metaRequired)))
+		runtime.KeepAlive(moveSlice)
+	}
+	if failed(hr) {
+		return image.Rectangle{}, false
+	}
+	moveCount := int(sc.metaRequired / moveSize)
+	if moveCount > len(moveSlice) {
+		moveCount = len(moveSlice)
+	}
+	moveRects := moveSlice[:moveCount]
+
+	merged := mergeDXGIMetaRects(w, h, dirtyRects, moveRects)
+	if merged.Empty() {
+		// lastPresent != 0 却无有效脏区（例如驱动仅报保护掩码或裁剪后为空）：保守退回全帧哈希，避免漏更新。
+		return image.Rectangle{}, false
+	}
+	return merged, true
+}
+
+// grab 取一帧（兼容旧调用方）。
 func (d *dxgiDisplay) grab() (*image.RGBA, error) {
+	img, _, _, err := d.grabHint()
+	return img, err
+}
+
+// grabHint 取一帧。屏幕无变化返回缓存帧（可能与上次是同一个 *image.RGBA，调用方只读），
+// 并在具备有效脏区元数据时返回 prev 与 dirty 供上层增量哈希。
+func (d *dxgiDisplay) grabHint() (*image.RGBA, *image.RGBA, image.Rectangle, error) {
 	// 首帧前 DXGI 可能先交付仅光标更新（lastPresent==0）的空纹理，需要继续等真正的桌面帧。
 	deadline := time.Now().Add(dxFirstFrameBudget)
 	for {
-		img, err, again := d.grabOnce(deadline)
+		img, prev, dirty, err, again := d.grabOnce(deadline)
 		if !again {
-			return img, err
+			return img, prev, dirty, err
 		}
 	}
 }
@@ -393,7 +528,7 @@ func (d *dxgiDisplay) grab() (*image.RGBA, error) {
 const dxFirstFrameBudget = 200 * time.Millisecond
 
 // grabOnce 取一次；again=true 表示拿到的是无画面的光标更新且还没有缓存，应重试。
-func (d *dxgiDisplay) grabOnce(deadline time.Time) (img *image.RGBA, err error, again bool) {
+func (d *dxgiDisplay) grabOnce(deadline time.Time) (img, prev *image.RGBA, dirty image.Rectangle, err error, again bool) {
 	sc := &dxScratch
 	sc.out1 = nil
 	t0 := time.Now()
@@ -402,25 +537,25 @@ func (d *dxgiDisplay) grabOnce(deadline time.Time) (img *image.RGBA, err error, 
 	case uint32(hr) == hrWaitTimeout:
 		if d.last != nil {
 			dxgiStats.cachedFrames.Add(1)
-			return d.last, nil, false
+			return d.last, d.last, image.Rectangle{}, nil, false
 		}
-		return nil, errDXTimeoutNoCache, false
+		return nil, nil, image.Rectangle{}, errDXTimeoutNoCache, false
 	case uint32(hr) == hrAccessLost:
-		return nil, errDXAccessLost, false
+		return nil, nil, image.Rectangle{}, errDXAccessLost, false
 	case failed(hr):
-		return nil, hrErr("AcquireNextFrame", hr), false
+		return nil, nil, image.Rectangle{}, hrErr("AcquireNextFrame", hr), false
 	}
 	if sc.fi.lastPresent == 0 {
 		dxTrack(sc.out1).release()
 		d.dup.call(14)
 		if d.last != nil {
 			dxgiStats.cachedFrames.Add(1)
-			return d.last, nil, false
+			return d.last, d.last, image.Rectangle{}, nil, false
 		}
 		if time.Now().After(deadline) {
-			return nil, errDXTimeoutNoCache, false
+			return nil, nil, image.Rectangle{}, errDXTimeoutNoCache, false
 		}
-		return nil, nil, true
+		return nil, nil, image.Rectangle{}, nil, true
 	}
 	res := dxTrack(sc.out1)
 	frameHeld := true
@@ -433,15 +568,21 @@ func (d *dxgiDisplay) grabOnce(deadline time.Time) (img *image.RGBA, err error, 
 
 	sc.out1 = nil
 	if hr := res.call(0, uintptr(unsafe.Pointer(&iidTexture2D)), uintptr(unsafe.Pointer(&sc.out1))); failed(hr) {
-		return nil, hrErr("QueryInterface(ID3D11Texture2D)", hr), false
+		return nil, nil, image.Rectangle{}, hrErr("QueryInterface(ID3D11Texture2D)", hr), false
 	}
 	tex := dxTrack(sc.out1)
 	defer tex.release()
 	tex.call(10, uintptr(unsafe.Pointer(&sc.td))) // GetDesc
 	w, h := d.rect.Dx(), d.rect.Dy()
 	if int(sc.td.width) != w || int(sc.td.height) != h || sc.td.format != dxgiFormatBGRA {
-		return nil, fmt.Errorf("桌面纹理 %dx%d 格式 %d 与期望 %dx%d BGRA 不符（HDR/分辨率切换？）",
+		return nil, nil, image.Rectangle{}, fmt.Errorf("桌面纹理 %dx%d 格式 %d 与期望 %dx%d BGRA 不符（HDR/分辨率切换？）",
 			sc.td.width, sc.td.height, sc.td.format, w, h), false
+	}
+	// 在 ReleaseFrame 前读取脏区/移动区元数据，否则帧释放后元数据失效。
+	var metaDirty image.Rectangle
+	var metaOK bool
+	if d.last != nil && d.last.Bounds() == image.Rect(0, 0, w, h) {
+		metaDirty, metaOK = d.readMetaDirty(w, h, sc.fi.metaSize)
 	}
 	t1 := time.Now()
 	d.ctx.call(47, uintptr(d.staging.p), uintptr(tex.p)) // CopyResource
@@ -449,12 +590,12 @@ func (d *dxgiDisplay) grabOnce(deadline time.Time) (img *image.RGBA, err error, 
 	frameHeld = false
 
 	if hr := d.ctx.call(14, uintptr(d.staging.p), 0, 1 /*MAP_READ*/, 0, uintptr(unsafe.Pointer(&sc.mapped))); failed(hr) {
-		return nil, hrErr("Map(staging)", hr), false
+		return nil, nil, image.Rectangle{}, hrErr("Map(staging)", hr), false
 	}
 	defer d.ctx.call(15, uintptr(d.staging.p), 0) // Unmap
 	pitch := int(sc.mapped.rowPitch)
 	if pitch < w*4 {
-		return nil, fmt.Errorf("RowPitch %d 小于 %d", pitch, w*4), false
+		return nil, nil, image.Rectangle{}, fmt.Errorf("RowPitch %d 小于 %d", pitch, w*4), false
 	}
 	src := unsafe.Slice((*byte)(sc.mapped.pData), pitch*(h-1)+w*4)
 	t2 := time.Now()
@@ -474,7 +615,11 @@ func (d *dxgiDisplay) grabOnce(deadline time.Time) (img *image.RGBA, err error, 
 	dxgiStats.acquireNs.Add(int64(t1.Sub(t0)))
 	dxgiStats.copyNs.Add(int64(t2.Sub(t1)))
 	dxgiStats.convNs.Add(int64(t3.Sub(t2)))
+	prevLast := d.last
 	d.last = img
 	dxgiStats.dxgiFrames.Add(1)
-	return img, nil, false
+	if metaOK && prevLast != nil {
+		return img, prevLast, metaDirty, nil, false
+	}
+	return img, nil, image.Rectangle{}, nil, false
 }

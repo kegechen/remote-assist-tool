@@ -174,6 +174,7 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 	t0 := time.Now()
 	deadline := t0.Add(time.Duration(a.Wait) * time.Millisecond)
 	for {
+		wakeCh := desktopInputSignal()
 		tm = newDesktopTrace()
 		began = time.Now()
 		var err error
@@ -220,10 +221,16 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 			poll = pollMin
 		}
 		idleRounds++
+		timer := time.NewTimer(poll)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(poll):
+		case <-wakeCh:
+			timer.Stop()
+			idleRounds = 0
+			waited = true
+		case <-timer.C:
 			waited = true
 		}
 	}
@@ -398,6 +405,11 @@ func (t *InputTool) Run(ctx context.Context, raw json.RawMessage, _ agent.Stream
 		}
 	}
 	applied := 0
+	defer func() {
+		if applied > 0 {
+			notifyDesktopInput()
+		}
+	}()
 	var held heldInputs
 	for i, ev := range a.Events {
 		if err := ctx.Err(); err != nil {

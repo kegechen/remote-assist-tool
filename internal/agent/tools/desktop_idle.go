@@ -20,7 +20,27 @@ var (
 
 	idleMu    sync.Mutex
 	idleTimer *time.Timer
+
+	inputWakeMu sync.Mutex
+	inputWakeCh = make(chan struct{})
 )
+
+// desktopInputSignal 返回一个在下次桌面键鼠输入注入后会被关闭的广播通道。
+// 调用方必须在抓屏之前获取该通道，避免抓屏期间到达的输入丢失唤醒。
+func desktopInputSignal() <-chan struct{} {
+	inputWakeMu.Lock()
+	ch := inputWakeCh
+	inputWakeMu.Unlock()
+	return ch
+}
+
+// notifyDesktopInput 唤醒所有正在长轮询/低频等待画面变化的抓屏循环。
+func notifyDesktopInput() {
+	inputWakeMu.Lock()
+	close(inputWakeCh)
+	inputWakeCh = make(chan struct{})
+	inputWakeMu.Unlock()
+}
 
 // lazyDesktopOps 返回进程内共享的平台后端，首次调用时才构造。
 func lazyDesktopOps() *DesktopOps {

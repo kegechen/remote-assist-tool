@@ -214,3 +214,38 @@ func TestDXGISoak(t *testing.T) {
 		t.Fatal("soak 期间发生回退")
 	}
 }
+
+func TestDXGICaptureHintAvailable(t *testing.T) {
+	ops := platformDesktopOps()
+	if ops.CaptureHint == nil {
+		t.Fatal("Windows DesktopOps 应提供 CaptureHint 以支持 DXGI 脏区增量哈希")
+	}
+}
+
+func TestDXGIMergeMetaRects(t *testing.T) {
+	// 1. 全空 → 空矩形
+	if got := mergeDXGIMetaRects(1920, 1080, nil, nil); !got.Empty() {
+		t.Fatalf("空元数据应返回空矩形，实际 %v", got)
+	}
+	// 2. 多个 dirty rect 合并 + 越界裁剪
+	dirty := []windows.Rect{
+		{Left: -10, Top: 20, Right: 100, Bottom: 80},
+		{Left: 200, Top: 300, Right: 2000, Bottom: 1200},
+	}
+	want := image.Rect(0, 20, 1920, 1080)
+	if got := mergeDXGIMetaRects(1920, 1080, dirty, nil); got != want {
+		t.Fatalf("dirty 合并裁剪异常: got=%v want=%v", got, want)
+	}
+	// 3. move rect 源与目标矩形均应并入脏区
+	move := []dxgiMoveRect{
+		{
+			SrcX: 10, SrcY: 20,
+			Dst: windows.Rect{Left: 500, Top: 400, Right: 600, Bottom: 480},
+		},
+	}
+	// 源区域：(10,20)-(110,100)，目标区域：(500,400)-(600,480) → 包围盒 (10,20)-(600,480)
+	wantMove := image.Rect(10, 20, 600, 480)
+	if got := mergeDXGIMetaRects(1920, 1080, nil, move); got != wantMove {
+		t.Fatalf("move rect 源+目标合并异常: got=%v want=%v", got, wantMove)
+	}
+}
