@@ -1818,6 +1818,7 @@ func (s *ShareMode) ensureDaemon(sess proto.Session) {
 		reg.Register(tools.NewTailLog(sb))
 		// 远程桌面工具始终注册，未启用时调用会返回 desktop_disabled 并提示开关，便于排查。
 		reg.Register(tools.NewScreenCapture(s.enableDesktop))
+		reg.Register(tools.NewDesktopStream(s.enableDesktop))
 		reg.Register(tools.NewInput(s.enableDesktop))
 		// 真终端（PTY）默认禁用，由被控端 --allow-pty 显式开放；开放后 shell 会绕过
 		// --allow-exec / --deny-exec / --root 等护栏。

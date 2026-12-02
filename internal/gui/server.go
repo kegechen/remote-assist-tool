@@ -113,6 +113,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/connect", s.handleConnect)
 	mux.HandleFunc("/api/call", s.handleCall)
 	mux.HandleFunc("/api/exec/stream", s.handleExecStream)
+	mux.HandleFunc("/api/desktop/stream", s.handleDesktopStream)
 	mux.HandleFunc("/api/pty/open", s.handlePTYOpen)
 	mux.HandleFunc("/api/pty/write", s.handlePTYWrite)
 	mux.HandleFunc("/api/pty/resize", s.handlePTYResize)

@@ -397,7 +397,7 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
         <div id="term-box"><div id="pty-keys" role="toolbar" aria-label="终端快捷键"><button type="button" id="ptyK-ctrl-c" data-b="3" title="发送 Ctrl+C（中断）">Ctrl+C</button><button type="button" id="ptyK-ctrl-d" data-b="4" title="发送 Ctrl+D（EOF）">Ctrl+D</button><button type="button" id="ptyK-ctrl-z" data-b="26" title="发送 Ctrl+Z（挂起）">Ctrl+Z</button><button type="button" id="ptyK-esc" data-b="27" title="发送 Esc">Esc</button><button type="button" id="ptyK-tab" data-b="9" title="发送 Tab">Tab</button><span class="pk-msg" id="ptyKeyMsg" role="status" aria-live="polite"></span></div><div id="term-output"><div id="term-log"></div><div class="input-row"><span class="prompt" id="termPrompt">$</span><input id="termInput" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="命令输入"></div></div><div id="term-status"><span id="term-state" class="meta">未连接</span><button id="termStop" class="sec" type="button">中断 (Ctrl+C)</button><span class="spacer"></span><span class="meta" id="termNote"></span></div></div>
         <div id="search-box"><div class="sp"><label>正则:</label><input id="grepPattern" placeholder="TODO"><label>目录:</label><input id="grepRoot" placeholder="C:\\"><button class="sm" id="grepRun">搜索</button></div><div id="search-output"></div></div>
         <div id="proc-box"><div id="proc-bar"><input id="procQ" placeholder="搜索名称 / 命令行 / 用户 / PID" aria-label="搜索进程"><select id="procSize" aria-label="每页条数"><option value="20">每页 20</option><option value="50">每页 50</option><option value="100">每页 100</option></select><button class="sm" id="procRefresh" type="button">刷新</button><span class="meta" id="procMeta"></span></div><div id="proc-wrap"><table id="procTable"><colgroup id="procCols"></colgroup><thead id="procHead"></thead><tbody id="procBody"></tbody></table></div><div id="procPager"><button class="sm" id="procPrev" type="button">‹ 上一页</button><span class="meta" id="procPage"></span><button class="sm" id="procNext" type="button">下一页 ›</button></div></div>
-        <div id="desk-box"><div id="desk-bar"><div class="dk-grp"><span class="dk-pill" id="deskPill" data-s="idle"><i class="dk-dot"></i><span id="deskPillTxt">未连接</span></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">画质</span><div class="dk-seg" data-for="deskQ" role="group" aria-label="画质"></div><span class="dk-lbl">帧率</span><div class="dk-seg" data-for="deskFps" role="group" aria-label="帧率"></div><span class="dk-stat" id="deskStat" aria-live="off"></span><select id="deskW" class="dk-hide" aria-label="画面宽度"><option value="800">800</option><option value="1024">1024</option><option value="1280" selected>1280</option><option value="1600">1600</option><option value="1920">1920</option></select><select id="deskDisp" aria-label="显示器"><option value="0">显示器 1（主）</option></select></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><button class="dk-btn" id="deskFull" title="全屏"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><span class="dk-sep"></span><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label></div><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><button class="dk-btn" id="deskK-ctrl-c" title="发送 Ctrl+C（macOS 对端为 Cmd+C）">Ctrl+C</button><button class="dk-btn" id="deskK-ctrl-v" title="发送 Ctrl+V（macOS 对端为 Cmd+V）">Ctrl+V</button><button class="dk-btn" id="deskK-alt-tab" title="发送 Alt+Tab（macOS 对端为 Cmd+Tab）">Alt+Tab</button><button class="dk-btn" id="deskK-win" title="发送 Win 键（macOS 对端为 Cmd）">Win</button><button class="dk-btn" id="deskK-esc" title="发送 Esc">Esc</button></div><select id="deskFps" class="dk-hide" aria-label="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="desk-view" data-s="idle"><canvas id="deskCv" width="640" height="360"></canvas><textarea id="deskKb" aria-label="remote keyboard input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
+        <div id="desk-box"><div id="desk-bar"><div class="dk-grp"><span class="dk-pill" id="deskPill" data-s="idle"><i class="dk-dot"></i><span id="deskPillTxt">未连接</span></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">画质</span><div class="dk-seg" data-for="deskQ" role="group" aria-label="画质"></div><span class="dk-lbl">帧率</span><div class="dk-seg" data-for="deskFps" role="group" aria-label="帧率"></div><span class="dk-stat" id="deskStat" aria-live="off"></span><select id="deskW" class="dk-hide" aria-label="画面宽度"><option value="800">800</option><option value="1024">1024</option><option value="1280" selected>1280</option><option value="1600">1600</option><option value="1920">1920</option></select><select id="deskDisp" aria-label="显示器"><option value="0">显示器 1（主）</option></select></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><button class="dk-btn" id="deskFull" title="全屏"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><span class="dk-sep"></span><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label></div><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><button class="dk-btn" id="deskK-ctrl-c" title="发送 Ctrl+C（macOS 对端为 Cmd+C）">Ctrl+C</button><button class="dk-btn" id="deskK-ctrl-v" title="发送 Ctrl+V（macOS 对端为 Cmd+V）">Ctrl+V</button><button class="dk-btn" id="deskK-alt-tab" title="发送 Alt+Tab（macOS 对端为 Cmd+Tab）">Alt+Tab</button><button class="dk-btn" id="deskK-win" title="发送 Win 键（macOS 对端为 Cmd）">Win</button><button class="dk-btn" id="deskK-esc" title="发送 Esc">Esc</button><button class="dk-btn" id="deskK-lock" title="锁屏（Win/Super+L，macOS 为 Ctrl+Cmd+Q）">锁屏</button></div><select id="deskFps" class="dk-hide" aria-label="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="desk-view" data-s="idle"><canvas id="deskCv" width="640" height="360"></canvas><textarea id="deskKb" aria-label="remote keyboard input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
         <div id="file-box"><div id="file-hdr"><span class="path" id="fpath"></span><span class="info" id="finfo"></span><button class="sm image-tool" id="fZoomOut" title="缩小" aria-label="缩小">−</button><button class="sm image-tool" id="fZoomFit" title="适合窗口">适配</button><button class="sm image-tool" id="fZoomIn" title="放大" aria-label="放大">+</button><button class="sm image-tool" id="fDownload" title="另存为" aria-label="另存为">⇩</button><button class="sm" id="fEdit" style="display:none">编辑</button><button class="sm" id="fSave" style="display:none">保存</button><button class="sm" id="fCancel" style="display:none">取消</button></div><div id="file-content"></div><div id="file-editor"><textarea id="fEditor"></textarea></div></div>
       </div>
     </div>
@@ -1906,6 +1906,118 @@ const DESK_KEYFRAME_MS=30000;
 // 长轮询：带 since 的请求让被控端在画面没变时最多等这么久，变了立即返回（省掉空轮询的往返与间隔，降延迟）
 const DESK_WAIT_MS=800;
 const DESK_DBG=/[?&]dbg=1(&|$)/.test(location.search);
+// 二进制推流帧解析（36 字节固定大端帧头 + 裸编码 payload），所有尺寸/像素均做有界校验。
+const DESK_BIN_HDR=36,DESK_CODEC_JPEG=1,DESK_CODEC_H264=2,DESK_FLAG_DELTA=1,DESK_FLAG_KEY=2,DESK_FLAG_UNCHANGED=4;
+function deskParseBinaryFrame(u8){
+  if(!u8||u8.byteLength<DESK_BIN_HDR)return{bad:'二进制帧头不完整'};
+  if(u8[0]!==82||u8[1]!==65||u8[2]!==84||u8[3]!==70)return{bad:'二进制帧魔数无效'};
+  if(u8[4]!==1)return{bad:'不支持的二进制帧版本: '+u8[4]};
+  const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
+  const codec=u8[5],flags=u8[6];
+  const displays=deskInt(u8[7],1,DESK_MAX_DISPLAYS,1);
+  const canvas_w=deskInt(dv.getUint16(16,false),0,DESK_MAX_DIM,0);
+  const canvas_h=deskInt(dv.getUint16(18,false),0,DESK_MAX_DIM,0);
+  const x=deskInt(dv.getUint16(20,false),0,DESK_MAX_DIM,0);
+  const y=deskInt(dv.getUint16(22,false),0,DESK_MAX_DIM,0);
+  const w=deskInt(dv.getUint16(24,false),0,DESK_MAX_DIM,0);
+  const h=deskInt(dv.getUint16(26,false),0,DESK_MAX_DIM,0);
+  const screen_width=deskInt(dv.getUint16(28,false),0,DESK_MAX_DIM,0);
+  const screen_height=deskInt(dv.getUint16(30,false),0,DESK_MAX_DIM,0);
+  const proc_ms=dv.getUint16(32,false);
+  if(canvas_w*canvas_h>DESK_MAX_PIXELS||w*h>DESK_MAX_PIXELS)return{bad:'对端返回的画面像素数超过上限，已拒绝显示'};
+  const payload=u8.subarray(DESK_BIN_HDR);
+  if(payload.byteLength>DESK_MAX_B64)return{bad:'对端返回的画面数据过大，已拒绝显示'};
+  return{codec,flags,displays,canvas_w,canvas_h,x,y,w,h,screen_width,screen_height,proc_ms,payload};
+}
+async function deskRunBinaryStream(my,cv,ctx,ac){
+  let restart=false,curCtl=null;
+  const onChange=()=>{restart=true;if(curCtl)curCtl.abort()};
+  const ctrls=['#deskDisp','#deskW','#deskQ','#deskFps'].map(sel=>{const el=$(sel);if(el)el.addEventListener('change',onChange);return el}).filter(Boolean);
+  let lastStat=0;
+  try{
+    while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
+      restart=false;
+      const wSel=+$('#deskW').value||1280,qSel=+$('#deskQ').value||70,fpsSel=+$('#deskFps').value||30;
+      const ctl=new AbortController();curCtl=ctl;
+      const onAc=()=>ctl.abort();
+      ac.signal.addEventListener('abort',onAc,{once:true});
+      let resp;
+      try{
+        resp=await fetch('/api/desktop/stream',{
+          method:'POST',
+          headers:{'Content-Type':'application/json','X-Auth-Token':TOKEN},
+          body:JSON.stringify({display:+$('#deskDisp').value||0,max_width:wSel,quality:qSel,max_fps:fpsSel,delta:true,codecs:['jpeg']}),
+          signal:ctl.signal
+        });
+      }catch(e){
+        ac.signal.removeEventListener('abort',onAc);
+        if(restart&&!ac.signal.aborted)continue;
+        return{fallback:false,error:ac.signal.aborted?null:deskErrText(e)};
+      }
+      if(resp.status===501){ac.signal.removeEventListener('abort',onAc);return{fallback:true}}
+      if(!resp.ok||!resp.body){
+        let em='HTTP '+resp.status;
+        try{const j=await resp.json();if(j&&j.error)em=j.error}catch{}
+        ac.signal.removeEventListener('abort',onAc);
+        return{fallback:false,error:deskErrText(em)};
+      }
+      const reader=resp.body.getReader();
+      let buf=new Uint8Array(0);
+      try{
+        while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
+          const {value,done}=await reader.read();
+          if(done)break;
+          if(value&&value.byteLength){
+            const merged=new Uint8Array(buf.byteLength+value.byteLength);
+            merged.set(buf,0);merged.set(value,buf.byteLength);buf=merged;
+          }
+          while(buf.byteLength>=4){
+            const frameLen=((buf[0]<<24)|(buf[1]<<16)|(buf[2]<<8)|buf[3])>>>0;
+            if(frameLen===0||frameLen>DESK_MAX_B64+DESK_BIN_HDR){return{fallback:false,error:'二进制流帧长度非法'}}
+            if(buf.byteLength<4+frameLen)break;
+            const frameBytes=buf.subarray(4,4+frameLen);
+            buf=buf.subarray(4+frameLen);
+            const f=deskParseBinaryFrame(frameBytes);
+            if(f.bad)return{fallback:false,error:f.bad};
+            deskSyncDisplays(f.displays);
+            if(f.screen_width&&f.screen_height){const chg=f.screen_width!==desk.sw||f.screen_height!==desk.sh;desk.sw=f.screen_width;desk.sh=f.screen_height;if(chg)deskLayout()}
+            desk.frames++;desk.bytes+=frameBytes.byteLength;
+            if(!(f.flags&DESK_FLAG_UNCHANGED)&&f.payload.byteLength>0&&f.codec===DESK_CODEC_JPEG){
+              const blob=new Blob([f.payload],{type:'image/jpeg'});
+              const bmp=await createImageBitmap(blob);
+              if(my!==desk.loopId){bmp.close();break}
+              const cw=f.canvas_w||bmp.width,ch=f.canvas_h||bmp.height;
+              if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;deskLayout()}
+              if(f.flags&DESK_FLAG_DELTA){ctx.drawImage(bmp,f.x,f.y,f.w||bmp.width,f.h||bmp.height)}
+              else{ctx.drawImage(bmp,0,0,cw,ch)}
+              bmp.close();
+              desk.drawn++;
+              if($('#desk-view').dataset.s!=='live')deskState('live','已连接（推流）');
+            }
+            const now=performance.now();
+            if(now-lastStat>=500){
+              lastStat=now;const sec=Math.max(0.05,(now-desk.t0)/1000);
+              const fpsT=(desk.drawn/sec).toFixed(1),bps=desk.bytes/sec;
+              const spT=bps>=1048576?(bps/1048576).toFixed(1):(bps/1024).toFixed(0),spU=bps>=1048576?'MB/s':'KB/s';
+              const sw=desk.sw||0,sh=desk.sh||0;
+              $('#deskStat').innerHTML='<span class="dk-num" style="min-width:4ch">'+fpsT+'</span>fps · <span class="dk-num" style="min-width:4ch">'+spT+'</span>'+spU+' · '+sw+'x'+sh+' · 推流';
+              if(sec>=5){desk.frames=0;desk.drawn=0;desk.bytes=0;desk.t0=now}
+            }
+          }
+        }
+      }catch(e){
+        if(!restart&&!ac.signal.aborted)return{fallback:false,error:deskErrText(e)};
+      }finally{
+        ac.signal.removeEventListener('abort',onAc);
+        try{reader.cancel()}catch{}
+      }
+      if(!restart)break;
+    }
+    return{fallback:false,error:null};
+  }finally{
+    ctrls.forEach(el=>el.removeEventListener('change',onChange));
+  }
+}
 async function deskStart(forceLoading){
   if(desk.running)return;
   if(!connected){deskState('idle','尚未连接对端：请先在顶部输入协助码并点击「连接」');return}
@@ -1913,6 +2025,16 @@ async function deskStart(forceLoading){
   if(forceLoading||$('#desk-view').dataset.s!=='live')deskState('loading','正在获取画面…');
   const cv=$('#deskCv'),ctx=cv.getContext('2d');
   const ac=new AbortController();desk.ac=ac;
+  // 优先尝试二进制服务端推流（零 Base64、无 RTT 轮询上限）；旧版 share 返回 501 时自动无感回落。
+  if(!desk.streamUnsupported&&typeof createImageBitmap==='function'&&window.ReadableStream){
+    const sr=await deskRunBinaryStream(my,cv,ctx,ac);
+    if(sr&&sr.fallback){desk.streamUnsupported=true}
+    else{
+      ac.abort();if(desk.ac===ac)desk.ac=null;
+      if(my===desk.loopId){desk.running=false;if(sr&&sr.error)deskState('error',sr.error);else if(!connected)deskState('idle',dropInfo?'连接已断开：'+dropInfo.text+'。'+dropInfo.hint:'连接已断开，请重新连接对端')}
+      return;
+    }
+  }
   let pollCtl=null; // 在途长轮询请求的独立取消句柄：切换显示器/宽度/画质/帧率时立即中止，不必等它超时
   // ema：网络时延；pema：被控端处理耗时（-1 表示对端没有回传）；have：最近一次绘制的完整帧；still：连续“未变化”次数
   let ema=0,pema=-1,level=0,lastStart=0,inflight=[],fail=null,lastStat=0,still=0;
@@ -2028,6 +2150,7 @@ async function deskStart(forceLoading){
   if(my===desk.loopId){desk.running=false;if(fail)deskState('error',fail);else if(!connected)deskState('idle',dropInfo?'连接已断开：'+dropInfo.text+'。'+dropInfo.hint:'连接已断开，请重新连接对端')}
 }
 function deskAbort(){
+  desk.streamUnsupported=false;
   if(desk.ac){
     desk.ac.abort();desk.ac=null;desk.loopId++;desk.running=false;
     // 离开桌面页后画布上还留着最后一帧；再次打开时若直接当成实时画面显示会误导用户（看起来“秒开”）。
@@ -2063,8 +2186,9 @@ function peerHostIsDarwin(h){
   const sys=f.slice(0,-1),d=x=>String(x||'').toLowerCase()==='darwin';
   return d(sys[sys.length-1])||(sys.length>=2&&d(sys[sys.length-2]));
 }
-const DESK_COMBOS={'ctrl-c':['Control','c'],'ctrl-v':['Control','v'],'alt-tab':['Alt','Tab'],'win':['Meta'],'esc':['Escape']};
+const DESK_COMBOS={'ctrl-c':['Control','c'],'ctrl-v':['Control','v'],'alt-tab':['Alt','Tab'],'win':['Meta'],'esc':['Escape'],'lock':['Meta','l']};
 function deskComboEvents(id,darwin){
+  if(id==='lock'&&darwin)return[{type:'key_down',key:'Control'},{type:'key_down',key:'Meta'},{type:'key_down',key:'q'},{type:'key_up',key:'q'},{type:'key_up',key:'Meta'},{type:'key_up',key:'Control'}];
   const keys=(DESK_COMBOS[id]||[]).slice();
   if(darwin&&keys.length>1&&(keys[0]==='Control'||keys[0]==='Alt'))keys[0]='Meta';
   const ev=[];
@@ -2151,7 +2275,14 @@ async function deskFlush(){
   const full=$('#deskFull');
   if(!view.requestFullscreen)full.style.display='none';
   full.onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else view.requestFullscreen().catch(e=>deskToast('无法进入全屏: '+e))};
-  document.addEventListener('fullscreenchange',()=>{full.lastChild.textContent=document.fullscreenElement===view?'退出全屏':'全屏'});
+  document.addEventListener('fullscreenchange',()=>{
+    const inFs=document.fullscreenElement===view;
+    full.lastChild.textContent=inFs?'退出全屏':'全屏';
+    if(navigator.keyboard){
+      if(inFs&&navigator.keyboard.lock){navigator.keyboard.lock(['AltLeft','AltRight','Tab','MetaLeft','MetaRight','Escape']).catch(()=>{})}
+      else if(!inFs&&navigator.keyboard.unlock){try{navigator.keyboard.unlock()}catch{}}
+    }
+  });
   const ctl=$('#deskCtl');
   const syncCtl=()=>{view.classList.toggle('ro',!ctl.checked);deskKeysSync()};
   ctl.addEventListener('change',syncCtl);syncCtl();

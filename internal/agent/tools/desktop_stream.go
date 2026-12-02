@@ -1,0 +1,475 @@
+package tools
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"sync"
+	"time"
+
+	"github.com/remote-assist/tool/internal/agent"
+)
+
+// 远程桌面二进制推流协议（36 字节固定大端帧头 + 裸编码 payload）。
+// 复用于 JPEG/Delta（M3）与 H.264 Annex-B（M7）。
+const (
+	desktopFrameHeaderSize = 36
+	desktopFrameVersion    = 1
+
+	DesktopCodecJPEG uint8 = 1
+	DesktopCodecH264 uint8 = 2
+
+	DesktopFlagDelta     uint8 = 1 << 0
+	DesktopFlagKeyframe  uint8 = 1 << 1
+	DesktopFlagUnchanged uint8 = 1 << 2
+
+	desktopStreamDefaultFPS    = 30
+	desktopStreamMaxFPS        = 60
+	desktopStreamHeartbeatWait = 1500 * time.Millisecond
+)
+
+var desktopFrameMagic = [4]byte{'R', 'A', 'T', 'F'}
+
+// DesktopFrameHeader 36 字节大端二进制帧头。
+type DesktopFrameHeader struct {
+	Version  uint8
+	Codec    uint8
+	Flags    uint8
+	Displays uint8
+	Seq      uint64
+	CanvasW  uint16
+	CanvasH  uint16
+	X        uint16
+	Y        uint16
+	W        uint16
+	H        uint16
+	ScreenW  uint16
+	ScreenH  uint16
+	ProcMS   uint16
+	Reserved uint16
+}
+
+// EncodeDesktopFrame 将帧头与裸 payload 打包为单条二进制消息。
+func EncodeDesktopFrame(h DesktopFrameHeader, payload []byte) []byte {
+	out := make([]byte, desktopFrameHeaderSize+len(payload))
+	copy(out[0:4], desktopFrameMagic[:])
+	out[4] = h.Version
+	out[5] = h.Codec
+	out[6] = h.Flags
+	out[7] = h.Displays
+	binary.BigEndian.PutUint64(out[8:16], h.Seq)
+	binary.BigEndian.PutUint16(out[16:18], h.CanvasW)
+	binary.BigEndian.PutUint16(out[18:20], h.CanvasH)
+	binary.BigEndian.PutUint16(out[20:22], h.X)
+	binary.BigEndian.PutUint16(out[22:24], h.Y)
+	binary.BigEndian.PutUint16(out[24:26], h.W)
+	binary.BigEndian.PutUint16(out[26:28], h.H)
+	binary.BigEndian.PutUint16(out[28:30], h.ScreenW)
+	binary.BigEndian.PutUint16(out[30:32], h.ScreenH)
+	binary.BigEndian.PutUint16(out[32:34], h.ProcMS)
+	binary.BigEndian.PutUint16(out[34:36], h.Reserved)
+	copy(out[desktopFrameHeaderSize:], payload)
+	return out
+}
+
+// DecodeDesktopFrame 解析二进制桌面帧，校验魔数与版本。
+func DecodeDesktopFrame(pkt []byte) (DesktopFrameHeader, []byte, error) {
+	if len(pkt) < desktopFrameHeaderSize {
+		return DesktopFrameHeader{}, nil, fmt.Errorf("frame too short: %d", len(pkt))
+	}
+	if pkt[0] != desktopFrameMagic[0] || pkt[1] != desktopFrameMagic[1] ||
+		pkt[2] != desktopFrameMagic[2] || pkt[3] != desktopFrameMagic[3] {
+		return DesktopFrameHeader{}, nil, errors.New("invalid desktop frame magic")
+	}
+	if pkt[4] != desktopFrameVersion {
+		return DesktopFrameHeader{}, nil, fmt.Errorf("unsupported desktop frame version: %d", pkt[4])
+	}
+	h := DesktopFrameHeader{
+		Version:  pkt[4],
+		Codec:    pkt[5],
+		Flags:    pkt[6],
+		Displays: pkt[7],
+		Seq:      binary.BigEndian.Uint64(pkt[8:16]),
+		CanvasW:  binary.BigEndian.Uint16(pkt[16:18]),
+		CanvasH:  binary.BigEndian.Uint16(pkt[18:20]),
+		X:        binary.BigEndian.Uint16(pkt[20:22]),
+		Y:        binary.BigEndian.Uint16(pkt[22:24]),
+		W:        binary.BigEndian.Uint16(pkt[24:26]),
+		H:        binary.BigEndian.Uint16(pkt[26:28]),
+		ScreenW:  binary.BigEndian.Uint16(pkt[28:30]),
+		ScreenH:  binary.BigEndian.Uint16(pkt[30:32]),
+		ProcMS:   binary.BigEndian.Uint16(pkt[32:34]),
+		Reserved: binary.BigEndian.Uint16(pkt[34:36]),
+	}
+	return h, pkt[desktopFrameHeaderSize:], nil
+}
+
+func clampU16(v int) uint16 {
+	if v <= 0 {
+		return 0
+	}
+	if v > 0xFFFF {
+		return 0xFFFF
+	}
+	return uint16(v)
+}
+
+func clampU8(v int) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	if v > 0xFF {
+		return 0xFF
+	}
+	return uint8(v)
+}
+
+// DesktopStreamArgs desktop_stream 流式推帧参数。
+type DesktopStreamArgs struct {
+	Display  int      `json:"display,omitempty"`
+	MaxWidth int      `json:"max_width,omitempty"`
+	Quality  int      `json:"quality,omitempty"`
+	MaxFPS   int      `json:"max_fps,omitempty"`
+	Delta    *bool    `json:"delta,omitempty"`
+	Codecs   []string `json:"codecs,omitempty"` // 协商顺序，如 ["h264", "jpeg"]
+}
+
+// DesktopStreamTool 被控端主动二进制推流工具（消除请求-应答 RTT 天花板）。
+type DesktopStreamTool struct {
+	enabled bool
+	ops     *DesktopOps
+}
+
+func NewDesktopStream(enabled bool) *DesktopStreamTool {
+	return &DesktopStreamTool{enabled: enabled}
+}
+
+func (t *DesktopStreamTool) Name() string { return "desktop_stream" }
+
+// desktopLatestMailbox 1 槽最新帧邮箱：网络写慢时丢弃未发出的旧帧，防止延迟雪崩。
+// 若发生丢帧（dropped=true），调用方须重置参考帧状态以便下一帧发全帧。
+type desktopLatestMailbox struct {
+	mu      sync.Mutex
+	pending []byte
+	notify  chan struct{}
+	closed  bool
+}
+
+func newDesktopLatestMailbox() *desktopLatestMailbox {
+	return &desktopLatestMailbox{notify: make(chan struct{}, 1)}
+}
+
+func (m *desktopLatestMailbox) put(pkt []byte) (dropped bool) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return false
+	}
+	dropped = m.pending != nil
+	m.pending = pkt
+	m.mu.Unlock()
+	select {
+	case m.notify <- struct{}{}:
+	default:
+	}
+	return dropped
+}
+
+func (m *desktopLatestMailbox) close() {
+	m.mu.Lock()
+	m.closed = true
+	m.pending = nil
+	m.mu.Unlock()
+	select {
+	case m.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (m *desktopLatestMailbox) take(ctx context.Context) ([]byte, bool) {
+	for {
+		m.mu.Lock()
+		if m.pending != nil {
+			pkt := m.pending
+			m.pending = nil
+			m.mu.Unlock()
+			return pkt, true
+		}
+		if m.closed {
+			m.mu.Unlock()
+			return nil, false
+		}
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-m.notify:
+		}
+	}
+}
+
+func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink agent.StreamSink) (json.RawMessage, error) {
+	if !t.enabled {
+		return nil, ErrDesktopDisabled
+	}
+	if sink == nil {
+		return nil, errors.New("desktop_stream requires stream sink")
+	}
+	ops := t.ops
+	if ops == nil {
+		ops = lazyDesktopOps()
+	}
+	if ops == nil {
+		return nil, ErrDesktopUnsupported
+	}
+	defer touchDesktopIdle()
+
+	var a DesktopStreamArgs
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, fmt.Errorf("invalid args: %w", err)
+		}
+	}
+	if a.Display < 0 {
+		return nil, errors.New("invalid args: display must be >= 0")
+	}
+	if a.MaxWidth == 0 {
+		a.MaxWidth = desktopDefaultMaxWidth
+	}
+	if a.MaxWidth < desktopMinMaxWidth {
+		a.MaxWidth = desktopMinMaxWidth
+	}
+	if a.Quality == 0 {
+		a.Quality = desktopDefaultQuality
+	}
+	if a.Quality < 1 || a.Quality > 100 {
+		return nil, errors.New("invalid args: quality must be 1..100")
+	}
+	if a.MaxFPS <= 0 {
+		a.MaxFPS = desktopStreamDefaultFPS
+	}
+	if a.MaxFPS > desktopStreamMaxFPS {
+		a.MaxFPS = desktopStreamMaxFPS
+	}
+	allowDelta := true
+	if a.Delta != nil {
+		allowDelta = *a.Delta
+	}
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	mb := newDesktopLatestMailbox()
+	sendErrCh := make(chan error, 1)
+	go func() {
+		for {
+			pkt, ok := mb.take(streamCtx)
+			if !ok {
+				sendErrCh <- nil
+				return
+			}
+			if err := sink.Send("desktop", pkt); err != nil {
+				cancelStream()
+				sendErrCh <- err
+				return
+			}
+		}
+	}()
+
+	fc := newFrameCache()
+	defer fc.release()
+	fk := frameKey{a.Display, a.MaxWidth, a.Quality}
+	frameInterval := time.Second / time.Duration(a.MaxFPS)
+
+	var (
+		sentSeq       uint64
+		sentFrames    uint64
+		lastSendAt    time.Time
+		idleRounds    int
+		needFullFrame = true
+	)
+
+	for {
+		if streamCtx.Err() != nil {
+			break
+		}
+		wakeCh := desktopInputSignal()
+		began := time.Now()
+		touchDesktopIdle()
+
+		var (
+			img, prevImg *image.RGBA
+			rect, dirty  image.Rectangle
+			err          error
+		)
+		if ops.CaptureScaledHint != nil {
+			img, rect, prevImg, dirty, err = ops.CaptureScaledHint(a.Display, a.MaxWidth)
+		} else if ops.CaptureHint != nil {
+			img, rect, prevImg, dirty, err = ops.CaptureHint(a.Display)
+		} else {
+			img, rect, err = ops.Capture(a.Display)
+		}
+		if err != nil {
+			mb.close()
+			<-sendErrCh
+			return nil, fmt.Errorf("capture failed: %w", err)
+		}
+		n := 1
+		if ops.Displays != nil {
+			if c, e := ops.Displays(); e == nil && c > 0 {
+				n = c
+			}
+		}
+
+		grid := fc.gridFor(fk, img, prevImg, dirty)
+		since := sentSeq
+		if needFullFrame {
+			since = 0
+		}
+		seq, same, reg, canDelta := fc.checkDelta(fk, grid, img, since)
+
+		if same && !needFullFrame {
+			// 画面静止：周期性发 36 字节心跳保活，否则等待下个周期或输入唤醒
+			if !lastSendAt.IsZero() && time.Since(lastSendAt) >= desktopStreamHeartbeatWait {
+				hb := EncodeDesktopFrame(DesktopFrameHeader{
+					Version:  desktopFrameVersion,
+					Codec:    DesktopCodecJPEG,
+					Flags:    DesktopFlagUnchanged,
+					Displays: clampU8(n),
+					Seq:      seq,
+					ScreenW:  clampU16(rect.Dx()),
+					ScreenH:  clampU16(rect.Dy()),
+					ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+				}, nil)
+				mb.put(hb)
+				lastSendAt = time.Now()
+			}
+			poll := frameInterval
+			if ops.CaptureHint == nil && ops.CaptureScaledHint == nil {
+				backoff := desktopWaitPollNoHint * time.Duration(idleRounds+1)
+				if backoff > desktopWaitPollIdleMax {
+					backoff = desktopWaitPollIdleMax
+				}
+				if backoff > poll {
+					poll = backoff
+				}
+			} else if idleRounds >= 5 && poll < 50*time.Millisecond {
+				poll = 50 * time.Millisecond
+			}
+			idleRounds++
+			timer := time.NewTimer(poll)
+			select {
+			case <-streamCtx.Done():
+				timer.Stop()
+			case <-wakeCh:
+				timer.Stop()
+				idleRounds = 0
+			case <-timer.C:
+			}
+			continue
+		}
+
+		idleRounds = 0
+		var (
+			hdr  DesktopFrameHeader
+			data []byte
+		)
+		sw, sh := img.Bounds().Dx(), img.Bounds().Dy()
+		dw, dh := sw, sh
+		if sw > a.MaxWidth {
+			dw = a.MaxWidth
+			dh = sh * dw / sw
+			if dh < 1 {
+				dh = 1
+			}
+		}
+		sentDelta := false
+		if allowDelta && !needFullFrame && canDelta && !reg.Empty() {
+			if dr := srcRectToDst(reg, sw, sh, dw, dh); !dr.Empty() && deltaWorth(dr, dw, dh) {
+				part := scaleRect(img, dw, dh, dr)
+				data, err = encodeJPEGCapped(part, a.Quality, desktopMaxJPEGBytes)
+				if err != nil {
+					mb.close()
+					<-sendErrCh
+					return nil, err
+				}
+				hdr = DesktopFrameHeader{
+					Version:  desktopFrameVersion,
+					Codec:    DesktopCodecJPEG,
+					Flags:    DesktopFlagDelta,
+					Displays: clampU8(n),
+					Seq:      seq,
+					CanvasW:  clampU16(dw),
+					CanvasH:  clampU16(dh),
+					X:        clampU16(dr.Min.X),
+					Y:        clampU16(dr.Min.Y),
+					W:        clampU16(dr.Dx()),
+					H:        clampU16(dr.Dy()),
+					ScreenW:  clampU16(rect.Dx()),
+					ScreenH:  clampU16(rect.Dy()),
+					ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+				}
+				sentDelta = true
+			}
+		}
+		if !sentDelta {
+			out := scaleToWidth(img, a.MaxWidth)
+			data, err = encodeJPEGCapped(out, a.Quality, desktopMaxJPEGBytes)
+			if err != nil {
+				mb.close()
+				<-sendErrCh
+				return nil, err
+			}
+			ow, oh := out.Bounds().Dx(), out.Bounds().Dy()
+			hdr = DesktopFrameHeader{
+				Version:  desktopFrameVersion,
+				Codec:    DesktopCodecJPEG,
+				Flags:    DesktopFlagKeyframe,
+				Displays: clampU8(n),
+				Seq:      seq,
+				CanvasW:  clampU16(ow),
+				CanvasH:  clampU16(oh),
+				X:        0,
+				Y:        0,
+				W:        clampU16(ow),
+				H:        clampU16(oh),
+				ScreenW:  clampU16(rect.Dx()),
+				ScreenH:  clampU16(rect.Dy()),
+				ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+			}
+		}
+
+		pkt := EncodeDesktopFrame(hdr, data)
+		dropped := mb.put(pkt)
+		if dropped {
+			// 发生积压丢帧：下一帧必须发全帧，防止接收端缺少中间 delta 依赖而花屏。
+			needFullFrame = true
+		} else {
+			needFullFrame = false
+		}
+		sentSeq = seq
+		sentFrames++
+		lastSendAt = time.Now()
+
+		if rem := frameInterval - time.Since(began); rem > 0 {
+			timer := time.NewTimer(rem)
+			select {
+			case <-streamCtx.Done():
+				timer.Stop()
+			case <-wakeCh:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+	}
+
+	mb.close()
+	sendErr := <-sendErrCh
+	if sendErr != nil && ctx.Err() == nil {
+		return nil, sendErr
+	}
+	return json.Marshal(map[string]any{"frames": sentFrames})
+}
