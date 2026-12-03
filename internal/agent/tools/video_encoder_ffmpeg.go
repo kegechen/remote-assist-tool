@@ -525,15 +525,21 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 	}
 	// FFmpeg rawvideo(1) + fMP4 muxer(1) 管线共有 2 帧启动缓冲：
 	// 首帧多喂 2 次同帧以立即灌满管线并吐出 moov + 首帧 mdat，此后每写 1 帧立刻 1:1 吐出 1 帧。
+	firstFrame := false
 	if !e.primed {
 		e.primed = true
+		firstFrame = true
 		for i := 0; i < 2; i++ {
 			if err := e.writeRGBA(rgba); err != nil {
 				return nil, false, err
 			}
 		}
 	}
-	timer := time.NewTimer(1500 * time.Millisecond)
+	timeout := 1500 * time.Millisecond
+	if firstFrame {
+		timeout = 3500 * time.Millisecond
+	}
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case frame, ok := <-e.frameCh:

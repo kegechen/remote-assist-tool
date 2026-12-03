@@ -261,8 +261,9 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 #desk-box:fullscreen{background:#000}
 #desk-box:fullscreen #desk-view{padding:0;background:#000}
 #desk-box:fullscreen #deskCv{border-radius:0;box-shadow:none}
-#desk-box:fullscreen #desk-bar{position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:40;max-width:96vw;border:1px solid rgba(255,255,255,.14);border-top:0;border-radius:0 0 12px 12px;background:rgba(24,26,32,.92);backdrop-filter:blur(8px);box-shadow:0 8px 28px rgba(0,0,0,.55);transition:transform .2s ease}
+#desk-box:fullscreen #desk-bar{--text:#e8edf5;--muted:#a4b0c2;--dim:#8490a3;--fill:rgba(255,255,255,.09);--fill-hover:rgba(255,255,255,.16);--field:rgba(0,0,0,.35);--line:rgba(255,255,255,.14);--line-hi:rgba(255,255,255,.24);position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:40;max-width:96vw;padding:6px 12px;gap:6px 10px;border:1px solid rgba(255,255,255,.16);border-top:0;border-radius:0 0 12px 12px;background:rgba(22,24,30,.92);color:var(--text);backdrop-filter:blur(8px);box-shadow:0 8px 28px rgba(0,0,0,.55);transition:transform .2s ease}
 #desk-box:fullscreen #desk-bar.fs-hide{transform:translate(-50%,-100%)}
+#desk-box:fullscreen #desk-bar.fs-hide::after{content:"";position:absolute;left:50%;bottom:-6px;transform:translateX(-50%);width:52px;height:4px;border-radius:2px;background:rgba(255,255,255,.35)}
 #desk-view.dragover::after{content:"松开鼠标上传文件到远端桌面";position:absolute;inset:12px;z-index:35;display:flex;align-items:center;justify-content:center;border:3px dashed var(--accent);border-radius:12px;background:rgba(20,50,95,.72);color:#fff;font-size:20px;font-weight:600;pointer-events:none}
 .dk-num{display:inline-block;text-align:right;font-variant-numeric:tabular-nums}
 .dk-pill{font-variant-numeric:tabular-nums;display:inline-flex;align-items:center;gap:7px;height:26px;padding:0 12px;border-radius:13px;background:var(--fill);border:1px solid var(--line);color:var(--muted);font-size:12px;white-space:nowrap;cursor:default}
@@ -2152,7 +2153,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     if(v>0)return v;
     const dpr=Math.max(1,window.devicePixelRatio||1);
     const view=$('#desk-view');
-    const cssW=document.fullscreenElement?(window.screen&&window.screen.width||window.innerWidth||1920):Math.max(view&&view.clientWidth||0,window.innerWidth||1280);
+    const cssW=document.fullscreenElement?(window.screen&&window.screen.width||window.innerWidth||1920):Math.max(view&&view.clientWidth||0,1280);
     const phys=Math.round(cssW*dpr);
     return Math.min(3840,Math.max(1280,Math.ceil(phys/16)*16));
   }
@@ -2163,7 +2164,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   try{
     while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
       restart=false;closeVdec();
-      const wSel=deskTargetWidth(),qSel=+$('#deskQ').value||82,fpsSel=+$('#deskFps').value||30;
+      const wSel=deskTargetWidth(),qSel=+$('#deskQ').value||85,fpsSel=+$('#deskFps').value||30;
       const codecs=await deskDetectVideoCodecs(badCodecs);
       const ctl=new AbortController();curCtl=ctl;
       const onAc=()=>ctl.abort();
@@ -2299,7 +2300,7 @@ async function deskStart(forceLoading){
   if(!connected){deskState('idle','尚未连接对端：请先在顶部输入协助码并点击「连接」');return}
   desk.running=true;const my=++desk.loopId;desk.frames=0;desk.drawn=0;desk.bytes=0;desk.t0=performance.now();
   if(forceLoading||$('#desk-view').dataset.s!=='live')deskState('loading','正在获取画面…');
-  const cv=$('#deskCv'),ctx=cv.getContext('2d');
+  const cv=$('#deskCv'),ctx=cv.getContext('2d',{alpha:false,desynchronized:true})||cv.getContext('2d');
   const ac=new AbortController();desk.ac=ac;
   // 优先尝试二进制服务端推流（零 Base64、无 RTT 轮询上限）；旧版 share 返回 501 时自动无感回落。
   if(!desk.streamUnsupported&&typeof createImageBitmap==='function'&&window.ReadableStream){
@@ -2581,7 +2582,8 @@ async function deskFlush(){
     const dir=await resolveDeskUploadDir();
     const CH=512*1024;
     for(const file of fileList){
-      const remotePath=joinRemote(dir,file.name);
+      const safeName=String(file.name||'upload.bin').replace(/[\\\/]+/g,'_');
+      const remotePath=joinRemote(dir,safeName);
       deskToast('上传中: '+file.name+' (0%)');
       const bytes=new Uint8Array(await file.arrayBuffer());
       let ok=true,errMsg='';
