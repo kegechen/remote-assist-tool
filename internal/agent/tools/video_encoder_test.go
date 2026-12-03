@@ -127,3 +127,54 @@ func TestVideoResolutionLadderHysteresis(t *testing.T) {
 		t.Fatalf("stepUp 不应超过用户上限 1920: %+v", l.current())
 	}
 }
+
+func TestHEVCAnnexBNALUtils(t *testing.T) {
+	// HEVC NAL header: (nalType << 1)
+	// VPS=32 (0x40), SPS=33 (0x42), PPS=34 (0x44), IDR_W_RADL=19 (0x26), TRAIL_R=1 (0x02)
+	vps := []byte{0x40, 0x01, 0x0C, 0x01}
+	sps := []byte{0x42, 0x01, 0x01, 0x01}
+	pps := []byte{0x44, 0x01, 0xC1, 0x72}
+	idr := []byte{0x26, 0x01, 0xAF, 0x08}
+	pfr := []byte{0x02, 0x01, 0xD0, 0x11}
+
+	stream := make([]byte, 0, 64)
+	stream = append(stream, 0, 0, 0, 1)
+	stream = append(stream, vps...)
+	stream = append(stream, 0, 0, 0, 1)
+	stream = append(stream, sps...)
+	stream = append(stream, 0, 0, 1)
+	stream = append(stream, pps...)
+	stream = append(stream, 0, 0, 0, 1)
+	stream = append(stream, idr...)
+
+	if !hevcHasIDR(stream) {
+		t.Fatal("应识别出 HEVC IDR 帧")
+	}
+	gotVPS, gotSPS, gotPPS := extractHEVCParamSets(stream)
+	if !bytes.Equal(gotVPS, vps) || !bytes.Equal(gotSPS, sps) || !bytes.Equal(gotPPS, pps) {
+		t.Fatalf("HEVC VPS/SPS/PPS 提取不匹配: vps=%x sps=%x pps=%x", gotVPS, gotSPS, gotPPS)
+	}
+	idrOnly := append([]byte{0, 0, 0, 1}, idr...)
+	fixed := ensureHEVCParamSetsBeforeIDR(idrOnly, vps, sps, pps)
+	fVPS, fSPS, fPPS := extractHEVCParamSets(fixed)
+	if !bytes.Equal(fVPS, vps) || !bytes.Equal(fSPS, sps) || !bytes.Equal(fPPS, pps) || !hevcHasIDR(fixed) {
+		t.Fatalf("补齐后应包含 VPS+SPS+PPS+IDR: %x", fixed)
+	}
+	pOnly := append([]byte{0, 0, 0, 1}, pfr...)
+	if hevcHasIDR(pOnly) {
+		t.Fatal("HEVC 非关键帧不应误判为 IDR")
+	}
+}
+
+func TestSelectVideoCodecNameH265AndH264(t *testing.T) {
+	avail := map[string]bool{"hevc_mf": true, "libx265": true, "h264_mf": true, "libx264": true}
+	if got := selectVideoCodecName("h265", "libx265", avail); got != "libx265" {
+		t.Fatalf("h265 显式覆盖失败: %s", got)
+	}
+	if got := selectVideoCodecName("h265", "", avail); got == "" {
+		t.Fatal("h265 自动选择不应为空")
+	}
+	if got := selectVideoCodecName("h265", "off", avail); got != "" {
+		t.Fatalf("off 应禁用编码器: %s", got)
+	}
+}

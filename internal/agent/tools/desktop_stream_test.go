@@ -223,3 +223,39 @@ func TestDesktopStreamH264AndFallbackToJPEG(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopStreamNegotiatesH265First(t *testing.T) {
+	var frame atomic.Pointer[image.RGBA]
+	frame.Store(image.NewRGBA(image.Rect(0, 0, 128, 96)))
+
+	var picked string
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     waitOps(&frame),
+		videoEncoderFactory: func(codec string, _, _, _, _ int) (VideoEncoder, error) {
+			picked = codec
+			return &fakeH264Enc{}, nil
+		},
+	}
+	sink := newMemStreamSink()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		_, _ = tool.Run(ctx, json.RawMessage(`{"max_fps":30,"codecs":["h265","h264","jpeg"]}`), sink)
+	}()
+
+	select {
+	case pkt := <-sink.ch:
+		h, payload, err := DecodeDesktopFrame(pkt)
+		if err != nil {
+			t.Fatalf("解码 H.265 帧失败: %v", err)
+		}
+		if picked != "h265" || h.Codec != DesktopCodecH265 || len(payload) == 0 {
+			t.Fatalf("应优先协商 H.265: picked=%q hdr=%+v", picked, h)
+		}
+		cancel()
+	case <-time.After(time.Second):
+		t.Fatal("等待 H.265 首帧超时")
+	}
+}

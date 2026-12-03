@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,13 +15,14 @@ import (
 )
 
 // 远程桌面二进制推流协议（36 字节固定大端帧头 + 裸编码 payload）。
-// 复用于 JPEG/Delta（M3）与 H.264 Annex-B（M7）。
+// 复用于 JPEG/Delta（M3）、H.264 Annex-B（M7）与 H.265/HEVC Annex-B（M8）。
 const (
 	desktopFrameHeaderSize = 36
 	desktopFrameVersion    = 1
 
 	DesktopCodecJPEG uint8 = 1
 	DesktopCodecH264 uint8 = 2
+	DesktopCodecH265 uint8 = 3
 
 	DesktopFlagDelta     uint8 = 1 << 0
 	DesktopFlagKeyframe  uint8 = 1 << 1
@@ -139,9 +141,10 @@ type DesktopStreamArgs struct {
 
 // DesktopStreamTool 被控端主动二进制推流工具（消除请求-应答 RTT 天花板）。
 type DesktopStreamTool struct {
-	enabled        bool
-	ops            *DesktopOps
-	encoderFactory func(w, h, bitrateBps, fps int) (VideoEncoder, error)
+	enabled             bool
+	ops                 *DesktopOps
+	encoderFactory      func(w, h, bitrateBps, fps int) (VideoEncoder, error)
+	videoEncoderFactory func(codec string, w, h, bitrateBps, fps int) (VideoEncoder, error)
 }
 
 func NewDesktopStream(enabled bool) *DesktopStreamTool {
@@ -285,23 +288,42 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	fk := frameKey{a.Display, a.MaxWidth, a.Quality}
 	frameInterval := time.Second / time.Duration(a.MaxFPS)
 
-	wantH264 := false
+	// 按客户端声明顺序筛选视频编码候选（例如 ["h265", "h264", "jpeg"]）
+	var videoPrefs []string
 	for _, c := range a.Codecs {
-		if c == "h264" || c == "H264" {
-			wantH264 = true
-			break
+		lc := strings.ToLower(strings.TrimSpace(c))
+		if lc == "hevc" {
+			lc = "h265"
+		}
+		if lc == "h265" || lc == "h264" {
+			dup := false
+			for _, ex := range videoPrefs {
+				if ex == lc {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				videoPrefs = append(videoPrefs, lc)
+			}
 		}
 	}
-	encFactory := t.encoderFactory
-	if encFactory == nil {
-		encFactory = newSystemH264Encoder
+	makeEncoder := func(codec string, w, h, bitrateBps, fps int) (VideoEncoder, error) {
+		if t.videoEncoderFactory != nil {
+			return t.videoEncoderFactory(codec, w, h, bitrateBps, fps)
+		}
+		if t.encoderFactory != nil && codec == "h264" {
+			return t.encoderFactory(w, h, bitrateBps, fps)
+		}
+		return newSystemVideoEncoder(codec, w, h, bitrateBps, fps)
 	}
 	ladder := newVideoLadder(a.MaxWidth)
 	cb := newEncoderCircuitBreaker(3, 120, 45*time.Millisecond)
 	var (
-		venc         VideoEncoder
-		vencW, vencH int
-		h264Disabled = !wantH264
+		venc          VideoEncoder
+		vencCodec     uint8
+		vencW, vencH  int
+		videoDisabled = len(videoPrefs) == 0
 	)
 	defer func() {
 		if venc != nil {
@@ -412,9 +434,9 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			}
 		}
 
-		// 若客户端协商了 H.264 且尚未熔断，优先尝试 H.264 编码；失败或熔断则在同帧无缝切回 JPEG。
-		sentH264 := false
-		if !h264Disabled && !cb.tripped() {
+		// 若客户端协商了 H.265/H.264 且尚未熔断，按偏好顺序尝试视频编码；失败或熔断则在同帧无缝切回 JPEG。
+		sentVideo := false
+		if !videoDisabled && !cb.tripped() {
 			scaled := scaleToWidth(img, a.MaxWidth)
 			ew, eh := scaled.Bounds().Dx()&^1, scaled.Bounds().Dy()&^1
 			if ew >= 16 && eh >= 16 {
@@ -422,21 +444,31 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					scaled = scaled.SubImage(image.Rect(0, 0, ew, eh)).(*image.RGBA)
 				}
 				if venc == nil {
-					if e, err := encFactory(ew, eh, ladder.current().BitrateBps, a.MaxFPS); err == nil {
-						venc, vencW, vencH = e, ew, eh
-					} else {
-						h264Disabled = true
+					for _, pref := range videoPrefs {
+						e, err := makeEncoder(pref, ew, eh, ladder.current().BitrateBps, a.MaxFPS)
+						if err == nil {
+							venc, vencW, vencH = e, ew, eh
+							if pref == "h265" {
+								vencCodec = DesktopCodecH265
+							} else {
+								vencCodec = DesktopCodecH264
+							}
+							break
+						}
+					}
+					if venc == nil {
+						videoDisabled = true
 					}
 				} else if vencW != ew || vencH != eh {
 					if err := venc.Reconfigure(ew, eh, ladder.current().BitrateBps, a.MaxFPS); err != nil {
 						venc.Close()
 						venc = nil
-						h264Disabled = true
+						videoDisabled = true
 					} else {
 						vencW, vencH = ew, eh
 					}
 				}
-				if venc != nil && !h264Disabled {
+				if venc != nil && !videoDisabled {
 					encT0 := time.Now()
 					nal, isKey, encErr := venc.Encode(scaled, needFullFrame)
 					if encErr != nil || len(nal) == 0 {
@@ -444,14 +476,14 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 						// 本帧编码失败立即关闭并回落 JPEG，保证流内无缝衔接不卡顿
 						venc.Close()
 						venc = nil
-						h264Disabled = true
+						videoDisabled = true
 						needFullFrame = true
 					} else {
 						cb.recordSuccess(time.Since(encT0))
 						if cb.tripped() {
 							venc.Close()
 							venc = nil
-							h264Disabled = true
+							videoDisabled = true
 							needFullFrame = true
 						} else {
 							var fl uint8
@@ -460,7 +492,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 							}
 							hdr = DesktopFrameHeader{
 								Version:  desktopFrameVersion,
-								Codec:    DesktopCodecH264,
+								Codec:    vencCodec,
 								Flags:    fl,
 								Displays: clampU8(n),
 								Seq:      seq,
@@ -475,7 +507,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 								ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
 							}
 							data = nal
-							sentH264 = true
+							sentVideo = true
 						}
 					}
 				}
@@ -483,7 +515,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		}
 
 		sentDelta := false
-		if !sentH264 && allowDelta && !needFullFrame && canDelta && !reg.Empty() {
+		if !sentVideo && allowDelta && !needFullFrame && canDelta && !reg.Empty() {
 			if dr := srcRectToDst(reg, sw, sh, dw, dh); !dr.Empty() && deltaWorth(dr, dw, dh) {
 				part := scaleRect(img, dw, dh, dr)
 				data, err = encodeJPEGCapped(part, a.Quality, desktopMaxJPEGBytes)
@@ -511,7 +543,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				sentDelta = true
 			}
 		}
-		if !sentH264 && !sentDelta {
+		if !sentVideo && !sentDelta {
 			out := scaleToWidth(img, a.MaxWidth)
 			data, err = encodeJPEGCapped(out, a.Quality, desktopMaxJPEGBytes)
 			if err != nil {

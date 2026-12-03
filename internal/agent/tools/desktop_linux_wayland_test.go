@@ -113,3 +113,15 @@ func TestChooseLinuxBackendKind(t *testing.T) {
 		t.Fatalf("x11 会话应选 x11: %s", got)
 	}
 }
+
+func TestPickWaylandSocketName(t *testing.T) {
+	if got := pickWaylandSocketName("wayland-1", []string{"wayland-0", "treeland.socket"}); got != "wayland-1" {
+		t.Fatalf("显式 WAYLAND_DISPLAY 应优先: %s", got)
+	}
+	if got := pickWaylandSocketName("", []string{"bus", "treeland.socket", "pulse"}); got != "treeland.socket" {
+		t.Fatalf("应自动发现 treeland.socket: %s", got)
+	}
+	if got := pickWaylandSocketName("", []string{"bus", "wayland-0", "treeland.socket"}); got != "wayland-0" {
+		t.Fatalf("同时存在时应优先标准 wayland-0: %s", got)
+	}
+}

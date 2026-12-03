@@ -47,7 +47,15 @@ func waylandSocketPath() string {
 	}
 	disp := os.Getenv("WAYLAND_DISPLAY")
 	if disp == "" {
-		disp = "wayland-0"
+		var names []string
+		if des, err := os.ReadDir(dir); err == nil {
+			for _, de := range des {
+				if fi, err := de.Info(); err == nil && fi.Mode()&os.ModeSocket != 0 {
+					names = append(names, de.Name())
+				}
+			}
+		}
+		disp = pickWaylandSocketName("", names)
 	}
 	if filepath.IsAbs(disp) {
 		return disp

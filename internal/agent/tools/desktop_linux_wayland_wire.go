@@ -159,6 +159,36 @@ func chooseLinuxBackendKind(override, sessionType, displayEnv string, waylandSoc
 	return "x11"
 }
 
+// pickWaylandSocketName 从 WAYLAND_DISPLAY 或 XDG_RUNTIME_DIR 目录项中挑选最合适的 Wayland socket。
+func pickWaylandSocketName(envDisplay string, entries []string) string {
+	if s := strings.TrimSpace(envDisplay); s != "" {
+		return s
+	}
+	// 1. 优先标准 wayland-0，其次任意 wayland-*（排除 .lock）
+	var fallbackWL, treeland string
+	for _, name := range entries {
+		if strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		if name == "wayland-0" {
+			return name
+		}
+		if strings.HasPrefix(name, "wayland-") && fallbackWL == "" {
+			fallbackWL = name
+		}
+		if name == "treeland.socket" {
+			treeland = name
+		}
+	}
+	if fallbackWL != "" {
+		return fallbackWL
+	}
+	if treeland != "" {
+		return treeland
+	}
+	return "wayland-0"
+}
+
 // evdevKeyTable 映射浏览器 KeyboardEvent.key 到 Linux input-event-codes.h 标准 KEY_* 码值。
 var evdevKeyTable = map[string]uint16{
 	"Escape": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,

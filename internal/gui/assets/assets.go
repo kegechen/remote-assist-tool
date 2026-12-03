@@ -1907,7 +1907,7 @@ const DESK_KEYFRAME_MS=30000;
 const DESK_WAIT_MS=800;
 const DESK_DBG=/[?&]dbg=1(&|$)/.test(location.search);
 // 二进制推流帧解析（36 字节固定大端帧头 + 裸编码 payload），所有尺寸/像素均做有界校验。
-const DESK_BIN_HDR=36,DESK_CODEC_JPEG=1,DESK_CODEC_H264=2,DESK_FLAG_DELTA=1,DESK_FLAG_KEY=2,DESK_FLAG_UNCHANGED=4;
+const DESK_BIN_HDR=36,DESK_CODEC_JPEG=1,DESK_CODEC_H264=2,DESK_CODEC_H265=3,DESK_FLAG_DELTA=1,DESK_FLAG_KEY=2,DESK_FLAG_UNCHANGED=4;
 function deskParseBinaryFrame(u8){
   if(!u8||u8.byteLength<DESK_BIN_HDR)return{bad:'二进制帧头不完整'};
   if(u8[0]!==82||u8[1]!==65||u8[2]!==84||u8[3]!==70)return{bad:'二进制帧魔数无效'};
@@ -1929,12 +1929,129 @@ function deskParseBinaryFrame(u8){
   if(payload.byteLength>DESK_MAX_B64)return{bad:'对端返回的画面数据过大，已拒绝显示'};
   return{codec,flags,displays,canvas_w,canvas_h,x,y,w,h,screen_width,screen_height,proc_ms,payload};
 }
-// 录屏控制：H.264 模式下直接收集裸 Annex-B 码流（零重编码）；JPEG 模式下通过 MediaRecorder 导出 WebM。
-const deskRec={active:false,mode:'',chunks:[],gotKey:false,mr:null};
+// 轻量纯 JS fMP4 muxer：将 H.264/H.265 Annex-B 帧零重编码封装为标准 ISO-BMFF (.mp4)。
+function deskSplitAnnexB(u8){
+  const out=[],n=u8.length;
+  const find=from=>{
+    for(let i=from;i+2<n;i++){
+      if(u8[i]===0&&u8[i+1]===0){
+        if(u8[i+2]===1)return[i,3];
+        if(i+3<n&&u8[i+2]===0&&u8[i+3]===1)return[i,4];
+      }
+    }
+    return[-1,0];
+  };
+  let [pos,sc]=find(0);
+  while(pos>=0){
+    const s=pos+sc,[np,nsc]=find(s),e=np>=0?np:n;
+    if(s<e)out.push(u8.subarray(s,e));
+    pos=np;sc=nsc;
+  }
+  return out;
+}
+function deskMP4Concat(arrs){
+  let total=0;for(const a of arrs)total+=a.length;
+  const out=new Uint8Array(total);let off=0;
+  for(const a of arrs){out.set(a,off);off+=a.length}
+  return out;
+}
+function deskMP4Box(type,...parts){
+  const body=deskMP4Concat(parts),b=new Uint8Array(8+body.length),dv=new DataView(b.buffer);
+  dv.setUint32(0,b.length,false);
+  for(let i=0;i<4;i++)b[4+i]=type.charCodeAt(i);
+  b.set(body,8);
+  return b;
+}
+function deskMP4FullBox(type,ver,flags,...parts){
+  const h=new Uint8Array(4);h[0]=ver&0xff;h[1]=(flags>>16)&0xff;h[2]=(flags>>8)&0xff;h[3]=flags&0xff;
+  return deskMP4Box(type,h,...parts);
+}
+function deskMP4U32(v){const b=new Uint8Array(4);new DataView(b.buffer).setUint32(0,v>>>0,false);return b}
+function deskMP4U16(v){const b=new Uint8Array(2);new DataView(b.buffer).setUint16(0,v&0xffff,false);return b}
+function deskBuildFMP4(codec,frames,w,h){
+  if(!frames||!frames.length)return null;
+  const isHEVC=codec==='h265';
+  let vps=null,sps=null,pps=null;
+  const samples=[];
+  for(const fr of frames){
+    const nals=deskSplitAnnexB(fr.data),kept=[];
+    for(const nal of nals){
+      if(!nal.length)continue;
+      if(isHEVC){
+        const t=(nal[0]>>1)&0x3f;
+        if(t===32){if(!vps)vps=nal;continue}
+        if(t===33){if(!sps)sps=nal;continue}
+        if(t===34){if(!pps)pps=nal;continue}
+        if(t===35)continue; // AUD
+      }else{
+        const t=nal[0]&0x1f;
+        if(t===7){if(!sps)sps=nal;continue}
+        if(t===8){if(!pps)pps=nal;continue}
+        if(t===9)continue; // AUD
+      }
+      kept.push(deskMP4U32(nal.length),nal);
+    }
+    if(kept.length)samples.push({buf:deskMP4Concat(kept),key:!!fr.key,dur:Math.max(1,fr.dur|0)});
+  }
+  if(!samples.length||!sps||!pps||(isHEVC&&!vps))return null;
+  const ts=90000;
+  let cfgBox;
+  if(isHEVC){
+    const hdr=new Uint8Array(23);
+    hdr[0]=1;hdr[1]=1;hdr[12]=93;hdr[13]=0xf0;hdr[15]=0xfc;hdr[16]=0xfd;hdr[17]=0xf8;hdr[18]=0xf8;hdr[21]=0x0f;hdr[22]=3;
+    const mkArr=(nt,n)=>deskMP4Concat([new Uint8Array([0x80|nt,0,1]),deskMP4U16(n.length),n]);
+    cfgBox=deskMP4Box('hvcC',hdr,mkArr(32,vps),mkArr(33,sps),mkArr(34,pps));
+  }else{
+    cfgBox=deskMP4Box('avcC',new Uint8Array([1,sps[1]||0x42,sps[2]||0xe0,sps[3]||0x1f,0xff,0xe1]),deskMP4U16(sps.length),sps,new Uint8Array([1]),deskMP4U16(pps.length),pps);
+  }
+  const vEntryHead=new Uint8Array(78),vdv=new DataView(vEntryHead.buffer);
+  vdv.setUint16(6,1,false);vdv.setUint16(24,w||1280,false);vdv.setUint16(26,h||720,false);
+  vdv.setUint32(28,0x00480000,false);vdv.setUint32(32,0x00480000,false);vdv.setUint16(40,1,false);vdv.setUint16(74,24,false);vdv.setUint16(76,0xffff,false);
+  const sampleEntry=deskMP4Box(isHEVC?'hvc1':'avc1',vEntryHead,cfgBox);
+  const stsd=deskMP4FullBox('stsd',0,0,deskMP4U32(1),sampleEntry);
+  const emptyTbl=t=>deskMP4FullBox(t,0,0,deskMP4U32(0));
+  const stsz=deskMP4FullBox('stsz',0,0,deskMP4U32(0),deskMP4U32(0));
+  const stbl=deskMP4Box('stbl',stsd,emptyTbl('stts'),emptyTbl('stsc'),stsz,emptyTbl('stco'));
+  const dref=deskMP4FullBox('dref',0,0,deskMP4U32(1),deskMP4FullBox('url ',0,1));
+  const minf=deskMP4Box('minf',deskMP4FullBox('vmhd',0,1,new Uint8Array(8)),deskMP4Box('dinf',dref),stbl);
+  const mdhd=deskMP4FullBox('mdhd',0,0,deskMP4U32(0),deskMP4U32(0),deskMP4U32(ts),deskMP4U32(0),deskMP4U16(0x55c4),deskMP4U16(0));
+  const hdlr=deskMP4FullBox('hdlr',0,0,deskMP4U32(0),new Uint8Array([118,105,100,101]),new Uint8Array(12),new Uint8Array([86,105,100,101,111,0]));
+  const mdia=deskMP4Box('mdia',mdhd,hdlr,minf);
+  const tkhdB=new Uint8Array(80),tdv=new DataView(tkhdB.buffer);
+  tdv.setUint32(8,1,false);tdv.setUint32(36,0x00010000,false);tdv.setUint32(52,0x00010000,false);tdv.setUint32(68,0x40000000,false);
+  tdv.setUint32(72,(w||1280)<<16,false);tdv.setUint32(76,(h||720)<<16,false);
+  const trak=deskMP4Box('trak',deskMP4FullBox('tkhd',0,3,tkhdB),mdia);
+  const mvhdB=new Uint8Array(96),mdv=new DataView(mvhdB.buffer);
+  mdv.setUint32(8,ts,false);mdv.setUint32(16,0x00010000,false);mdv.setUint16(20,0x0100,false);
+  mdv.setUint32(32,0x00010000,false);mdv.setUint32(48,0x00010000,false);mdv.setUint32(64,0x40000000,false);mdv.setUint32(92,2,false);
+  const trex=deskMP4FullBox('trex',0,0,deskMP4U32(1),deskMP4U32(1),deskMP4U32(3000),deskMP4U32(0),deskMP4U32(0));
+  const moov=deskMP4Box('moov',deskMP4FullBox('mvhd',0,0,mvhdB),trak,deskMP4Box('mvex',trex));
+  const ftyp=deskMP4Box('ftyp',new Uint8Array([105,115,111,109,0,0,2,0,105,115,111,109,105,115,111,50,isHEVC?104:97,118,99,49,109,112,52,49]));
+  // 单 fragment (moof + mdat)
+  const trunEntries=new Uint8Array(samples.length*12),trdv=new DataView(trunEntries.buffer);
+  const mdatParts=[];
+  for(let i=0;i<samples.length;i++){
+    trdv.setUint32(i*12,samples[i].dur,false);
+    trdv.setUint32(i*12+4,samples[i].buf.length,false);
+    trdv.setUint32(i*12+8,samples[i].key?0x02000000:0x01010000,false);
+    mdatParts.push(samples[i].buf);
+  }
+  const mfhd=deskMP4FullBox('mfhd',0,0,deskMP4U32(1));
+  const tfhd=deskMP4FullBox('tfhd',0,0x020000,deskMP4U32(1));
+  const tfdt=deskMP4FullBox('tfdt',0,0,deskMP4U32(0));
+  const trunPlaceholder=deskMP4FullBox('trun',0,0x000701,deskMP4U32(samples.length),deskMP4U32(0),trunEntries);
+  const moofSize=8+mfhd.length+(8+tfhd.length+tfdt.length+trunPlaceholder.length);
+  const trun=deskMP4FullBox('trun',0,0x000701,deskMP4U32(samples.length),deskMP4U32(moofSize+8),trunEntries);
+  const moof=deskMP4Box('moof',mfhd,deskMP4Box('traf',tfhd,tfdt,trun));
+  const mdat=deskMP4Box('mdat',...mdatParts);
+  return deskMP4Concat([ftyp,moov,moof,mdat]);
+}
+// 录屏控制：H.265/H.264 模式下零重编码封装为标准 .mp4；JPEG 模式下通过 MediaRecorder 导出 WebM。
+const deskRec={active:false,mode:'',chunks:[],gotKey:false,mr:null,w:0,h:0,lastAt:0};
 function deskRecToggle(){
   const btn=$('#deskRec');
   if(!deskRec.active){
-    deskRec.active=true;deskRec.mode='';deskRec.chunks=[];deskRec.gotKey=false;deskRec.mr=null;
+    deskRec.active=true;deskRec.mode='';deskRec.chunks=[];deskRec.gotKey=false;deskRec.mr=null;deskRec.w=0;deskRec.h=0;deskRec.lastAt=0;
     if(btn)btn.textContent='停止录屏';
     deskToast('开始录屏…');
     return;
@@ -1942,16 +2059,19 @@ function deskRecToggle(){
   deskRec.active=false;
   if(btn)btn.textContent='录屏';
   if(deskRec.mr&&deskRec.mr.state!=='inactive'){deskRec.mr.stop();return}
-  if(deskRec.mode==='h264'&&deskRec.chunks.length){
-    const blob=new Blob(deskRec.chunks,{type:'video/h264'});
-    const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='remote-desktop-'+Date.now()+'.h264';a.click();
+  if((deskRec.mode==='h264'||deskRec.mode==='h265')&&deskRec.chunks.length){
+    const mp4=deskBuildFMP4(deskRec.mode,deskRec.chunks,deskRec.w,deskRec.h);
+    let blob,ext,label;
+    if(mp4){blob=new Blob([mp4],{type:'video/mp4'});ext='.mp4';label=deskRec.mode.toUpperCase()+' 零重编码 MP4'}
+    else{blob=new Blob(deskRec.chunks.map(c=>c.data),{type:'application/octet-stream'});ext='.'+deskRec.mode;label=deskRec.mode.toUpperCase()+' 裸流'}
+    const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='remote-desktop-'+Date.now()+ext;a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),5000);
-    deskToast('已保存 H.264 零重编码录屏');
+    deskToast('已保存 '+label+' 录屏');
   }else{deskToast('录屏已停止（未采集到可保存帧）')}
   deskRec.chunks=[];
 }
 function deskRecFeedJPEG(cv){
-  if(!deskRec.active||deskRec.mode==='h264'||deskRec.mr||!cv||!cv.captureStream||typeof MediaRecorder==='undefined')return;
+  if(!deskRec.active||deskRec.mode==='h264'||deskRec.mode==='h265'||deskRec.mr||!cv||!cv.captureStream||typeof MediaRecorder==='undefined')return;
   try{
     deskRec.mode='webm';
     const mr=new MediaRecorder(cv.captureStream(15),{mimeType:'video/webm'});
@@ -1969,9 +2089,25 @@ function deskRecFeedJPEG(cv){
     mr.start(1000);deskRec.mr=mr;
   }catch{}
 }
+async function deskDetectVideoCodecs(badSet){
+  const list=[];
+  if(typeof VideoDecoder==='function'&&typeof VideoDecoder.isConfigSupported==='function'){
+    if(!badSet.has('h265')){
+      for(const c of['hev1.1.6.L93.B0','hvc1.1.6.L93.B0']){
+        try{const s=await VideoDecoder.isConfigSupported({codec:c,optimizeForLatency:true});if(s&&s.supported){list.push('h265');break}}catch{}
+      }
+    }
+    if(!badSet.has('h264')){
+      try{const s=await VideoDecoder.isConfigSupported({codec:'avc1.42E01F',optimizeForLatency:true});if(s&&s.supported)list.push('h264')}catch{}
+    }
+  }
+  list.push('jpeg');
+  return list;
+}
 async function deskRunBinaryStream(my,cv,ctx,ac){
-  let restart=false,curCtl=null,vdec=null,vdecConfigured=false,vdecErr=false,tsUs=0;
-  const closeVdec=()=>{if(vdec){try{vdec.close()}catch{}vdec=null;vdecConfigured=false}};
+  let restart=false,curCtl=null,vdec=null,vdecConfigured=false,vdecCodec=0,tsUs=0;
+  const badCodecs=new Set();
+  const closeVdec=()=>{if(vdec){try{vdec.close()}catch{}vdec=null;vdecConfigured=false;vdecCodec=0}};
   const onChange=()=>{restart=true;if(curCtl)curCtl.abort()};
   const ctrls=['#deskDisp','#deskW','#deskQ','#deskFps'].map(sel=>{const el=$(sel);if(el)el.addEventListener('change',onChange);return el}).filter(Boolean);
   let lastStat=0;
@@ -1979,7 +2115,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
       restart=false;closeVdec();
       const wSel=+$('#deskW').value||1280,qSel=+$('#deskQ').value||70,fpsSel=+$('#deskFps').value||30;
-      const codecs=(typeof VideoDecoder==='function'&&!vdecErr)?['h264','jpeg']:['jpeg'];
+      const codecs=await deskDetectVideoCodecs(badCodecs);
       const ctl=new AbortController();curCtl=ctl;
       const onAc=()=>ctl.abort();
       ac.signal.addEventListener('abort',onAc,{once:true});
@@ -2025,16 +2161,25 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
             if(f.screen_width&&f.screen_height){const chg=f.screen_width!==desk.sw||f.screen_height!==desk.sh;desk.sw=f.screen_width;desk.sh=f.screen_height;if(chg)deskLayout()}
             desk.frames++;desk.bytes+=frameBytes.byteLength;
             if(!(f.flags&DESK_FLAG_UNCHANGED)&&f.payload.byteLength>0){
-              if(f.codec===DESK_CODEC_H264&&typeof VideoDecoder==='function'){
-                curMode='H.264';
+              if((f.codec===DESK_CODEC_H264||f.codec===DESK_CODEC_H265)&&typeof VideoDecoder==='function'){
+                const isH265=f.codec===DESK_CODEC_H265;
+                const cName=isH265?'h265':'h264';
+                curMode=isH265?'H.265':'H.264';
                 const isKey=!!(f.flags&DESK_FLAG_KEY);
-                if(deskRec.active&&(deskRec.mode===''||deskRec.mode==='h264')){
-                  deskRec.mode='h264';
+                if(deskRec.active&&(deskRec.mode===''||deskRec.mode===cName)){
+                  deskRec.mode=cName;
                   if(isKey)deskRec.gotKey=true;
-                  if(deskRec.gotKey)deskRec.chunks.push(new Uint8Array(f.payload));
+                  if(deskRec.gotKey){
+                    const nowMs=performance.now();
+                    const dur=deskRec.lastAt?Math.min(90000,Math.max(1500,Math.round((nowMs-deskRec.lastAt)*90))):3000;
+                    deskRec.lastAt=nowMs;
+                    deskRec.w=f.canvas_w||deskRec.w||1280;deskRec.h=f.canvas_h||deskRec.h||720;
+                    deskRec.chunks.push({data:new Uint8Array(f.payload),key:isKey,dur});
+                  }
                 }
-                if(!vdecConfigured){
+                if(!vdecConfigured||vdecCodec!==f.codec){
                   if(!isKey)continue;
+                  closeVdec();
                   try{
                     vdec=new VideoDecoder({
                       output:vf=>{
@@ -2043,20 +2188,20 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                           if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;deskLayout()}
                           ctx.drawImage(vf,0,0,cw,ch);
                           desk.drawn++;
-                          if($('#desk-view').dataset.s!=='live')deskState('live','已连接（H.264）');
+                          if($('#desk-view').dataset.s!=='live')deskState('live','已连接（'+curMode+'）');
                         }
                         vf.close();
                       },
-                      error:()=>{vdecErr=true;closeVdec();onChange()}
+                      error:()=>{badCodecs.add(cName);closeVdec();onChange()}
                     });
-                    vdec.configure({codec:'avc1.42E01E',optimizeForLatency:true});
-                    vdecConfigured=true;
-                  }catch{vdecErr=true;closeVdec();onChange();break}
+                    vdec.configure({codec:isH265?'hev1.1.6.L93.B0':'avc1.42E01F',optimizeForLatency:true});
+                    vdecConfigured=true;vdecCodec=f.codec;
+                  }catch{badCodecs.add(cName);closeVdec();onChange();break}
                 }
                 if(vdec&&vdec.state==='configured'){
                   tsUs+=33333;
                   try{vdec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:tsUs,data:f.payload}))}
-                  catch{vdecErr=true;closeVdec();onChange();break}
+                  catch{badCodecs.add(cName);closeVdec();onChange();break}
                 }
               }else if(f.codec===DESK_CODEC_JPEG){
                 curMode='推流';

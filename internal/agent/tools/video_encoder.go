@@ -117,6 +117,82 @@ func ensureSPSPPSBeforeIDR(frame, cachedSPS, cachedPPS []byte) []byte {
 	return out
 }
 
+// ---------- HEVC (H.265) Annex-B NAL 工具 ----------
+
+func hevcNALType(nal []byte) byte {
+	if len(nal) < 2 {
+		return 0
+	}
+	return (nal[0] >> 1) & 0x3F
+}
+
+func hevcHasIDR(b []byte) bool {
+	for _, nal := range splitAnnexBNALs(b) {
+		nt := hevcNALType(nal)
+		// IDR_W_RADL(19), IDR_N_LP(20), CRA_NUT(21)
+		if nt == 19 || nt == 20 || nt == 21 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractHEVCParamSets(b []byte) (vps, sps, pps []byte) {
+	for _, nal := range splitAnnexBNALs(b) {
+		switch hevcNALType(nal) {
+		case 32: // VPS
+			if vps == nil {
+				vps = append([]byte(nil), nal...)
+			}
+		case 33: // SPS
+			if sps == nil {
+				sps = append([]byte(nil), nal...)
+			}
+		case 34: // PPS
+			if pps == nil {
+				pps = append([]byte(nil), nal...)
+			}
+		}
+	}
+	return vps, sps, pps
+}
+
+// ensureHEVCParamSetsBeforeIDR 确保 HEVC 关键帧前携带 VPS/SPS/PPS（WebCodecs / fMP4 封装必需）。
+func ensureHEVCParamSetsBeforeIDR(frame, cachedVPS, cachedSPS, cachedPPS []byte) []byte {
+	if !hevcHasIDR(frame) || len(cachedVPS) == 0 || len(cachedSPS) == 0 || len(cachedPPS) == 0 {
+		return frame
+	}
+	hasVPS, hasSPS, hasPPS := false, false, false
+	for _, nal := range splitAnnexBNALs(frame) {
+		switch hevcNALType(nal) {
+		case 32:
+			hasVPS = true
+		case 33:
+			hasSPS = true
+		case 34:
+			hasPPS = true
+		}
+	}
+	if hasVPS && hasSPS && hasPPS {
+		return frame
+	}
+	out := make([]byte, 0, 12+len(cachedVPS)+len(cachedSPS)+len(cachedPPS)+len(frame))
+	if !hasVPS {
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, cachedVPS...)
+	}
+	if !hasSPS {
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, cachedSPS...)
+	}
+	if !hasPPS {
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, cachedPPS...)
+	}
+	out = append(out, frame...)
+	return out
+}
+
 // ---------- 硬编耗时滑动窗口熔断器 ----------
 
 // encoderCircuitBreaker 监控编码器连续失败与滑动窗口 P90 耗时；一旦超限即 latch 熔断，
