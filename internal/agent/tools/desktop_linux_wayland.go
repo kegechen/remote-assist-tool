@@ -34,16 +34,22 @@ type waylandBackend struct {
 	shmID        uint32
 	screencopyID uint32
 	screencopyV  uint32
+	dmabufID     uint32
+	mbsID        uint32
 	seatID       uint32
 	vkbMgrID     uint32
 	vkbID        uint32
 	outputs      []*wlOutputInfo
+	dmaSlots     map[int]*wlDMABufSlot
 	lastFrames   map[int]*image.RGBA
 	rxBuf        []byte
 	uinput       linuxUinput
 }
 
-var wayland = &waylandBackend{lastFrames: map[int]*image.RGBA{}}
+var wayland = &waylandBackend{
+	dmaSlots:   map[int]*wlDMABufSlot{},
+	lastFrames: map[int]*image.RGBA{},
+}
 
 func waylandSocketPath() string {
 	dir := os.Getenv("XDG_RUNTIME_DIR")
@@ -80,6 +86,10 @@ func (w *waylandBackend) allocID() uint32 {
 }
 
 func (w *waylandBackend) drop() {
+	for _, slot := range w.dmaSlots {
+		slot.close(nil)
+	}
+	w.dmaSlots = map[int]*wlDMABufSlot{}
 	if w.conn != nil {
 		w.conn.Close()
 		w.conn = nil
@@ -88,6 +98,8 @@ func (w *waylandBackend) drop() {
 	w.shmID = 0
 	w.screencopyID = 0
 	w.screencopyV = 0
+	w.dmabufID = 0
+	w.mbsID = 0
 	w.seatID = 0
 	w.vkbMgrID = 0
 	w.vkbID = 0
@@ -243,6 +255,22 @@ func (w *waylandBackend) ensureConn() error {
 					w.vkbMgrID = id
 				}
 			}
+		case "zwp_linux_dmabuf_v1":
+			if w.dmabufID == 0 && ver >= 3 {
+				if id, e := bindGlobal(name, iface, 3); e == nil {
+					w.dmabufID = id
+				}
+			}
+		case "mali_buffer_sharing":
+			if w.mbsID == 0 {
+				useVer := ver
+				if useVer > 5 {
+					useVer = 5
+				}
+				if id, e := bindGlobal(name, iface, useVer); e == nil {
+					w.mbsID = id
+				}
+			}
 		}
 	})
 	if err != nil {
@@ -352,12 +380,21 @@ func (w *waylandBackend) captureHint(display int) (*image.RGBA, image.Rectangle,
 	var (
 		fmtID, fw, fh, stride uint32
 		gotBuf                bool
+		dmaFmt, dmaW, dmaH    uint32
+		gotDMA, bufDone       bool
 		flags                 uint32
 		dirty                 image.Rectangle
 		ready, failed         bool
 	)
 	deadline := time.Now().Add(3 * time.Second)
-	for !gotBuf && !failed {
+	wantDone := w.screencopyV >= 3
+	for !failed {
+		if wantDone && bufDone {
+			break
+		}
+		if !wantDone && gotBuf {
+			break
+		}
 		objID, op, body, err := w.nextEvent(deadline)
 		if err != nil {
 			w.drop()
@@ -378,11 +415,79 @@ func (w *waylandBackend) captureHint(display int) (*image.RGBA, image.Rectangle,
 			}
 		case 3: // failed
 			failed = true
+		case 5: // linux_dmabuf(format, width, height)
+			f, rest, ok1 := wlReadUint32(body)
+			bw, rest, ok2 := wlReadUint32(rest)
+			bh, _, ok3 := wlReadUint32(rest)
+			if ok1 && ok2 && ok3 {
+				dmaFmt, dmaW, dmaH = f, bw, bh
+				gotDMA = true
+			}
+		case 6: // buffer_done
+			bufDone = true
 		}
 	}
-	if failed || !gotBuf || fw == 0 || fh == 0 {
+	if failed || (!gotBuf && !gotDMA) {
 		_ = w.send(wlEncodeMsg(frameID, 1, nil)) // destroy
 		return nil, image.Rectangle{}, nil, image.Rectangle{}, errors.New("wayland screencopy failed before buffer")
+	}
+
+	// 优先走 DRM dumb buffer + zwp_linux_dmabuf_v1（在 Mali/treeland 上比 wl_shm 快 30~50 倍）
+	if gotDMA && w.dmabufID != 0 {
+		if slot, derr := w.ensureDMABufSlotLocked(display, dmaFmt, dmaW, dmaH); derr == nil {
+			if err := w.send(wlEncodeMsg(frameID, 0 /*copy*/, wlAppendUint32(nil, slot.wlBufID))); err != nil {
+				w.drop()
+				return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+			}
+			for !ready && !failed {
+				objID, op, body, err := w.nextEvent(deadline)
+				if err != nil {
+					w.drop()
+					return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+				}
+				if objID != frameID {
+					continue
+				}
+				switch op {
+				case 1:
+					if fl, _, ok := wlReadUint32(body); ok {
+						flags = fl
+					}
+				case 2:
+					ready = true
+				case 3:
+					failed = true
+				case 4:
+					dx, rest, ok1 := wlReadUint32(body)
+					dy, rest, ok2 := wlReadUint32(rest)
+					dw, rest, ok3 := wlReadUint32(rest)
+					dh, _, ok4 := wlReadUint32(rest)
+					if ok1 && ok2 && ok3 && ok4 {
+						dirty = dirty.Union(image.Rect(int(dx), int(dy), int(dx+dw), int(dy+dh)))
+					}
+				}
+			}
+			_ = w.send(wlEncodeMsg(frameID, 1, nil))
+			if !failed && ready {
+				img, err := slot.readoutRGBA(flags&1 != 0)
+				if err != nil {
+					return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+				}
+				prev := w.lastFrames[display]
+				w.lastFrames[display] = img
+				rect := image.Rect(out.x, out.y, out.x+int(dmaW), out.y+int(dmaH))
+				if prev != nil && !dirty.Empty() {
+					return img, rect, prev, dirty.Intersect(img.Bounds()), nil
+				}
+				return img, rect, nil, image.Rectangle{}, nil
+			}
+			return nil, image.Rectangle{}, nil, image.Rectangle{}, errors.New("wayland dmabuf screencopy failed")
+		}
+	}
+
+	if !gotBuf || fw == 0 || fh == 0 {
+		_ = w.send(wlEncodeMsg(frameID, 1, nil))
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, errors.New("wayland screencopy no usable shm buffer")
 	}
 
 	// 在 XDG_RUNTIME_DIR 创建匿名 SHM 临时文件并 mmap

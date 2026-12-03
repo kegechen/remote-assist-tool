@@ -125,15 +125,12 @@ func selectVideoCodecName(family, override string, avail map[string]bool) string
 		if strings.HasPrefix(ov, "h264") || ov == "x264" || ov == "libx264" {
 			return ""
 		}
+		// 自动选择时仅在存在硬件 HEVC 编码器时优先 H.265；软编 libx265 耗时是 libx264 的 5~7 倍，
+		// 仅在用户显式指定 REMOTE_DESKTOP_VIDEO_ENCODER=libx265 时启用，默认让位给高帧率 libx264。
 		var order []string
 		switch runtime.GOOS {
-		case "windows":
-			order = []string{"libx265", "hevc_mf"}
 		case "darwin":
-			order = []string{"h265_videotoolbox", "hevc_videotoolbox", "libx265"}
-		default:
-			// Linux VAAPI 需特定设备与 hwupload 滤镜，默认优先最稳的 libx265（用户可显式覆写）
-			order = []string{"libx265"}
+			order = []string{"hevc_videotoolbox"}
 		}
 		for _, c := range order {
 			if avail[c] {
@@ -260,7 +257,14 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 		}
 		args = append(args, "-tag:v", "hvc1")
 	} else if e.name == "libx264" {
-		args = append(args, "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "1", "-profile:v", "baseline")
+		args = append(args,
+			"-preset", "ultrafast",
+			"-tune", "zerolatency",
+			"-threads", "0",
+			"-maxrate", strconv.Itoa(e.bitrateBps),
+			"-bufsize", strconv.Itoa(e.bitrateBps/2),
+			"-profile:v", "baseline",
+		)
 	}
 	args = append(args,
 		"-flush_packets", "1",

@@ -172,8 +172,8 @@ func TestSelectVideoCodecNameH265AndH264(t *testing.T) {
 	if got := selectVideoCodecName("h265", "libx265", avail); got != "libx265" {
 		t.Fatalf("h265 显式覆盖失败: %s", got)
 	}
-	if got := selectVideoCodecName("h265", "", avail); got == "" {
-		t.Fatal("h265 自动选择不应为空")
+	if got := selectVideoCodecName("h264", "", avail); got != "libx264" {
+		t.Fatalf("h264 默认应选 libx264: %s", got)
 	}
 	if got := selectVideoCodecName("h265", "off", avail); got != "" {
 		t.Fatalf("off 应禁用编码器: %s", got)

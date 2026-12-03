@@ -318,7 +318,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		return newSystemVideoEncoder(codec, w, h, bitrateBps, fps)
 	}
 	ladder := newVideoLadder(a.MaxWidth)
-	cb := newEncoderCircuitBreaker(3, 120, 45*time.Millisecond)
+	cb := newEncoderCircuitBreaker(3, 20, 120*time.Millisecond)
 	var (
 		venc          VideoEncoder
 		vencCodec     uint8
