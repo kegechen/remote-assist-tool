@@ -338,6 +338,7 @@ type videoTier struct {
 }
 
 var defaultVideoTiers = []videoTier{
+	{Name: "4K", MaxWidth: 3840, BitrateBps: 16_000_000},
 	{Name: "2K", MaxWidth: 2560, BitrateBps: 10_000_000},
 	{Name: "1080p", MaxWidth: 1920, BitrateBps: 6_000_000},
 	{Name: "720p", MaxWidth: 1280, BitrateBps: 3_500_000},

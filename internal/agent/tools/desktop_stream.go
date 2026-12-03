@@ -31,6 +31,7 @@ const (
 	desktopStreamDefaultFPS    = 30
 	desktopStreamMaxFPS        = 60
 	desktopStreamHeartbeatWait = 1500 * time.Millisecond
+	desktopStreamMaxJPEGBytes  = 2 << 20 // 二进制推流无 base64 膨胀，放宽至 2 MiB 保证 4K 画面锐度
 )
 
 var desktopFrameMagic = [4]byte{'R', 'A', 'T', 'F'}
@@ -518,7 +519,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		if !sentVideo && allowDelta && !needFullFrame && canDelta && !reg.Empty() {
 			if dr := srcRectToDst(reg, sw, sh, dw, dh); !dr.Empty() && deltaWorth(dr, dw, dh) {
 				part := scaleRect(img, dw, dh, dr)
-				data, err = encodeJPEGCapped(part, a.Quality, desktopMaxJPEGBytes)
+				data, err = encodeJPEGCapped(part, a.Quality, desktopStreamMaxJPEGBytes)
 				if err != nil {
 					mb.close()
 					<-sendErrCh
@@ -545,7 +546,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		}
 		if !sentVideo && !sentDelta {
 			out := scaleToWidth(img, a.MaxWidth)
-			data, err = encodeJPEGCapped(out, a.Quality, desktopMaxJPEGBytes)
+			data, err = encodeJPEGCapped(out, a.Quality, desktopStreamMaxJPEGBytes)
 			if err != nil {
 				mb.close()
 				<-sendErrCh
