@@ -273,6 +273,8 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 .dk-pill[data-s=live]{color:var(--ok)}
 .dk-pill[data-s=error] .dk-dot{background:var(--err)}
 .dk-pill[data-s=error]{color:var(--err)}
+.dk-pill[data-s=resume] .dk-dot{background:var(--warn);animation:dkPulse 1.2s ease-in-out infinite}
+.dk-pill[data-s=resume]{color:var(--warn)}
 @keyframes dkPulse{0%,100%{opacity:1}50%{opacity:.35}}
 .dk-seg{display:inline-flex;background:var(--field);border:1px solid var(--line);border-radius:var(--r-md);padding:2px;gap:2px}
 #desk-bar .dk-seg button{background:transparent;color:var(--muted);border:0;border-radius:8px;height:24px;min-width:30px;padding:0 10px;font-size:12px;font-weight:500;transition:background .15s,color .15s}
@@ -314,6 +316,9 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 .dk-stat:empty{display:none}
 .dk-ov{position:absolute;left:0;top:0;right:0;bottom:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center;z-index:2;color:var(--text)}
 #desk-view:not([data-s=live]) .dk-ov{display:flex}
+/* resume：切走再切回时先显示最后一帧，后台重连；不铺遮罩、不清画布 */
+#desk-view[data-s=resume] #deskCv{opacity:.92;cursor:default}
+#desk-view[data-s=resume] .dk-ov{display:none}
 .dk-ic{width:52px;height:52px;border-radius:16px;background:var(--fill);border:1px solid var(--line);box-shadow:inset 0 1px 0 var(--hl);display:flex;align-items:center;justify-content:center;color:var(--muted)}
 .dk-ic svg{display:none;width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 #desk-view[data-s=idle] .ic-n,#desk-view[data-s=error] .ic-e{display:block}
@@ -707,6 +712,10 @@ function resetRemoteState(){
     window.procState.q='';window.procState.sortKey=null;window.procState.page=1;
     $('#procQ').value='';
   }
+  // 远程桌面的“最后一帧”也只属于上一台远端：换机器后必须丢弃，否则会把旧画面当恢复帧显示
+  desk.hasFrame=false;
+  const dcv=$('#deskCv');
+  if(dcv&&typeof dcv.getContext==='function'){const c=dcv.getContext('2d');if(c&&typeof c.clearRect==='function')c.clearRect(0,0,dcv.width,dcv.height)}
 }
 $('#connect').onclick=async()=>{
   if(connecting)return;
@@ -1845,16 +1854,16 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // ========== 远程桌面 ==========
 // 画面：循环调用 screen_capture（请求-应答，串行，不堆积）；操控：鼠标/键盘事件排队，
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
-const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0};
+const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false};
 function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false)}
 $('#btnDesk').onclick=()=>openDesk();
-// 刷新/重连：先切到“加载中”态（旧画面变暗并显示覆盖层），首帧到达后回到 live
-$('#deskGo').onclick=()=>{desk.loopId++;desk.running=false;deskStart(true)};
+// 刷新/重连：有画面时保留最后一帧，只在胶囊提示「恢复中」；首帧到达后回到 live
+$('#deskGo').onclick=()=>{desk.loopId++;desk.running=false;deskStart()};
 $('#deskRetry').onclick=()=>$('#deskGo').click();
 // 文字提示：现在位于画面中央覆盖层，出错时 class=err
 function deskMsg(s,isErr){const m=$('#deskMsg');m.textContent=s||'';m.className=isErr?'err':''}
-// 界面状态：idle 未连接 / loading 等首帧 / live 有画面 / error 出错。同步画面区、状态胶囊与覆盖层文案
-const DESK_PILL={idle:'未连接',loading:'连接中…',live:'已连接',error:'出错'};
+// 界面状态：idle 未连接 / loading 等首帧 / resume 保留末帧重连中 / live 有画面 / error 出错。同步画面区、状态胶囊与覆盖层文案
+const DESK_PILL={idle:'未连接',loading:'连接中…',resume:'恢复中…',live:'已连接',error:'出错'};
 function deskState(st,msg){
   $('#desk-view').dataset.s=st;
   const p=$('#deskPill');p.dataset.s=st;p.title=msg||'';
@@ -2245,6 +2254,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                           const cw=vf.displayWidth||f.canvas_w||cv.width,ch=vf.displayHeight||f.canvas_h||cv.height;
                           if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;deskLayout()}
                           ctx.drawImage(vf,0,0,cw,ch);
+                          desk.hasFrame=true;
                           desk.drawn++;
                           if($('#desk-view').dataset.s!=='live')deskState('live','已连接（'+curMode+'）');
                         }
@@ -2271,6 +2281,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 if(f.flags&DESK_FLAG_DELTA){ctx.drawImage(bmp,f.x,f.y,f.w||bmp.width,f.h||bmp.height)}
                 else{ctx.drawImage(bmp,0,0,cw,ch)}
                 bmp.close();
+                desk.hasFrame=true;
                 deskRecFeedJPEG(cv);
                 desk.drawn++;
                 if($('#desk-view').dataset.s!=='live')deskState('live','已连接（JPEG）');
@@ -2307,11 +2318,13 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     ctrls.forEach(el=>el.removeEventListener('change',onChange));
   }
 }
-async function deskStart(forceLoading){
+async function deskStart(){
   if(desk.running)return;
   if(!connected){deskState('idle','尚未连接对端：请先在顶部输入协助码并点击「连接」');return}
   desk.running=true;const my=++desk.loopId;desk.frames=0;desk.drawn=0;desk.bytes=0;desk.t0=performance.now();
-  if(forceLoading||$('#desk-view').dataset.s!=='live')deskState('loading','正在获取画面…');
+  // 已有画面时只进「恢复中」：旧画面继续可见，避免每次切回来都黑屏等首帧
+  if(!desk.hasFrame)deskState('loading','正在获取画面…');
+  else if($('#desk-view').dataset.s!=='live')deskState('resume','正在恢复画面…');
   const cv=$('#deskCv'),ctx=cv.getContext('2d',{alpha:false,desynchronized:true})||cv.getContext('2d');
   const ac=new AbortController();desk.ac=ac;
   // 优先尝试二进制服务端推流（零 Base64、无 RTT 轮询上限）；旧版 share 返回 501 时自动无感回落。
@@ -2409,6 +2422,7 @@ async function deskStart(forceLoading){
         // 显示大小由真实屏幕尺寸决定，与返回图像的像素尺寸（自动画质会改宽度）无关，画面不会忽大忽小
         if(d.screen_width>0&&d.screen_height>0&&(desk.sw!==d.screen_width||desk.sh!==d.screen_height)){desk.sw=d.screen_width;desk.sh=d.screen_height;deskLayout()}
         ctx.drawImage(bm,d.delta?d.x:0,d.delta?d.y:0);if(bm.close)bm.close();
+        desk.hasFrame=true;
       }catch(e){fail='绘制帧失败: '+e;break}
       // 旧被控端不回 seq：have.seq 保持 0，永远不会带 since，行为与改造前一致
       if(d.seq){have.seq=d.seq;have.key=key;have.at=performance.now()}
@@ -2442,10 +2456,10 @@ function deskAbort(){
   desk.streamUnsupported=false;
   if(desk.ac){
     desk.ac.abort();desk.ac=null;desk.loopId++;desk.running=false;
-    // 离开桌面页后画布上还留着最后一帧；再次打开时若直接当成实时画面显示会误导用户（看起来“秒开”）。
-    // 这里清空并回到“加载中”，等真正的新帧到达后才显示画面。
-    const cv=$('#deskCv');if(cv){const c=cv.getContext('2d');c.clearRect(0,0,cv.width,cv.height)}
-    deskState('loading','正在获取画面…');
+    // 离开桌面页只是停流省带宽，不能顺手把画面擦掉：保留最后一帧，切回来先看到旧画面，
+    // 后台重连的首帧到达后再切回 live。只有从未拿到过画面时才继续走 loading 遮罩。
+    if(desk.hasFrame)deskState('resume','已暂停推流，返回后自动恢复');
+    else deskState('loading','正在获取画面…');
   }
 }
 // 画面显示尺寸：适应窗口=按屏幕宽高比缩放到视口内；原始大小=1 屏幕像素对应 1 CSS 像素（可滚动）
@@ -2568,7 +2582,8 @@ async function deskFlush(){
   const shotBtn=$('#deskShot');
   if(shotBtn)shotBtn.onclick=()=>{
     const cv=$('#deskCv');
-    if(!cv||!cv.width||!cv.height||$('#desk-view').dataset.s!=='live'){deskToast('暂无画面可截屏');return}
+    const stv=$('#desk-view').dataset.s;
+    if(!cv||!cv.width||!cv.height||(stv!=='live'&&stv!=='resume')){deskToast('暂无画面可截屏');return}
     cv.toBlob(blob=>{
       if(!blob){deskToast('截屏失败');return}
       const host=(peerHost||'remote').split(' ')[0].replace(/[^a-zA-Z0-9._@-]+/g,'_');
