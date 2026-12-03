@@ -299,7 +299,7 @@ func winMouse(kind string, x, y int, button string, delta int) error {
 	switch kind {
 	case "move":
 		if r, _, e := pSetCursorPos.Call(uintptr(x), uintptr(y)); r == 0 {
-			return fmt.Errorf("SetCursorPos: %v", e)
+			return fmt.Errorf("SetCursorPos 失败: %v（当前前台窗口可能是管理员权限/UAC 安全桌面或已锁屏，需以管理员身份运行 share）", e)
 		}
 		return nil
 	case "down", "up":
