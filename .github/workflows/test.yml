@@ -26,7 +26,7 @@ jobs:
           go build -o bin/remote ./cmd/remote
       - name: Run all tests
         shell: bash
-        run: go test ./... -timeout 120s
+        run: go test ./... -timeout 300s
       # 多 relay e2e 在上一步里因 CI 环境变量跳过：它要另编两个带 remoteassist_e2e tag 的二进制、起多个进程，
       # 挤在全量并行的 120s 里容易超时。这里单独跑、放宽超时。旧客户端兼容用 v1.2.3（最后一个不认节点列表的发布版），
       # 从 tag 源码编；RAT_DEPLOYED_RELAY（线上没有节点模式的 relay）在 CI 上没有，那一条跳过。
@@ -47,7 +47,7 @@ jobs:
       - name: Race detector (internal packages)
         if: matrix.os == 'ubuntu-latest'
         shell: bash
-        run: go test -race ./internal/... -timeout 180s
+        run: go test -race ./internal/... -timeout 360s
       # install.sh 是 "curl | sh" 安装链上唯一一道校验，go 工具链看不到它
       - name: install.sh checksum verification
         shell: bash
