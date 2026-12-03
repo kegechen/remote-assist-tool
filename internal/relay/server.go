@@ -160,6 +160,19 @@ type Config struct {
 	Update                 proto.UpdateInfo
 	UpdateInfoFile         string
 	UpdateInfoPollInterval time.Duration
+	// MinClientVersion 最低推荐客户端版本（空=不启用低版本中继限时）。低于此版本的客户端
+	// 首次注册/连接会收到醒目升级提醒；不禁止 P2P，但走中继转发时单次限时 OutdatedRelayLimit
+	// （默认 30m），超时主动断开并记入 OutdatedCooldown 冷却。dev 构建默认放行。
+	MinClientVersion   string
+	OutdatedRelayLimit time.Duration
+	// OutdatedCooldown 冷却时长；OutdatedCooldownSet 为 false 时零值走默认 5m，
+	// 显式设为 0 或负数表示不冷却（只断开，不限制重连）。
+	OutdatedCooldown time.Duration
+	// OutdatedCooldownSet 为 true 时 OutdatedCooldown 显式生效（允许 0/负值＝不冷却）；
+	// 为 false 时零值走默认 5 分钟。
+	OutdatedCooldownSet   bool
+	outdatedCheckInterval time.Duration    // 仅测试注入，零值使用默认 10s
+	outdatedNow           func() time.Time // 仅测试注入，零值使用 time.Now
 	// AdvertiseSTUN 随注册/加入响应下发给新版客户端的 STUN 服务器（host:port，--advertise-stun），
 	// 客户端把它们加入公网地址发现的竞速候选。用于本机 3478 对外不通（如云安全组未放行 UDP）
 	// 的部署：让客户端改用别处可达的 STUN。为空不下发。
@@ -242,6 +255,9 @@ type Server struct {
 	updateInfoFileState      updateInfoFileState
 	// reuse 复用令牌签名器（持有证明），NewServer 装配后只读。
 	reuse                *reuseSigner
+	outdatedCooldown     *outdatedCooldownTracker
+	outdatedCooldownTTL  time.Duration
+	outdatedStart        chan struct{} // 首次 StartWithContextReady 时关闭；watcher 在此之后才登记，避免早退
 	blocklist            *blocklist.List
 	deviceBlocklist      *blocklist.List // 非 nil 时 blocklist 也非 nil
 	deviceFallback       deviceFallback
@@ -251,6 +267,8 @@ type Server struct {
 	verifyByConn         map[string]string         // 连接 ID -> 其参与的待验证会话
 	listenAddr           atomic.Value              // net.Addr，accept 循环开始前写入
 	blockedNotice        chan struct{}             // 给被封 TCP 连接回 alert 的协程名额，见 noticeBlocked
+	stopCh               chan struct{}             // 服务停止时关闭，通知后台监督协程（低版本中继计时）退出
+	outdatedActive       atomic.Int32              // watcher 生命周期信号量：Add 后必 Done，保证不与 shutdown 竞争
 	// connWG 计数在途的连接处理协程：TCP accept 进来的（dispatchConn）、QUIC 接入的
 	// （acceptQUICConn）、给被封连接回 alert 的（noticeBlocked）。关停排空时等它们全部
 	// 退出，保证之后不再有协程写客户端连接。
@@ -339,12 +357,16 @@ func NewServer(cfg *Config) (*Server, error) {
 		updateInfoFile:           cfg.UpdateInfoFile,
 		updateInfoPollInterval:   cfg.UpdateInfoPollInterval,
 		updateInfoBase:           baseUpdate,
+		outdatedCooldown:         newOutdatedCooldownTracker(),
+		outdatedCooldownTTL:      outdatedCooldownTTL(cfg),
+		outdatedStart:            make(chan struct{}),
 		blocklist:                cfg.Blocklist,
 		deviceBlocklist:          cfg.DeviceBlocklist,
 		blocklistVerifyAfter:     cfg.BlocklistVerifyAfter,
 		pendingVerify:            make(map[string]*pendingVerify),
 		verifyByConn:             make(map[string]string),
 		blockedNotice:            make(chan struct{}, blockedNoticeMax),
+		stopCh:                   make(chan struct{}),
 	}
 	if srv.blocklistVerifyAfter <= 0 {
 		srv.blocklistVerifyAfter = defaultBlocklistVerifyAfter
@@ -497,12 +519,16 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 	go s.cleanupLoop(ctx)
 	go s.updateInfoLoop(ctx)
 	go s.directoryLoop(ctx)
+	// 向低版本中继计时协程发出「服务已启动」信号。必须在进入 Accept 循环前关闭：
+	// 之后才可能产生会话，watcher 因此在 shutdown 之前登记，不会与关停竞争。
+	close(s.outdatedStart)
 
 	// Close listener when context is cancelled。QUIC 监听由上面的收尾 defer 统一关闭：
 	// 它还承担「等 serveQUIC 退出」的职责，不在这里提前关掉了事。
 	go func() {
 		<-ctx.Done()
 		log.Printf("Shutting down server...")
+		close(s.stopCh)
 		listener.Close()
 	}()
 	if onReady != nil {
@@ -555,6 +581,10 @@ func (s *Server) shutdown() {
 		}
 	}
 	s.closeAllClients(sessions)
+	// 等低版本中继计时协程全部退出，保证之后不再有人写客户端连接。
+	for s.outdatedActive.Load() > 0 && ctx.Err() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
 	s.drainConnWG(ctx)
 	// 最后不足一分钟的流量样本并入 FinalBatch：直写路径，不占常规投递的队列。
 	final := FinalBatch{Sessions: finalEvents, Traffic: s.collectFinalTraffic(time.Now())}
@@ -1458,7 +1488,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 		ExpiresAt:   unixOrZero(reportedExpiry),
 		CodeSticky:  s.sessions.sticky && !s.config.NoAuth,
 		ReuseToken:  reuseTok,
-		UpdateInfo:  s.updateInfo(),
+		UpdateInfo:  s.updateInfoFor(client.Version),
 		STUNServers: s.config.AdvertiseSTUN,
 		HelpKept:    reuseResult != nil && reuseResult.KeptHelp != nil,
 		Directory:   view.forwardTo(client.directoryPos),
@@ -1537,6 +1567,14 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 		return s.rejectJoin(client, code, "rate_limited_global", true)
 	}
 
+	// 低版本中继冷却：冷却期内拒绝新的中继会话。不计 join 失败次数、不计封禁分，
+	// 也不给协助码枚举信号（正常协助端拿对码也只会看到升级提示）。放在限流之后：
+	// 冷却客户端刷 join 依旧受 per-IP / 全局限流约束，不会绕过防刷。
+	if rem := s.cooldownRemainingForClient(client, client.Version, s.outdatedClock()); rem > 0 {
+		s.rejectJoinWithMessage(client, code, outdatedCooldownReason, s.outdatedCooldownMessage(client.Version, rem))
+		return false
+	}
+
 	// 标识必须在 JoinSession 把连接发布进会话之前写好：发布之后 share 的重注册会在 sm.mu
 	// 下读它。同一连接重试 join 时沿用第一次生成的。
 	if client.helpTag == "" {
@@ -1556,6 +1594,13 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 			}
 		}
 		return s.rejectJoin(client, code, joinRejectReason(err), false)
+	}
+
+	// 目标 share 处于低版本中继冷却期时回滚配对并提示升级（同样不计失败、不计封禁分）。
+	if rem := s.cooldownRemainingForClient(joinResult.Share, joinResult.ShareVersion, s.outdatedClock()); rem > 0 {
+		s.sessions.RollbackJoin(joinResult.SessionID, client.ID)
+		s.rejectJoinWithMessage(client, code, outdatedCooldownReason, s.outdatedCooldownMessage(joinResult.ShareVersion, rem))
+		return false
 	}
 
 	// 数据面换代：先失效旧 UDP relay entry，再激活新配对，最后才允许两端开始 P2P。
@@ -1583,7 +1628,7 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 		Code:        canonical,
 		PeerVersion: joinResult.ShareVersion,
 		PeerHost:    s.legacyHelpUpdateHost(client, joinResult.ShareVersion, joinResult.ShareHost),
-		UpdateInfo:  s.updateInfo(),
+		UpdateInfo:  s.updateInfoForPair(client.Version, joinResult.ShareVersion),
 		STUNServers: s.config.AdvertiseSTUN,
 		// 只在加入成功时下发：失败响应保持统一，不给枚举协助码的人多一个信号。
 		Directory: s.nodeView().forwardTo(client.directoryPos),
@@ -1603,6 +1648,11 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 
 	logger.LogSessionEstablished(joinResult.SessionID, code, client.ID, joinResult.ShareID)
 	log.Printf("Session established: %s (share: %s %s, help: %s %s)", joinResult.SessionID, joinResult.ShareVersion, joinResult.ShareHost, client.Version, client.Host)
+	shareOutdated := isOutdatedClientVersion(joinResult.ShareVersion, s.config.MinClientVersion)
+	helpOutdated := isOutdatedClientVersion(client.Version, s.config.MinClientVersion)
+	if (shareOutdated || helpOutdated) && s.outdatedRelayLimit() > 0 {
+		go s.watchOutdatedRelayLimit(joinResult.SessionID, joinResult.Share, client, shareOutdated, helpOutdated)
+	}
 	return false
 }
 
@@ -1617,8 +1667,8 @@ func (s *Server) rejectJoin(client *ClientConn, code, reason string, _ bool) (cl
 // rejectJoinWithMessage 与 rejectJoin 相同，但允许指定公开错误串。仅用于不泄露会话
 // 状态的场景（例如同源地址重复加入）；其余调用方一律走 rejectJoin。
 func (s *Server) rejectJoinWithMessage(client *ClientConn, code, reason, publicErr string) (closeConn bool) {
-	// 暂停期的拒绝不是对端的问题：不累计失败次数，否则重试几次就被断开。
-	if reason != joinsPausedReason {
+	// 暂停期与低版本冷却的拒绝不是对端的问题：不累计失败次数，否则重试几次就被断开。
+	if reason != joinsPausedReason && reason != outdatedCooldownReason {
 		client.joinFailures++
 	}
 	client.setConnOutcome(relayext.ConnOutcomeFailed, reason)

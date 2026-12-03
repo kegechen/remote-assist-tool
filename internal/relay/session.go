@@ -1353,6 +1353,23 @@ func (session *TunnelSession) p2pPathLocked() string {
 	return ""
 }
 
+// SessionRelayState 查询指定配对是否仍活跃，以及当前是否处于 P2P 直连状态。
+// P2P 走 udp_relay 时数据面仍经过 relay，故 p2pDirect 返回 false。
+func (sm *SessionManager) SessionRelayState(sessionID, shareID, helpID string) (active bool, p2pDirect bool) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	session := sm.sessions[sessionID]
+	if session == nil || !session.dataPlaneReady || session.pendingHelpID != "" {
+		return false, false
+	}
+	if session.Share == nil || session.Help == nil ||
+		session.Share.ID != shareID || session.Help.ID != helpID {
+		return false, false
+	}
+	direct := session.activeP2PTS != nil && session.p2pPathLocked() != proto.P2PPathUDPRelay
+	return true, direct
+}
+
 // MarkP2PConnected 记录当前这对连接里有一端报告打通了 P2P 隧道。path 为已校验的路径
 // （proto.P2PPath*，旧客户端为空）。首次上报定下 P2P 时间；之后的上报只在路径仍未知时补上
 // 路径，已知路径不改写。当前配对不再有效（数据面未就绪、协助端在断线防抖中、或上报者不在这对

@@ -109,6 +109,9 @@ type UpdateInfo struct {
 	DownloadURL string `json:"download_url,omitempty"`
 	// ReleasePage 平台推断不出来时的兜底链接。
 	ReleasePage string `json:"release_page,omitempty"`
+	// DeprecatedNotice 客户端版本低于 relay 设定的最低推荐版本时的醒目提醒（例如即将停止服务、
+	// 中继单次限时与冷却规则）。仅用于提示；旧 relay 不发，旧客户端忽略。
+	DeprecatedNotice string `json:"deprecated_notice,omitempty"`
 }
 
 // JoinRequest 协助端加入请求
@@ -208,6 +211,8 @@ const (
 	ErrCodeNodeDraining = "NODE_DRAINING"
 	// ErrCodeNodeDisabled 本节点在节点列表里被停用：拒绝所有注册（含复用）。已建立的会话不受影响。
 	ErrCodeNodeDisabled = "NODE_DISABLED"
+	// ErrCodeOutdatedRelayLimit 客户端版本过低，走中继单次会话达到时长上限被主动断开。
+	ErrCodeOutdatedRelayLimit = "OUTDATED_RELAY_LIMIT"
 )
 
 // PeerAddrAdvertise 对等端地址通告（发送给服务器）

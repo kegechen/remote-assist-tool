@@ -30,30 +30,34 @@ import (
 const defaultCodeMaxAge = 24 * time.Hour
 
 type relayOptions struct {
-	listenAddr     string
-	certFile       string
-	keyFile        string
-	codeTTL        time.Duration
-	codeMaxAge     time.Duration
-	stateDir       string
-	legacyExpiry   bool
-	codeLength     int
-	auditLog       string
-	plain          bool
-	genCerts       bool
-	certsDir       string
-	stunAddr       string
-	quicAddr       string
-	trustSourceIP  bool
-	limitsFile     string
-	printLimits    bool
-	noAuth         bool
-	showVersion    bool
-	latestVersion  string
-	downloadURL    string
-	releasePage    string
-	updateInfoFile string
-	advertiseSTUN  []string
+	listenAddr          string
+	certFile            string
+	keyFile             string
+	codeTTL             time.Duration
+	codeMaxAge          time.Duration
+	stateDir            string
+	legacyExpiry        bool
+	codeLength          int
+	auditLog            string
+	plain               bool
+	genCerts            bool
+	certsDir            string
+	stunAddr            string
+	quicAddr            string
+	trustSourceIP       bool
+	limitsFile          string
+	printLimits         bool
+	noAuth              bool
+	showVersion         bool
+	latestVersion       string
+	downloadURL         string
+	releasePage         string
+	updateInfoFile      string
+	minClientVersion    string
+	outdatedRelayLimit  time.Duration
+	outdatedCooldown    time.Duration
+	outdatedCooldownSet bool
+	advertiseSTUN       []string
 
 	blocklistEnabled      bool
 	blocklistDB           string
@@ -228,6 +232,19 @@ func runRelayWithHooks(ctx context.Context, args []string, stdout, stderr io.Wri
 	} else {
 		log.Printf("Update notice: disabled")
 	}
+	if cfg.MinClientVersion != "" {
+		// 打印实际生效的值：零值在 Server 里回落到默认 30m/5m，直接打印 0s 会误导运维。
+		limit := cfg.OutdatedRelayLimit
+		if limit <= 0 {
+			limit = relay.DefaultOutdatedRelayLimit
+		}
+		cooldown := cfg.OutdatedCooldown
+		if !cfg.OutdatedCooldownSet {
+			cooldown = relay.DefaultOutdatedCooldown
+		}
+		log.Printf("Outdated client policy: min=%s relay-limit=%s cooldown=%s (P2P direct unrestricted)",
+			cfg.MinClientVersion, limit, cooldown)
+	}
 	if opts.plain {
 		log.Printf("WARNING: Running in plain mode (INSECURE - for development only)")
 	}
@@ -267,6 +284,10 @@ func newRelayConfig(opts relayOptions, limits relay.Limits, updateInfo proto.Upd
 		Limits:                limits,
 		Update:                updateInfo,
 		UpdateInfoFile:        opts.updateInfoFile,
+		MinClientVersion:      opts.minClientVersion,
+		OutdatedRelayLimit:    opts.outdatedRelayLimit,
+		OutdatedCooldown:      opts.outdatedCooldown,
+		OutdatedCooldownSet:   opts.outdatedCooldownSet,
 		AdvertiseSTUN:         opts.advertiseSTUN,
 		DirectoryURL:          opts.directoryURL,
 		DirectoryRefresh:      opts.directoryRefresh,
@@ -275,19 +296,21 @@ func newRelayConfig(opts relayOptions, limits relay.Limits, updateInfo proto.Upd
 
 func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	opts := relayOptions{
-		listenAddr:       relayext.DefaultListenAddr,
-		codeTTL:          30 * time.Minute,
-		codeMaxAge:       defaultCodeMaxAge,
-		codeLength:       12,
-		auditLog:         "audit.log",
-		certsDir:         "./certs",
-		trustSourceIP:    true,
-		limitsFile:       strings.TrimSpace(os.Getenv("REMOTE_RELAY_LIMITS_FILE")),
-		downloadURL:      update.DefaultDownloadURL,
-		releasePage:      update.DefaultReleasePage,
-		directoryRefresh: relay.DefaultDirectoryRefresh,
-		extBufferMB:      extapi.DefaultBufferMB,
-		extSpillMB:       extapi.DefaultSpillMB,
+		listenAddr:         relayext.DefaultListenAddr,
+		codeTTL:            30 * time.Minute,
+		codeMaxAge:         defaultCodeMaxAge,
+		codeLength:         12,
+		auditLog:           "audit.log",
+		certsDir:           "./certs",
+		trustSourceIP:      true,
+		limitsFile:         strings.TrimSpace(os.Getenv("REMOTE_RELAY_LIMITS_FILE")),
+		downloadURL:        update.DefaultDownloadURL,
+		releasePage:        update.DefaultReleasePage,
+		outdatedRelayLimit: relay.DefaultOutdatedRelayLimit,
+		outdatedCooldown:   relay.DefaultOutdatedCooldown,
+		directoryRefresh:   relay.DefaultDirectoryRefresh,
+		extBufferMB:        extapi.DefaultBufferMB,
+		extSpillMB:         extapi.DefaultSpillMB,
 	}
 	bd := blocklist.DefaultConfig()
 	opts.blocklistEnabled = true
@@ -324,6 +347,9 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	fs.StringVar(&opts.downloadURL, "download-url", opts.downloadURL, "Client download URL template (https) for upgrade hints; {version}/{os}/{arch}/{ext} are expanded per client platform")
 	fs.StringVar(&opts.releasePage, "release-page", opts.releasePage, "Fallback download page (https; {version} expanded) when a client's platform is unknown or has no released asset")
 	fs.StringVar(&opts.updateInfoFile, "update-info-file", "", "JSON upgrade announcement file to reload without restarting the relay")
+	fs.StringVar(&opts.minClientVersion, "min-client-version", "", "Minimum recommended client version (e.g. v1.3.0; empty: disabled). Older clients get a deprecation notice on startup and are capped on relayed sessions (P2P direct is unrestricted)")
+	fs.DurationVar(&opts.outdatedRelayLimit, "outdated-relay-limit", opts.outdatedRelayLimit, "Max single relayed session duration for clients older than --min-client-version")
+	fs.DurationVar(&opts.outdatedCooldown, "outdated-cooldown", opts.outdatedCooldown, "Cooldown before an outdated client can start another relayed session after hitting --outdated-relay-limit")
 	advertiseSTUN := fs.String("advertise-stun", "", "Comma-separated STUN servers (host:port, at most 4) sent to new clients for public-address discovery; use when this host's --stun port is unreachable from outside")
 	fs.BoolVar(&opts.blocklistEnabled, "blocklist-enabled", opts.blocklistEnabled, "Enable the built-in IP blocklist (auto-ban on abnormal behavior; forced off with --trust-source-ip=false)")
 	fs.StringVar(&opts.blocklistDB, "blocklist-db", "", "Blocklist JSON file (default ~/.remote_assist_relay_default_blocklist.json; empty = memory only)")
@@ -352,8 +378,11 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	}
 	blocklistDBSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "blocklist-db" {
+		switch f.Name {
+		case "blocklist-db":
 			blocklistDBSet = true
+		case "outdated-cooldown":
+			opts.outdatedCooldownSet = true
 		}
 	})
 	if !blocklistDBSet {
@@ -367,6 +396,18 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	}
 	if opts.codeMaxAge < 0 {
 		return relayOptions{}, fmt.Errorf("code-max-age must not be negative")
+	}
+	opts.minClientVersion = strings.TrimSpace(opts.minClientVersion)
+	if opts.minClientVersion != "" {
+		if !update.IsRelease(opts.minClientVersion) {
+			return relayOptions{}, fmt.Errorf("min-client-version %q must be a release version like v1.3.0", opts.minClientVersion)
+		}
+		if opts.outdatedRelayLimit <= 0 {
+			return relayOptions{}, fmt.Errorf("outdated-relay-limit must be positive")
+		}
+		if opts.outdatedCooldown < 0 {
+			return relayOptions{}, fmt.Errorf("outdated-cooldown must not be negative (use 0 to disable the cooldown)")
+		}
 	}
 	opts.advertiseSTUN = splitList(*advertiseSTUN)
 	if err := relay.ValidateAdvertiseSTUN(opts.advertiseSTUN); err != nil {
