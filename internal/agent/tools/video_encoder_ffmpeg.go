@@ -3,6 +3,7 @@ package tools
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -88,97 +89,218 @@ func probeFFmpegEncoders() (string, map[string]bool) {
 	return ffmpegPath, ffmpegEncoders
 }
 
-func selectVideoCodecName(family, override string, avail map[string]bool) string {
+// ---------- 硬件编码器运行时校验 ----------
+// 仅凭 `ffmpeg -encoders` 的列表会误判：Windows 上 hevc_mf 可能列出了编码器、实际提交首帧
+// 却返回 0x80004005；虚拟机/远程桌面里 NVENC/QSV 也可能没有可用设备。这里对候选编码器做一次
+// 极小的真实编码（64x64、3 帧、输出到 null），成功才认为可用；结果按进程缓存。
+
+var (
+	encoderUsableMu sync.Mutex
+	encoderUsableOK = map[string]bool{}
+)
+
+func resetEncoderUsabilityCacheForTest() {
+	encoderUsableMu.Lock()
+	encoderUsableOK = map[string]bool{}
+	encoderUsableMu.Unlock()
+}
+
+func vaapiDevice() string {
+	if d := strings.TrimSpace(os.Getenv("REMOTE_DESKTOP_VAAPI_DEVICE")); d != "" {
+		return d
+	}
+	return "/dev/dri/renderD128"
+}
+
+func isVAAPIEncoder(name string) bool { return strings.Contains(strings.ToLower(name), "vaapi") }
+
+// videoEncoderTuning 各编码器的低延迟参数；试编与正式流共用同一组参数，保证探针结论有效。
+func videoEncoderTuning(name string) []string {
+	low := strings.ToLower(name)
+	switch {
+	case strings.Contains(low, "nvenc"):
+		return []string{"-preset", "p1", "-tune", "ull", "-rc", "vbr", "-zerolatency", "1"}
+	case strings.Contains(low, "qsv"):
+		// async_depth 默认 4 会把首帧压住好几帧，实时流必须降到 1
+		return []string{"-preset", "veryfast", "-look_ahead", "0", "-async_depth", "1"}
+	case strings.Contains(low, "amf"):
+		return []string{"-quality", "speed", "-usage", "ultralowlatency"}
+	case strings.Contains(low, "videotoolbox"):
+		return []string{"-realtime", "1"}
+	}
+	return nil
+}
+
+func encoderSmokeArgs(name string) []string {
+	args := []string{"-hide_banner", "-loglevel", "error"}
+	if isVAAPIEncoder(name) {
+		args = append(args, "-vaapi_device", vaapiDevice())
+	}
+	// 256x144：部分 QSV 驱动在 64x64 这种极小分辨率下会卡死，真实流最小也有几百像素
+	args = append(args, "-f", "lavfi", "-i", "color=c=black:s=256x144:r=10", "-frames:v", "3", "-an", "-c:v", name)
+	if isVAAPIEncoder(name) {
+		args = append(args, "-vf", "format=nv12,hwupload")
+	}
+	args = append(args, videoEncoderTuning(name)...)
+	args = append(args, "-f", "null", "-")
+	return args
+}
+
+func encoderUsable(bin, name string) bool {
+	encoderUsableMu.Lock()
+	if v, ok := encoderUsableOK[name]; ok {
+		encoderUsableMu.Unlock()
+		return v
+	}
+	encoderUsableMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	ok := exec.CommandContext(ctx, bin, encoderSmokeArgs(name)...).Run() == nil
+	encoderUsableMu.Lock()
+	encoderUsableOK[name] = ok
+	encoderUsableMu.Unlock()
+	return ok
+}
+
+// autoEncoderOrder 平台默认的硬件优先顺序。H.264 保持 libx264 优先（画质/延迟更稳），
+// 仅在没有 libx264 时才用系统 MFT；H.265 只在硬件编码器真实可用时自动启用。
+func autoEncoderOrder(family, goos string) []string {
+	if family == "h265" || family == "hevc" {
+		switch goos {
+		case "windows":
+			return []string{"hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf"}
+		case "linux":
+			return []string{"hevc_nvenc", "hevc_qsv", "hevc_vaapi", "hevc_v4l2m2m"}
+		case "darwin":
+			return []string{"hevc_videotoolbox"}
+		}
+		return nil
+	}
+	switch goos {
+	case "windows":
+		return []string{"libx264", "h264_mf"}
+	case "darwin":
+		return []string{"h264_videotoolbox", "libx264"}
+	default:
+		return []string{"libx264"}
+	}
+}
+
+func selectVideoCodecName(family, override string, avail map[string]bool, usable func(string) bool) string {
+	return selectVideoCodecNameFor(family, override, avail, usable, runtime.GOOS)
+}
+
+// selectVideoCodecNameFor 同 selectVideoCodecName，但可指定平台，便于单测覆盖各 OS 的顺序。
+func selectVideoCodecNameFor(family, override string, avail map[string]bool, usable func(string) bool, goos string) string {
 	ov := strings.ToLower(strings.TrimSpace(override))
 	switch ov {
 	case "off", "0", "false", "none":
 		return ""
 	}
+	if usable == nil {
+		usable = func(string) bool { return true }
+	}
+	pick := func(name string) bool { return avail[name] && usable(name) }
+
 	if family == "h265" || family == "hevc" {
 		switch ov {
 		case "x265", "libx265":
-			if avail["libx265"] {
+			if pick("libx265") {
 				return "libx265"
 			}
 			return ""
-		case "hevc_mf":
-			if avail["hevc_mf"] {
+		case "nvenc", "hevc_nvenc":
+			if pick("hevc_nvenc") {
+				return "hevc_nvenc"
+			}
+			return ""
+		case "qsv", "hevc_qsv":
+			if pick("hevc_qsv") {
+				return "hevc_qsv"
+			}
+			return ""
+		case "amf", "hevc_amf":
+			if pick("hevc_amf") {
+				return "hevc_amf"
+			}
+			return ""
+		case "mf", "hevc_mf":
+			if pick("hevc_mf") {
 				return "hevc_mf"
 			}
 			return ""
-		case "hevc_videotoolbox":
-			if avail["hevc_videotoolbox"] {
+		case "vt", "videotoolbox", "hevc_videotoolbox":
+			if pick("hevc_videotoolbox") {
 				return "hevc_videotoolbox"
 			}
 			return ""
-		case "hevc_vaapi":
-			if avail["hevc_vaapi"] {
+		case "vaapi", "hevc_vaapi":
+			if pick("hevc_vaapi") {
 				return "hevc_vaapi"
 			}
 			return ""
-		case "hevc_nvenc":
-			if avail["hevc_nvenc"] {
-				return "hevc_nvenc"
+		case "v4l2m2m", "hevc_v4l2m2m":
+			if pick("hevc_v4l2m2m") {
+				return "hevc_v4l2m2m"
 			}
 			return ""
 		}
 		if strings.HasPrefix(ov, "h264") || ov == "x264" || ov == "libx264" {
 			return ""
 		}
-		// 自动选择时仅在存在硬件 HEVC 编码器时优先 H.265；软编 libx265 耗时是 libx264 的 5~7 倍，
-		// 仅在用户显式指定 REMOTE_DESKTOP_VIDEO_ENCODER=libx265 时启用，默认让位给高帧率 libx264。
-		var order []string
-		switch runtime.GOOS {
-		case "darwin":
-			order = []string{"hevc_videotoolbox"}
-		}
-		for _, c := range order {
-			if avail[c] {
+		// 自动：libx265 软编耗时是 libx264 的 5~7 倍，仍只在显式指定时使用。
+		for _, c := range autoEncoderOrder("h265", goos) {
+			if pick(c) {
 				return c
 			}
 		}
 		return ""
 	}
 
-	// H.264 家族
 	switch ov {
 	case "x264", "libx264":
-		if avail["libx264"] {
+		if pick("libx264") {
 			return "libx264"
 		}
 		return ""
 	case "mf", "h264_mf":
-		if avail["h264_mf"] {
+		if pick("h264_mf") {
 			return "h264_mf"
 		}
 		return ""
+	case "nvenc", "h264_nvenc":
+		if pick("h264_nvenc") {
+			return "h264_nvenc"
+		}
+		return ""
+	case "qsv", "h264_qsv":
+		if pick("h264_qsv") {
+			return "h264_qsv"
+		}
+		return ""
+	case "amf", "h264_amf":
+		if pick("h264_amf") {
+			return "h264_amf"
+		}
+		return ""
 	case "vt", "videotoolbox", "h264_videotoolbox":
-		if avail["h264_videotoolbox"] {
+		if pick("h264_videotoolbox") {
 			return "h264_videotoolbox"
 		}
 		return ""
 	case "vaapi", "h264_vaapi":
-		if avail["h264_vaapi"] {
+		if pick("h264_vaapi") {
 			return "h264_vaapi"
 		}
 		return ""
-	case "h264_nvenc":
-		if avail["h264_nvenc"] {
-			return "h264_nvenc"
+	case "v4l2m2m", "h264_v4l2m2m":
+		if pick("h264_v4l2m2m") {
+			return "h264_v4l2m2m"
 		}
 		return ""
 	}
-	var order []string
-	switch runtime.GOOS {
-	case "windows":
-		order = []string{"libx264", "h264_mf"}
-	case "darwin":
-		order = []string{"h264_videotoolbox", "libx264"}
-	default:
-		order = []string{"libx264"}
-	}
-	for _, c := range order {
-		if avail[c] {
+	for _, c := range autoEncoderOrder("h264", goos) {
+		if pick(c) {
 			return c
 		}
 	}
@@ -212,7 +334,7 @@ func newSystemVideoEncoder(family string, w, h, bitrateBps, fps int) (VideoEncod
 	if bin == "" || len(avail) == 0 {
 		return nil, errNoVideoEncoder
 	}
-	codec := selectVideoCodecName(fam, override, avail)
+	codec := selectVideoCodecName(fam, override, avail, func(c string) bool { return encoderUsable(bin, c) })
 	if codec == "" {
 		return nil, errNoVideoEncoder
 	}
@@ -231,12 +353,18 @@ func newSystemVideoEncoder(family string, w, h, bitrateBps, fps int) (VideoEncod
 }
 
 func (e *ffmpegVideoEncoder) start(bin string) error {
+	vaapi := isVAAPIEncoder(e.name)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
 		"-probesize", "32",
 		"-analyzeduration", "0",
+	}
+	if vaapi {
+		args = append(args, "-vaapi_device", vaapiDevice())
+	}
+	args = append(args,
 		"-f", "rawvideo",
 		"-pix_fmt", "rgba",
 		"-s", fmt.Sprintf("%dx%d", e.w, e.h),
@@ -245,11 +373,21 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 		"-an",
 		"-vsync", "0",
 		"-c:v", e.name,
-		"-pix_fmt", "yuv420p",
-		"-b:v", strconv.Itoa(e.bitrateBps),
-		"-g", strconv.Itoa(e.fps * 2),
-		"-bf", "0",
+	)
+	if vaapi {
+		// VAAPI 编码器只吃硬件帧：RGBA 先转 NV12 再上传 GPU
+		args = append(args, "-vf", "format=nv12,hwupload")
+	} else {
+		args = append(args, "-pix_fmt", "yuv420p")
 	}
+	args = append(args, "-b:v", strconv.Itoa(e.bitrateBps))
+	hw := e.name != "libx264" && e.name != "libx265"
+	if hw {
+		// 硬件编码器用 VBR + 半码率 VBV，压低首帧/突发延迟
+		args = append(args, "-maxrate", strconv.Itoa(e.bitrateBps), "-bufsize", strconv.Itoa(e.bitrateBps/2))
+	}
+	args = append(args, "-g", strconv.Itoa(e.fps*2), "-bf", "0")
+	args = append(args, videoEncoderTuning(e.name)...)
 	if e.family == "h265" {
 		if e.name == "libx265" {
 			args = append(args, "-preset", "ultrafast", "-tune", "zerolatency",
@@ -538,6 +676,10 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 	timeout := 1500 * time.Millisecond
 	if firstFrame {
 		timeout = 3500 * time.Millisecond
+		// 硬件编码器首次初始化（驱动/设备上下文）明显更慢，实测 QSV 约 2.8s，给足余量
+		if e.name != "libx264" && e.name != "libx265" {
+			timeout = 6000 * time.Millisecond
+		}
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

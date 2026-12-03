@@ -169,13 +169,13 @@ func TestHEVCAnnexBNALUtils(t *testing.T) {
 
 func TestSelectVideoCodecNameH265AndH264(t *testing.T) {
 	avail := map[string]bool{"hevc_mf": true, "libx265": true, "h264_mf": true, "libx264": true}
-	if got := selectVideoCodecName("h265", "libx265", avail); got != "libx265" {
+	if got := selectVideoCodecName("h265", "libx265", avail, alwaysUsable); got != "libx265" {
 		t.Fatalf("h265 显式覆盖失败: %s", got)
 	}
-	if got := selectVideoCodecName("h264", "", avail); got != "libx264" {
+	if got := selectVideoCodecName("h264", "", avail, alwaysUsable); got != "libx264" {
 		t.Fatalf("h264 默认应选 libx264: %s", got)
 	}
-	if got := selectVideoCodecName("h265", "off", avail); got != "" {
+	if got := selectVideoCodecName("h265", "off", avail, alwaysUsable); got != "" {
 		t.Fatalf("off 应禁用编码器: %s", got)
 	}
 }

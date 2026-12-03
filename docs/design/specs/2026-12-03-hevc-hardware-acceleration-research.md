@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-03
 - **分支 / Worktree**：`feat/desktop-evolution`（`D:/src/rat-desktop-evolution`）
-- **状态**：调研完成，待评审后实施
+- **状态**：调研完成，M10 + M11 已实施并真机验证（见第 9 节）
 
 ---
 
@@ -145,3 +145,28 @@
 | 验证 | 四类真机 + 文档 | 0.5 天 |
 
 建议先做 M10（收益最大：4K 从"跑不动"到"流畅且省流量"），M11 紧随其后。两项都保持"探测不到硬件就回落"的红线，不影响现有用户。
+
+---
+
+## 9. 实施结果（M10 + M11）
+
+**M10 已落地**：`encoderUsable` 对候选编码器做 256x144×3 帧的真实试编并缓存结果；Windows 自动顺序 `hevc_nvenc → hevc_qsv → hevc_amf → hevc_mf`，Linux 为 `hevc_nvenc → hevc_qsv → hevc_vaapi → hevc_v4l2m2m`，macOS 为 `hevc_videotoolbox`，全部失败则回落 H.264/JPEG。各后端带低延迟参数（NVENC p1/ull/zerolatency、QSV veryfast/look_ahead=0/async_depth=1、AMF speed/ultralowlatency、VT realtime=1、VAAPI 自动 `hwupload`）。
+
+**M11 已落地**：HEVC 码率系数 0.65（4K 16M→10.4M、2K 10M→6.5M、1080p 6M→3.9M、720p 3.5M→2.3M）；客户端 codec level 按分辨率分档（≤720p L93、1080p L120、2K L150、4K L153），并按探测结果传 `hardwareAcceleration`；状态面板显示实际编码器。
+
+**真机实测（Intel Iris Xe + ffmpeg 8.0.1）**：
+
+| 项目 | 结果 |
+|---|---|
+| 试编 | `hevc_qsv` 可用；`hevc_mf`/`hevc_nvenc` 探针失败被正确跳过 |
+| 自动选择 | `newSystemVideoEncoder("h265")` 选中 `hevc_qsv` |
+| 编码耗时 | 首帧 2.8s（QSV 设备初始化），后续 5~7ms/帧 |
+| 端到端 | GUI 实连协商 **H.265**，面板显示 `硬编 QSV · 浏览器硬解`，采集 `DXGI 桌面复制` |
+| 码率 | 720p 静止 4~105 KB/s、有变化时约 150 KB/s（此前 H.264 同条件 245~391 KB/s） |
+
+**实施中修正的两个坑**：
+
+1. 试编不能用 64x64：本机 QSV 驱动在极小分辨率下会卡死，改为 256x144。
+2. QSV 默认 `async_depth=4` 会把首帧压住数帧导致超时：固定 `async_depth=1`；硬件编码器首帧等待放宽到 6s。
+
+回归：H.264 默认仍为 `libx264`，行为不变；`REMOTE_DESKTOP_VIDEO_ENCODER` 显式覆盖保留，并扩展了 qsv/amf/v4l2m2m 别名。

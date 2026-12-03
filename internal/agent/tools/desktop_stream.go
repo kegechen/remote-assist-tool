@@ -369,6 +369,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		venc          VideoEncoder
 		vencCodec     uint8
 		vencW, vencH  int
+		vencFam       string
 		videoDisabled = len(videoPrefs) == 0
 	)
 	defer func() {
@@ -492,9 +493,10 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				}
 				if venc == nil {
 					for _, pref := range videoPrefs {
-						e, err := makeEncoder(pref, ew, eh, ladder.current().BitrateBps, a.MaxFPS)
+						// HEVC 用 0.65 系数压码率；H.264 保持原阶梯
+						e, err := makeEncoder(pref, ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, pref), a.MaxFPS)
 						if err == nil {
-							venc, vencW, vencH = e, ew, eh
+							venc, vencW, vencH, vencFam = e, ew, eh, pref
 							if pref == "h265" {
 								vencCodec = DesktopCodecH265
 							} else {
@@ -507,7 +509,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 						videoDisabled = true
 					}
 				} else if vencW != ew || vencH != eh {
-					if err := venc.Reconfigure(ew, eh, ladder.current().BitrateBps, a.MaxFPS); err != nil {
+					if err := venc.Reconfigure(ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, vencFam), a.MaxFPS); err != nil {
 						venc.Close()
 						venc = nil
 						videoDisabled = true

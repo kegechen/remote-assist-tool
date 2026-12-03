@@ -24,6 +24,19 @@ func TestWebAssetsDeskToolbar(t *testing.T) {
 	if len(blocks) == 0 {
 		t.Fatal("IndexHTML 中未找到 script 块")
 	}
+	// 防止 #desk-bar 漏闭合导致 #desk-view 被吞进水平 flex 工具栏
+	html := string(IndexHTML)
+	barStart := strings.Index(html, `<div id="desk-bar">`)
+	viewStart := strings.Index(html, `<div id="desk-view"`)
+	if barStart < 0 || viewStart <= barStart {
+		t.Fatalf("未找到 #desk-bar 或 #desk-view 顺序异常: bar=%d view=%d", barStart, viewStart)
+	}
+	seg := html[barStart:viewStart]
+	opens := strings.Count(seg, "<div")
+	closes := strings.Count(seg, "</div>")
+	if opens != closes {
+		t.Fatalf("#desk-bar 到 #desk-view 之间的 div 标签未闭合: open=%d close=%d（会导致画面和工具栏排在同一行）", opens, closes)
+	}
 	var src strings.Builder
 	for _, b := range blocks {
 		src.WriteString(b)
@@ -32,6 +45,7 @@ func TestWebAssetsDeskToolbar(t *testing.T) {
 	src.WriteString(`
 globalThis.__desk = typeof desk !== 'undefined' ? desk : null;
 globalThis.__deskState = typeof deskState !== 'undefined' ? deskState : null;
+globalThis.__deskHEVC = typeof deskHEVCCodecStrings !== 'undefined' ? deskHEVCCodecStrings : null;
 globalThis.__setPeer = function (h) { peerHost = h; connected = true; };
 `)
 
@@ -75,6 +89,13 @@ const need = (cond, msg) => { if (!cond) { say('FAIL: ' + msg); fail = 1; } };
 const fire = (el) => el.onclick({ stopPropagation() {} });
 
 globalThis.__setPeer('mike@Mike-PC Windows 11 amd64');
+
+// 0) HEVC codec level 随分辨率分档，避免 4K 用 L93 被解码器拒绝
+need(globalThis.__deskHEVC(1280)[0] === 'hev1.1.6.L93.B0', '720p 应使用 L93，实际 ' + globalThis.__deskHEVC(1280)[0]);
+need(globalThis.__deskHEVC(1920)[0] === 'hev1.1.6.L120.B0', '1080p 应使用 L120，实际 ' + globalThis.__deskHEVC(1920)[0]);
+need(globalThis.__deskHEVC(2560)[0] === 'hev1.1.6.L150.B0', '2K 应使用 L150，实际 ' + globalThis.__deskHEVC(2560)[0]);
+need(globalThis.__deskHEVC(3840)[0] === 'hev1.1.6.L153.B0', '4K 应使用 L153，实际 ' + globalThis.__deskHEVC(3840)[0]);
+need(globalThis.__deskHEVC(3840)[1].indexOf('hvc1.1.6.L153') === 0, '应同时提供 hvc1 变体');
 
 // 1) 默认收起
 need(q('#deskMoreTxt').textContent === '更多', '第二排应默认收起（按钮文案=更多），实际 ' + q('#deskMoreTxt').textContent);
