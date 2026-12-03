@@ -16,9 +16,10 @@ import (
 // MCPClient 把 remote help --mcp-stdio 子进程包装成一个 JSON-RPC over stdio 的 MCP client。
 // GUI 后端用它来 initialize / connect / tools/call，等价于 Claude/opencode 与 MCP server 的协议。
 type MCPClient struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-	out   *bufio.Scanner
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	writeMu sync.Mutex
+	out     *bufio.Scanner
 
 	mu       sync.Mutex
 	nextID   int64
@@ -328,7 +329,10 @@ func (c *MCPClient) callStream(ctx context.Context, method string, params map[st
 	}
 	b = append(b, '\n')
 
-	if _, err := c.stdin.Write(b); err != nil {
+	c.writeMu.Lock()
+	_, err = c.stdin.Write(b)
+	c.writeMu.Unlock()
+	if err != nil {
 		return nil, fmt.Errorf("write to mcp: %w", err)
 	}
 
@@ -364,8 +368,86 @@ func (c *MCPClient) notify(method string, params map[string]any) error {
 		return err
 	}
 	b = append(b, '\n')
+	c.writeMu.Lock()
 	_, err = c.stdin.Write(b)
+	c.writeMu.Unlock()
 	return err
+}
+
+// DispatchTool 同步将一次 tools/call 写入 MCP stdin（严格保序），并在后台等待响应完成后回调 onDone。
+// 用于远程桌面键鼠输入管线化：消除每次 input 串行等待一个完整 RTT 的顿挫。
+func (c *MCPClient) DispatchTool(ctx context.Context, name string, args map[string]any, onDone func(error)) error {
+	rawArgs, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	id := c.nextID
+	c.nextID++
+	ch := make(chan rpcResponse, 1)
+	c.pending[id] = ch
+	c.mu.Unlock()
+
+	paramsBytes, _ := json.Marshal(map[string]any{
+		"name":      name,
+		"arguments": json.RawMessage(rawArgs),
+	})
+	req := rpcRequest{JSONRPC: "2.0", ID: id, Method: "tools/call", Params: paramsBytes}
+	b, err := json.Marshal(req)
+	if err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return err
+	}
+	b = append(b, '\n')
+
+	c.writeMu.Lock()
+	_, err = c.stdin.Write(b)
+	c.writeMu.Unlock()
+	if err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return fmt.Errorf("write to mcp: %w", err)
+	}
+
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.pending, id)
+			c.mu.Unlock()
+		}()
+		var callErr error
+		select {
+		case <-ctx.Done():
+			callErr = ctx.Err()
+		case <-c.done:
+			callErr = fmt.Errorf("mcp process exited")
+		case r := <-ch:
+			if r.Error != nil {
+				callErr = fmt.Errorf("%s", r.Error.Message)
+			} else if len(r.Result) > 0 {
+				var tr struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				}
+				if json.Unmarshal(r.Result, &tr) == nil && tr.IsError {
+					msg := "input tool failed"
+					if len(tr.Content) > 0 && tr.Content[0].Text != "" {
+						msg = tr.Content[0].Text
+					}
+					callErr = fmt.Errorf("%s", msg)
+				}
+			}
+		}
+		if onDone != nil {
+			onDone(callErr)
+		}
+	}()
+	return nil
 }
 
 // Close 终止子进程。幂等：重复调用安全，并发调用也安全。

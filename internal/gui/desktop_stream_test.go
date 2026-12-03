@@ -77,3 +77,18 @@ func TestHandleDesktopStreamUnknownToolReturns501(t *testing.T) {
 		t.Fatalf("旧版不支持 desktop_stream 应返回 501，实际 %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestDesktopEventsOnlyMove(t *testing.T) {
+	if !desktopEventsOnlyMove([]any{map[string]any{"type": "move", "x": 0.1, "y": 0.2}}) {
+		t.Fatal("纯 move 批次应返回 true")
+	}
+	if desktopEventsOnlyMove([]any{
+		map[string]any{"type": "move", "x": 0.1, "y": 0.2},
+		map[string]any{"type": "down", "button": "left"},
+	}) {
+		t.Fatal("包含点击的批次不能判定为纯 move")
+	}
+	if desktopEventsOnlyMove([]any{}) || desktopEventsOnlyMove(nil) {
+		t.Fatal("空事件列表不应返回 true")
+	}
+}

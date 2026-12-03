@@ -88,7 +88,7 @@ let fail = 0;
 const need = (cond, msg) => { if (!cond) { say('FAIL: ' + msg); fail = 1; } };
 const fire = (el) => el.onclick({ stopPropagation() {} });
 
-globalThis.__setPeer('mike@Mike-PC Windows 11 amd64');
+globalThis.__setPeer('alice@workstation Windows 11 amd64');
 
 // 0) HEVC codec level 随分辨率分档，避免 4K 用 L93 被解码器拒绝
 need(globalThis.__deskHEVC(1280)[0] === 'hev1.1.6.L93.B0', '720p 应使用 L93，实际 ' + globalThis.__deskHEVC(1280)[0]);
@@ -123,11 +123,11 @@ await new Promise(r => setTimeout(r, 1100));
 need(q('#deskSig').dataset.s === 'ok', '低延迟应恢复 ok，实际 ' + q('#deskSig').dataset.s);
 
 // 5) 状态面板字段
-Object.assign(globalThis.__desk, { mode: 'H.265', encId: 3, capId: 1, procMs: 12, bps: 3 * 1024 * 1024, seqGot: 120, seqGap: 1, rtt: 20, dec: { h265: 'hw', h264: 'hw' } });
+Object.assign(globalThis.__desk, { mode: 'H.265', encId: 3, capId: 1, procMs: 12, bps: 3 * 1024 * 1024, fps: '24.5', res: '1632x918（源 1920x1080）', seqGot: 120, seqGap: 1, rtt: 20, dec: { h265: 'hw', h264: 'hw' } });
 fire(q('#deskSig'));
 const html = q('#deskInfo').innerHTML || '';
 need(q('#deskInfo').hidden === false, '点击信号应展开状态面板');
-for (const kw of ['远端系统', 'mike@Mike-PC', '网络延时', '帧延时', '丢包率', '带宽占用', '编解码器', '编码模式', '采集方式', '硬编 QSV', '浏览器硬解', 'H.265', 'DXGI 桌面复制']) {
+for (const kw of ['远端系统', 'alice@workstation', '网络延时', '帧延时', '丢帧率', '实时帧率', '24.5 fps', '画面分辨率', '1632x918', '带宽占用', '编解码器', '编码模式', '采集方式', '硬编 QSV', '浏览器硬解', 'H.265', 'DXGI 桌面复制']) {
   need(html.indexOf(kw) >= 0, '状态面板缺少字段：' + kw);
 }
 need(/0\.[0-9]%/.test(html), '丢包率未显示百分比');

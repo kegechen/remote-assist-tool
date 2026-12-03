@@ -164,6 +164,29 @@ need(a.cmdline === 'C:\\\\alpha.exe -x', '命令行未合并');
 need(g.cmdline === 'C:\\\\gamma.exe', '无 cmdline 行的命令行补全失败');
 need(ps.stats === true, 'statsMode 未置位');
 need(ps.total === 3, 'total');
+
+// 静默自动刷新时：即使 exec 采样比 process_list 晚到，也不得把已有 CPU/命令行/stats 清空闪烁
+const origFetch = globalThis.fetch;
+let midStats = null, midCpu = null, midCmd = null;
+globalThis.fetch = async (url, opts) => {
+  const body = JSON.parse(opts.body);
+  if (body.tool === 'exec') {
+    await new Promise(r => setTimeout(r, 40));
+    if (midStats === null) {
+      const aMid = ps.rows.find(r => r.pid === 100);
+      midStats = ps.stats;
+      midCpu = aMid ? aMid.cpu : null;
+      midCmd = aMid ? aMid.cmdline : '';
+    }
+  }
+  return origFetch(url, opts);
+};
+await globalThis.__loadProc(true);
+globalThis.fetch = origFetch;
+need(midStats === true, '静默刷新期间 stats 不应闪退为 false，实际 ' + midStats);
+need(midCpu !== null, '静默刷新期间 CPU 不应被清空为 null');
+need(midCmd === 'C:\\\\alpha.exe -x', '静默刷新期间命令行不应被清空，实际 ' + midCmd);
+
 if (fail) process.exit(1);
 say('PAGE JS OK');
 process.exit(0);

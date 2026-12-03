@@ -70,6 +70,12 @@ type Server struct {
 	previewMu    sync.Mutex
 	previewLoads map[string]*previewLoad
 
+	// 远程桌面低延迟输入管线（严格保序 + 最多 6 路在途）
+	inputMu      sync.Mutex
+	inputSem     chan struct{}
+	inputErrMu   sync.Mutex
+	inputLastErr string
+
 	// SSE 广播
 	sseMu   sync.Mutex
 	sseSubs map[chan string]struct{}
@@ -87,6 +93,7 @@ func NewServer(binPath, defaultServer string) *Server {
 		binPath:       binPath,
 		defaultServer: strings.TrimSpace(defaultServer),
 		token:         randomToken(),
+		inputSem:      make(chan struct{}, 6),
 		sseSubs:       make(map[chan string]struct{}),
 		previewCache:  defaultPreviewCacheDir(),
 		previewLoads:  make(map[string]*previewLoad),
@@ -114,6 +121,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/call", s.handleCall)
 	mux.HandleFunc("/api/exec/stream", s.handleExecStream)
 	mux.HandleFunc("/api/desktop/stream", s.handleDesktopStream)
+	mux.HandleFunc("/api/desktop/input", s.handleDesktopInput)
 	mux.HandleFunc("/api/pty/open", s.handlePTYOpen)
 	mux.HandleFunc("/api/pty/write", s.handlePTYWrite)
 	mux.HandleFunc("/api/pty/resize", s.handlePTYResize)
