@@ -551,7 +551,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	client := s.client
 	connected := s.connected
 	result := map[string]any{
-		"ok": connected, "connected": connected, "server": s.effectiveSrv, "session_id": s.sessionID,
+		"ok": connected, "connected": connected, "server": s.effectiveSrv, "default_server": s.defaultServer, "session_id": s.sessionID,
 		"peer_host": s.peerHost, "peer_version": s.peerVersion, "help_version": s.helpVersion, "p2p": s.p2p,
 		"p2p_path":      s.p2pPath,
 		"proto_version": s.protoVersion,

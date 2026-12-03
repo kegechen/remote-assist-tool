@@ -130,6 +130,8 @@ button.ghost{height:32px;padding:0 13px}
 #status::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--dim);flex:none}
 #status.ok{background:rgba(var(--ok-rgb),.14);border-color:rgba(var(--ok-rgb),.38);color:var(--ok)}
 #status.ok::before{background:var(--ok);box-shadow:0 0 0 3px rgba(var(--ok-rgb),.2)}
+#status.ok.relay{background:var(--fill);border-color:var(--line-s);color:var(--text)}
+#status.ok.relay::before{background:var(--text);box-shadow:none}
 #status.bad{background:rgba(var(--err-rgb),.14);border-color:rgba(var(--err-rgb),.4);color:var(--err)}
 #status.bad::before{background:var(--err)}
 #status:disabled{cursor:default;opacity:1}
@@ -448,8 +450,26 @@ function dropFromErr(s){
   return '';
 }
 es.addEventListener('connected',()=>{dropInfo=null;setStatus(true,'已连接');loadDrives();termOnConnected();refreshProto()});
-// 自动重连后协议版本可能变化（对端升级后会重新协商为 v2），以后端状态为准刷新兼容模式标识。
-async function refreshProto(){const r=await api('/api/status',{});if(!connected||!r||!r.connected||!r.proto_version)return;protoLegacy=String(r.proto_version)==='1';setCompat(protoLegacy)}
+function applyTransportBadge(r){
+  if(!connected||!r||!r.connected)return;
+  const direct=!!(r.p2p&&r.p2p_path!=='udp_relay');
+  const udpRelay=!!(r.p2p&&r.p2p_path==='udp_relay');
+  status.textContent=direct?'已连接 · P2P':(udpRelay?'已连接 · UDP中转':'已连接 · 中转');
+  status.className=direct?'ok':'ok relay';
+}
+let transportPollTimer=null;
+function scheduleTransportPoll(){
+  if(transportPollTimer){clearInterval(transportPollTimer);transportPollTimer=null}
+  if(!connected)return;
+  transportPollTimer=setInterval(()=>{if(!connected){clearInterval(transportPollTimer);transportPollTimer=null;return}refreshProto()},10000);
+}
+// 自动重连或后台 P2P 升级后刷新协议版本与传输路径（P2P 绿色 / 中转 黑色）。
+async function refreshProto(){
+  const r=await api('/api/status',{});
+  if(!connected||!r||!r.connected)return;
+  if(r.proto_version){protoLegacy=String(r.proto_version)==='1';setCompat(protoLegacy)}
+  applyTransportBadge(r);
+}
 es.addEventListener('disconnected',()=>{setStatus(false,'已断开');termOnDisconnected()});
 es.addEventListener('reconnecting',e=>{
   const d=parseDrop(e);dropInfo=d;
@@ -504,6 +524,7 @@ function connectionRow(label,value,cls){return'<div class="conn-row"><span class
 async function showConnectionInfo(){
   if(!connected)return;const panel=$('#conn-info');panel.style.display='block';panel.innerHTML='<div class="conn-title"><span>连接状态</span><span class="meta">测量中...</span></div>';
   const r=await api('/api/status',{});if(!r.connected){panel.innerHTML='<div class="conn-title"><span>连接状态</span></div>'+connectionRow('状态','已断开');return}
+  applyTransportBadge(r);
   const mode=r.p2p?(r.p2p_path==='udp_relay'?'UDP 中继':'P2P 直连'):'中继转发',latency=r.latency_ms!==undefined?r.latency_ms+' ms':'不可用';
   panel.innerHTML='<div class="conn-title"><span>连接状态</span><span class="ok">'+esc(mode)+'</span></div>'+
     connectionRow('服务器',r.server)+connectionRow('传输',mode,r.p2p&&r.p2p_path!=='udp_relay'?'transport-p2p':'')+connectionRow('往返延迟',latency)+
@@ -590,6 +611,15 @@ es.addEventListener('connect-fallback',()=>{if(connecting)connToastShow('retry',
 function loadServerMemo(){try{const v=localStorage.getItem('ra-relay');const e=document.getElementById('server');if(v&&e&&!e.value)e.value=v}catch(_){}}
 function saveServerMemo(v){try{if(v)localStorage.setItem('ra-relay',v);else localStorage.removeItem('ra-relay')}catch(_){}}
 loadServerMemo();
+// 同步后端环境变量 REMOTE_RELAY_SERVER 到界面输入框与占位提示，避免输入框看似为空却在后台暗中连向其它中转。
+if(TOKEN&&typeof fetch==='function'){
+  fetch('/api/status',{headers:{'X-Auth-Token':TOKEN}}).then(r=>r.ok?r.json():null).then(d=>{
+    if(!d||!d.default_server)return;
+    const e=document.getElementById('server');if(!e)return;
+    e.placeholder='默认: '+d.default_server;
+    if(!e.value)e.value=d.default_server;
+  }).catch(()=>{});
+}
 async function doConnect(allowLegacy){
   if(connecting)return;
   const code=$('#code').value.trim(),server=$('#server').value.trim(),noauth=$('#noauth').checked;
@@ -613,7 +643,7 @@ async function doConnect(allowLegacy){
     saveServerMemo(server);
     const d=parseMCP(r.result);
     protoLegacy=String(d.proto_version||'')==='1';
-    setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();window.PtyTerm&&PtyTerm.connected();openTerm();termOnConnected();
+    setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();window.PtyTerm&&PtyTerm.connected();openTerm();termOnConnected();refreshProto();scheduleTransportPoll();
     if(protoLegacy||r.fallback){
       const m='对端是旧版，已用兼容模式连接：安全性较低，仅限可信网络';
       connToastShow('warn',m,'协议版本 v1（AAD 绑定、强制密文参数、抗重放已关闭）',9000);
