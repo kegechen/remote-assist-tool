@@ -224,34 +224,95 @@ var uinputShiftedASCII = map[rune]rune{
 	'_': '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': '\'', '<': ',', '>': '.', '?': '/', '~': '`',
 }
 
-func (u *linuxUinput) text(s string) error {
+func (u *linuxUinput) typeASCIIRune(r rune) error {
 	if err := u.ensureOpen(); err != nil {
 		return err
 	}
-	for _, r := range s {
-		if r > 127 {
-			return errors.New("Wayland uinput 文本注入当前仅支持 ASCII 字符")
-		}
-		needShift := r >= 'A' && r <= 'Z'
-		lookup := string(r)
-		if base, ok := uinputShiftedASCII[r]; ok {
-			needShift = true
-			lookup = string(base)
-		}
-		kc, ok := evdevKeycodeForKey(lookup)
-		if !ok {
-			continue
-		}
-		if needShift {
-			_ = u.emit(evKey, 42 /*KEY_LEFTSHIFT*/, 1)
-		}
-		_ = u.emit(evKey, kc, 1)
-		_ = u.syn()
-		_ = u.emit(evKey, kc, 0)
-		if needShift {
-			_ = u.emit(evKey, 42, 0)
+	if r == '\r' || r == '\n' {
+		return u.tapKey(28 /*KEY_ENTER*/, false)
+	}
+	if r == '\t' {
+		return u.tapKey(15 /*KEY_TAB*/, false)
+	}
+	needShift := r >= 'A' && r <= 'Z'
+	lookup := string(r)
+	if base, ok := uinputShiftedASCII[r]; ok {
+		needShift = true
+		lookup = string(base)
+	}
+	kc, ok := evdevKeycodeForKey(lookup)
+	if !ok {
+		return fmt.Errorf("unmapped ascii rune %q", r)
+	}
+	return u.tapKey(kc, needShift)
+}
+
+func (u *linuxUinput) tapKey(kc uint16, withShift bool) error {
+	if withShift {
+		if err := u.emit(evKey, 42 /*KEY_LEFTSHIFT*/, 1); err != nil {
+			return err
 		}
 		if err := u.syn(); err != nil {
+			return err
+		}
+	}
+	if err := u.emit(evKey, kc, 1); err != nil {
+		return err
+	}
+	if err := u.syn(); err != nil {
+		return err
+	}
+	if err := u.emit(evKey, kc, 0); err != nil {
+		return err
+	}
+	if err := u.syn(); err != nil {
+		return err
+	}
+	if withShift {
+		if err := u.emit(evKey, 42, 0); err != nil {
+			return err
+		}
+		if err := u.syn(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (u *linuxUinput) pasteCtrlV() error {
+	if err := u.ensureOpen(); err != nil {
+		return err
+	}
+	if err := u.emit(evKey, 29 /*KEY_LEFTCTRL*/, 1); err != nil {
+		return err
+	}
+	if err := u.syn(); err != nil {
+		return err
+	}
+	if err := u.emit(evKey, 47 /*KEY_V*/, 1); err != nil {
+		return err
+	}
+	if err := u.syn(); err != nil {
+		return err
+	}
+	if err := u.emit(evKey, 47, 0); err != nil {
+		return err
+	}
+	if err := u.syn(); err != nil {
+		return err
+	}
+	if err := u.emit(evKey, 29, 0); err != nil {
+		return err
+	}
+	return u.syn()
+}
+
+func (u *linuxUinput) text(s string) error {
+	for _, r := range s {
+		if r > 127 {
+			return errors.New("uinput non-ascii")
+		}
+		if err := u.typeASCIIRune(r); err != nil {
 			return err
 		}
 	}

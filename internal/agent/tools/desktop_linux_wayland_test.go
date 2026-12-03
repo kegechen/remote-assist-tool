@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -127,6 +128,17 @@ func TestPickWaylandSocketName(t *testing.T) {
 	}
 	if got := pickWaylandSocketName("", []string{"bus", "wayland-0", "treeland.socket"}); got != "wayland-0" {
 		t.Fatalf("同时存在时应优先标准 wayland-0: %s", got)
+	}
+}
+
+func TestWaylandBuildUnicodeKeymap(t *testing.T) {
+	km := string(wlBuildUnicodeKeymap('中'))
+	if !strings.Contains(km, "xkb_keymap") || !strings.Contains(km, "U4E2D") || km[len(km)-1] != 0 {
+		t.Fatalf("生成的 XKB keymap 不符合预期: %q", km)
+	}
+	km2 := string(wlBuildUnicodeKeymap('！'))
+	if !strings.Contains(km2, "UFF01") {
+		t.Fatalf("全角符号 keymap 缺少 UFF01: %q", km2)
 	}
 }
 

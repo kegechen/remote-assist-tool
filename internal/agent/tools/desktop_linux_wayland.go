@@ -8,7 +8,9 @@ import (
 	"image"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -32,6 +34,9 @@ type waylandBackend struct {
 	shmID        uint32
 	screencopyID uint32
 	screencopyV  uint32
+	seatID       uint32
+	vkbMgrID     uint32
+	vkbID        uint32
 	outputs      []*wlOutputInfo
 	lastFrames   map[int]*image.RGBA
 	rxBuf        []byte
@@ -83,6 +88,9 @@ func (w *waylandBackend) drop() {
 	w.shmID = 0
 	w.screencopyID = 0
 	w.screencopyV = 0
+	w.seatID = 0
+	w.vkbMgrID = 0
+	w.vkbID = 0
 	w.outputs = nil
 	w.lastFrames = map[int]*image.RGBA{}
 	w.rxBuf = nil
@@ -222,6 +230,18 @@ func (w *waylandBackend) ensureConn() error {
 			}
 			if id, e := bindGlobal(name, iface, useVer); e == nil {
 				w.outputs = append(w.outputs, &wlOutputInfo{globalName: name, objID: id})
+			}
+		case "wl_seat":
+			if w.seatID == 0 {
+				if id, e := bindGlobal(name, iface, 1); e == nil {
+					w.seatID = id
+				}
+			}
+		case "zwp_virtual_keyboard_manager_v1":
+			if w.vkbMgrID == 0 {
+				if id, e := bindGlobal(name, iface, 1); e == nil {
+					w.vkbMgrID = id
+				}
 			}
 		}
 	})
@@ -487,8 +507,90 @@ func (w *waylandBackend) key(name string, up bool) error {
 	return w.uinput.key(name, up)
 }
 
+// typeUnicodeRuneLocked 通过 zwp_virtual_keyboard_v1 动态单键 XKB keymap 原生输入任意 Unicode 字符
+// （无需剪贴板，支持锁屏/密码框/中文/全角符号）；若合成器未暴露虚拟键盘协议则返回错误供调用方回落剪贴板。
+func (w *waylandBackend) typeUnicodeRuneLocked(r rune) error {
+	if err := w.ensureConn(); err != nil {
+		return err
+	}
+	if w.vkbMgrID == 0 || w.seatID == 0 {
+		return errors.New("compositor does not expose zwp_virtual_keyboard_manager_v1")
+	}
+	if w.vkbID == 0 {
+		id := w.allocID()
+		var p []byte
+		p = wlAppendUint32(p, w.seatID)
+		p = wlAppendUint32(p, id)
+		// zwp_virtual_keyboard_manager_v1.create_virtual_keyboard(op=0: seat, id)
+		if err := w.send(wlEncodeMsg(w.vkbMgrID, 0, p)); err != nil {
+			w.drop()
+			return err
+		}
+		w.vkbID = id
+	}
+	km := wlBuildUnicodeKeymap(r)
+	tmpFile, err := os.CreateTemp("", "rat-wl-xkb-*")
+	if err != nil {
+		return err
+	}
+	_ = os.Remove(tmpFile.Name())
+	defer tmpFile.Close()
+	if _, err := tmpFile.Write(km); err != nil {
+		return err
+	}
+	if _, err := tmpFile.Seek(0, 0); err != nil {
+		return err
+	}
+	// zwp_virtual_keyboard_v1.keymap(op=0: format=1 XKB_V1, fd via SCM_RIGHTS, size)
+	var kp []byte
+	kp = wlAppendUint32(kp, 1)
+	kp = wlAppendUint32(kp, uint32(len(km)))
+	if err := w.send(wlEncodeMsg(w.vkbID, 0, kp), int(tmpFile.Fd())); err != nil {
+		w.drop()
+		return err
+	}
+	// zwp_virtual_keyboard_v1.key(op=1: time, key=1 [xkb 9], state=1/0)
+	ts := uint32(time.Now().UnixMilli())
+	for _, state := range []uint32{1, 0} {
+		var p []byte
+		p = wlAppendUint32(p, ts)
+		p = wlAppendUint32(p, 1)
+		p = wlAppendUint32(p, state)
+		if err := w.send(wlEncodeMsg(w.vkbID, 1, p)); err != nil {
+			w.drop()
+			return err
+		}
+	}
+	return w.roundtrip(2*time.Second, nil)
+}
+
+func (w *waylandBackend) pasteViaWlCopyLocked(s string) error {
+	bin, err := exec.LookPath("wl-copy")
+	if err != nil {
+		return errors.New("Wayland 合成器不支持 zwp_virtual_keyboard_v1 且未找到 wl-copy，无法注入非 ASCII 文本")
+	}
+	cmd := exec.Command(bin)
+	cmd.Stdin = strings.NewReader(s)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("wl-copy failed: %w", err)
+	}
+	return w.uinput.pasteCtrlV()
+}
+
 func (w *waylandBackend) text(s string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.uinput.text(s)
+	for _, r := range s {
+		if r <= 127 {
+			if err := w.uinput.typeASCIIRune(r); err == nil {
+				continue
+			}
+		}
+		if err := w.typeUnicodeRuneLocked(r); err == nil {
+			continue
+		}
+		// 兜底：整串剩余非 ASCII 字符通过 wl-copy + Ctrl+V 粘贴
+		return w.pasteViaWlCopyLocked(string(r))
+	}
+	return nil
 }

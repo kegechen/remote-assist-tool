@@ -219,3 +219,15 @@ func evdevKeycodeForKey(name string) (uint16, bool) {
 	}
 	return 0, false
 }
+
+// wlBuildUnicodeKeymap 构造单键 XKB keymap（NUL 结尾），将 keycode 9 (evdev 1) 映射到任意 Unicode 码点。
+// 供 zwp_virtual_keyboard_v1 在 Wayland 合成器下原生输入中文、全角符号或任意 Unicode 字符。
+func wlBuildUnicodeKeymap(r rune) []byte {
+	s := fmt.Sprintf("xkb_keymap {\n"+
+		"xkb_keycodes \"(unnamed)\" { minimum = 8; maximum = 255; <K1> = 9; };\n"+
+		"xkb_types \"(unnamed)\" { virtual_modifiers NumLock; type \"ONE_LEVEL\" { modifiers = none; }; };\n"+
+		"xkb_compatibility \"(unnamed)\" { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); }; };\n"+
+		"xkb_symbols \"(unnamed)\" { key <K1> { [ U%04X ] }; };\n"+
+		"};\n\x00", r)
+	return []byte(s)
+}
