@@ -35,6 +35,8 @@ func (s *Server) serveDesktopStream(w http.ResponseWriter, r *http.Request, c pt
 	if args == nil {
 		args = map[string]any{}
 	}
+	// MCP server 与 share daemon 按 args.stream=true 启用流式分块通道。
+	args["stream"] = true
 	flusher, _ := w.(http.Flusher)
 
 	started := false

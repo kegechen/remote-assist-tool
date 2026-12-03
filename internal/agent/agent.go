@@ -90,8 +90,8 @@ func defaultToolTimeout(tool string) time.Duration {
 	case "stat", "list_dir", "process_list", "process_kill", "tail_log", "glob", "screen_capture", "input",
 		"pty_write", "pty_resize", "pty_close":
 		return 30 * time.Second
-	case "pty_open":
-		// 终端会话是无终止的长流，不套 5 分钟兜底；取消 / 断线由 ctx 取消与会话清理负责。
+	case "pty_open", "desktop_stream":
+		// 终端会话与桌面推流都是无终止的长流，不套 5 分钟兜底；取消 / 断线由 ctx 取消与会话清理负责。
 		return PTYOpenTimeout
 	default:
 		return 5 * time.Minute
@@ -452,6 +452,9 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	// 当前 key 解流帧，两边必须对称。换 key 会取消在途请求，所以这个窗口本就极短，
 	// 真撞上时接收侧记一个空洞并把整次调用判为 stream_incomplete。
 	if sess := s.daemon.currentSession(); sess.Active() {
+		if stream == "desktop" {
+			s.daemon.noteDesktopUse(sess, "screen_capture")
+		}
 		ct, err := proto.AEADSeal(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin))
 		if err != nil {
 			return err

@@ -1252,7 +1252,7 @@ const PROC_LINUX=[
   "CORES=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1); [ -z \"$CORES\" ] && CORES=1",
   "PAGE=$(getconf PAGESIZE 2>/dev/null || echo 4096)",
   "A=$(mktemp); B=$(mktemp)",
-  "snap() { for d in /proc/[0-9]*; do [ -r \"$d/stat\" ] || continue; line=$(cat \"$d/stat\" 2>/dev/null) || continue; rest=${line##*) }; set -- $rest; echo \"${d##*/} $12 $13 $22\"; done; }",
+  "snap() { for d in /proc/[0-9]*; do [ -r \"$d/stat\" ] || continue; line=$(cat \"$d/stat\" 2>/dev/null) || continue; rest=${line##*) }; set -- $rest; echo \"${d##*/} ${12} ${13} ${22}\"; done; }",
   "U0=$(cut -d' ' -f1 /proc/uptime 2>/dev/null); [ -z \"$U0\" ] && U0=0",
   "snap > \"$A\"; sleep 0.4; snap > \"$B\"",
   "U1=$(cut -d' ' -f1 /proc/uptime 2>/dev/null); [ -z \"$U1\" ] && U1=0",

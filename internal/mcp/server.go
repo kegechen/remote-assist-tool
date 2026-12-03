@@ -156,7 +156,7 @@ func (s *Server) dispatch(ctx context.Context, req *rpcReq, out io.Writer) {
 		}
 		var result json.RawMessage
 		var err error
-		if sc, ok := s.bridge.(StreamToolCaller); ok && wantsStream(p.Arguments) {
+		if sc, ok := s.bridge.(StreamToolCaller); ok && (wantsStream(p.Arguments) || p.Name == "desktop_stream") {
 			result, err = sc.CallToolStream(callCtx, p.Name, p.Arguments, func(stream string, data []byte) {
 				s.writeNote(out, streamParams{RequestID: req.ID, Stream: stream, Data: data})
 			})

@@ -43,8 +43,8 @@ func fallbackTimeoutFor(name string) time.Duration {
 	case "stat", "list_dir", "process_list", "process_kill", "tail_log", "screen_capture", "input",
 		"pty_write", "pty_resize", "pty_close":
 		return callToolQuickFallbackTimeout
-	case "pty_open":
-		// 真终端是无终止的长流，不能被 10 分钟兜底误杀（与 agent.PTYOpenTimeout 一致）。
+	case "pty_open", "desktop_stream":
+		// 真终端与桌面推流都是无终止的长流，不能被 10 分钟兜底误杀（与 agent.PTYOpenTimeout 一致）。
 		return ptyOpenFallbackTimeout
 	default:
 		return callToolFallbackTimeout
