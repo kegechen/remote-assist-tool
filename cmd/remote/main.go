@@ -102,6 +102,12 @@ func main() {
 	case "--version", "-version", "version":
 		fmt.Printf("remote-assist %s\n", version.Info())
 		return
+	case "service":
+		if err := runServiceCommand(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "service:", err)
+			os.Exit(1)
+		}
+		return
 	case "upgrade-stage", "upgrade-finalize":
 		if err := runUpgradeCommand(os.Args[1], os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "upgrade helper:", err)
@@ -595,6 +601,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "Commands:\n")
 	fmt.Fprintf(os.Stderr, "  share     - Share your SSH access with someone\n")
 	fmt.Fprintf(os.Stderr, "  help      - Help someone using their assist code\n")
+	fmt.Fprintf(os.Stderr, "  service   - Manage Windows LocalSystem background service (lock screen & UAC)\n")
 	fmt.Fprintf(os.Stderr, "  --version - Show version information\n")
 	fmt.Fprintf(os.Stderr, "\nUse '%s <command> -h' for more info about a command\n", os.Args[0])
 	fmt.Fprintf(os.Stderr, "\n")

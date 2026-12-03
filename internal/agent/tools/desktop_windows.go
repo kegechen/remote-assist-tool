@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -107,8 +108,35 @@ var (
 	})
 )
 
+var (
+	monCacheMu sync.RWMutex
+	monCache   []image.Rectangle
+	monCacheAt time.Time
+)
+
+const monitorCacheTTL = 500 * time.Millisecond
+
+func invalidateMonitorCache() {
+	monCacheMu.Lock()
+	monCache = nil
+	monCacheAt = time.Time{}
+	monCacheMu.Unlock()
+}
+
+func cachedMonitors() ([]image.Rectangle, bool) {
+	monCacheMu.RLock()
+	defer monCacheMu.RUnlock()
+	if len(monCache) > 0 && time.Since(monCacheAt) < monitorCacheTTL {
+		return monCache, true
+	}
+	return nil, false
+}
+
 // listMonitors 返回显示器矩形，主显示器排第 0，其余按左上角坐标排序。
 func listMonitors() ([]image.Rectangle, error) {
+	if cached, ok := cachedMonitors(); ok {
+		return cached, nil
+	}
 	ensureDPIAware()
 	monitorMu.Lock()
 	monitorCollector = monitorCollector[:0]
@@ -134,6 +162,10 @@ func listMonitors() ([]image.Rectangle, error) {
 	for i, m := range mons {
 		out[i] = m.r
 	}
+	monCacheMu.Lock()
+	monCache = out
+	monCacheAt = time.Now()
+	monCacheMu.Unlock()
 	return out, nil
 }
 
@@ -403,22 +435,85 @@ func platformDesktopOps() *DesktopOps {
 	ensureDPIAware()
 	return &DesktopOps{
 		Displays: func() (int, error) {
-			ms, err := listMonitors()
+			var (
+				ms  []image.Rectangle
+				err error
+			)
+			winCapLane.do(func() {
+				ms, err = listMonitors()
+			})
 			return len(ms), err
 		},
-		Capture:     winCaptureAuto,
-		CaptureHint: winCaptureAutoHint,
-		Bounds:      monitorRect,
-		Mouse:   winMouse,
-		Key:     winKey,
-		Text:    winText,
+		Capture: func(display int) (*image.RGBA, image.Rectangle, error) {
+			var (
+				img  *image.RGBA
+				rect image.Rectangle
+				err  error
+			)
+			winCapLane.do(func() {
+				img, rect, err = winCaptureAuto(display)
+			})
+			return img, rect, err
+		},
+		CaptureHint: func(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
+			var (
+				img, prev   *image.RGBA
+				rect, dirty image.Rectangle
+				err         error
+			)
+			winCapLane.do(func() {
+				img, rect, prev, dirty, err = winCaptureAutoHint(display)
+			})
+			return img, rect, prev, dirty, err
+		},
+		Bounds: func(display int) (image.Rectangle, error) {
+			// 快速路径：命中 500ms 显示器布局缓存直接返回，绝不被抓屏线程 winCapLane 阻塞；
+			// 缓存未命中时在 winInputLane 上枚举，避免鼠标拖动等待 DXGI AcquireNextFrame。
+			if ms, ok := cachedMonitors(); ok {
+				if display < 0 || display >= len(ms) {
+					return image.Rectangle{}, fmt.Errorf("display %d out of range (have %d)", display, len(ms))
+				}
+				return ms[display], nil
+			}
+			var (
+				rect image.Rectangle
+				err  error
+			)
+			winInputLane.do(func() {
+				rect, err = monitorRect(display)
+			})
+			return rect, err
+		},
+		Mouse: func(kind string, x, y int, button string, delta int) error {
+			var err error
+			winInputLane.do(func() {
+				err = winMouse(kind, x, y, button, delta)
+			})
+			return err
+		},
+		Key: func(key string, up bool) error {
+			var err error
+			winInputLane.do(func() {
+				err = winKey(key, up)
+			})
+			return err
+		},
+		Text: func(s string) error {
+			var err error
+			winInputLane.do(func() {
+				err = winText(s)
+			})
+			return err
+		},
 	}
 }
 
 // platformReleaseIdle 空闲时释放缓存的内存 DC 与 DIB section（约 8MB/1080p），下一帧按需重建。
 func platformReleaseIdle() {
-	capMu.Lock()
-	capSt.release()
-	capMu.Unlock()
-	dxgiReleaseAll()
+	winCapLane.doIfStarted(func() {
+		capMu.Lock()
+		capSt.release()
+		capMu.Unlock()
+		dxgiReleaseAll()
+	})
 }
