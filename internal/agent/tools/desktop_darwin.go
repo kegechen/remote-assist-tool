@@ -302,6 +302,9 @@ func macCapture(display int) (*image.RGBA, image.Rectangle, error) {
 		return nil, image.Rectangle{}, err
 	}
 	rect := macBounds(a, id)
+	if sckImg, ok := macSCKCapture(id); ok {
+		return sckImg, rect, nil
+	}
 	img := a.CGDisplayCreateImage(id)
 	if img == 0 {
 		if fb, fbErr := macCaptureFallbackCLI(display); fbErr == nil {
@@ -480,7 +483,8 @@ func platformDesktopOps() *DesktopOps {
 	}
 }
 
-// platformReleaseIdle 释放 macOS 帧变化跟踪器持有的整帧缓存，避免 Retina 屏常驻占用内存。
+// platformReleaseIdle 释放 macOS 帧变化跟踪器与 ScreenCaptureKit 流，避免常驻占用内存与电量。
 func platformReleaseIdle() {
 	macTracker.releaseAll()
+	macSCKReleaseAll()
 }
