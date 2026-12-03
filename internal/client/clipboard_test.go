@@ -16,12 +16,19 @@ import (
 // TestCopyToClipboardRoundTrip 验证 copyToClipboard 真把文本写进系统剪贴板。
 // Windows 用 UTF-16 原生格式写入，再让 PowerShell 以 Base64 返回 UTF-16 字节，避免
 // 测试读取路径本身经过控制台代码页、把“读乱码”误判成“写乱码”。
+// 需要可交互桌面且有可用剪贴板：无头 CI（GitHub Windows runner 无交互会话，
+// Get-Clipboard 挂起）和剪贴板被占用的本机都探不到，跳过而不是误报失败。
 func TestCopyToClipboardRoundTrip(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("clipboard round-trip 仅在 windows 验证")
 	}
 	want := "请通过 remote-debug MCP 连接：\r\n协助码: WXYZ-9A8B7C\r\n本机标识: Windows 11 中文主机"
 	if err := copyToClipboard(want); err != nil {
+		// OpenClipboard 被拒/超时属于会话或剪贴板被其它进程占用的环境限制，
+		// 不是本包代码的回归；真实现 bug（格式错误、写空）不会在这一步暴露。
+		if strings.Contains(err.Error(), "OpenClipboard") {
+			t.Skipf("环境无法打开剪贴板，跳过往返验证: %v", err)
+		}
 		t.Fatalf("copyToClipboard: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -30,7 +37,8 @@ func TestCopyToClipboardRoundTrip(t *testing.T) {
 		"$value = Get-Clipboard -Raw; [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($value))").Output()
 	if err != nil {
 		if ctx.Err() != nil {
-			t.Fatalf("Get-Clipboard timed out: %v", ctx.Err())
+			// 无头 Windows runner 没有交互桌面，Get-Clipboard 会一直挂到超时。
+			t.Skipf("环境无法读回剪贴板，跳过往返验证: %v", ctx.Err())
 		}
 		t.Fatalf("Get-Clipboard: %v", err)
 	}
