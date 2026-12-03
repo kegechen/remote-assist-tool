@@ -166,4 +166,5 @@ need(ps.stats === true, 'statsMode 未置位');
 need(ps.total === 3, 'total');
 if (fail) process.exit(1);
 say('PAGE JS OK');
+process.exit(0);
 `

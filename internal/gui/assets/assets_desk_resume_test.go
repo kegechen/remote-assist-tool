@@ -139,4 +139,5 @@ need(clears === 1, '换远端后应清空旧画面，实际 clearRect ' + clears
 
 if (fail) process.exit(1);
 say('DESK RESUME OK');
+process.exit(0);
 `

@@ -673,6 +673,15 @@ func platformDesktopOps() *DesktopOps {
 	}
 }
 
+// desktopCaptureClass 返回抓屏后端类别，供帧头 Reserved 上报：
+// 3=X11（SHM/XDamage），4=Wayland（wlr-screencopy）。
+func desktopCaptureClass() uint8 {
+	if strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland") || os.Getenv("WAYLAND_DISPLAY") != "" {
+		return 4
+	}
+	return 3
+}
+
 // platformReleaseIdle 空闲时关闭 X11 与 Wayland/uinput 连接，下次调用自动重新探测并重连。
 func platformReleaseIdle() {
 	x11.mu.Lock()

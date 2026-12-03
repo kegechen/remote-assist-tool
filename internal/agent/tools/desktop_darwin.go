@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -303,8 +304,10 @@ func macCapture(display int) (*image.RGBA, image.Rectangle, error) {
 	}
 	rect := macBounds(a, id)
 	if sckImg, ok := macSCKCapture(id); ok {
+		macSCKLastUsed.Store(true)
 		return sckImg, rect, nil
 	}
+	macSCKLastUsed.Store(false)
 	img := a.CGDisplayCreateImage(id)
 	if img == 0 {
 		if fb, fbErr := macCaptureFallbackCLI(display); fbErr == nil {
@@ -471,6 +474,18 @@ func macText(s string) error {
 }
 
 // platformDesktopOps macOS 后端。
+// macSCKLastUsed 记录最近一次抓屏是否走了 ScreenCaptureKit。
+var macSCKLastUsed atomic.Bool
+
+// desktopCaptureClass 返回抓屏后端类别，供帧头 Reserved 上报：
+// 5=ScreenCaptureKit，6=CoreGraphics（含 CGDisplayCreateImage 回退）。
+func desktopCaptureClass() uint8 {
+	if macSCKLastUsed.Load() {
+		return 5
+	}
+	return 6
+}
+
 func platformDesktopOps() *DesktopOps {
 	return &DesktopOps{
 		Displays:    macDisplays,

@@ -1,0 +1,118 @@
+package assets
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// TestWebAssetsDeskToolbar 锁定工具栏新交互：第二排默认收起、点「更多」展开、
+// 连接时长按秒走、信号颜色随延迟/丢包变化、状态面板包含约定的全部字段。
+func TestWebAssetsDeskToolbar(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node 不可用，跳过页面级 JS 验证")
+	}
+	var blocks []string
+	for _, m := range regexp.MustCompile(`(?s)<script>(.*?)</script>`).FindAllStringSubmatch(string(IndexHTML), -1) {
+		blocks = append(blocks, m[1])
+	}
+	if len(blocks) == 0 {
+		t.Fatal("IndexHTML 中未找到 script 块")
+	}
+	var src strings.Builder
+	for _, b := range blocks {
+		src.WriteString(b)
+		src.WriteString("\n;\n")
+	}
+	src.WriteString(`
+globalThis.__desk = typeof desk !== 'undefined' ? desk : null;
+globalThis.__deskState = typeof deskState !== 'undefined' ? deskState : null;
+globalThis.__setPeer = function (h) { peerHost = h; connected = true; };
+`)
+
+	var harness strings.Builder
+	blkJSON, err := json.Marshal(src.String())
+	if err != nil {
+		t.Fatalf("序列化 script 块失败: %v", err)
+	}
+	harness.WriteString(harnessStubPrefix)
+	harness.WriteString("const SRC = ")
+	harness.Write(blkJSON)
+	harness.WriteString(";\n")
+	harness.WriteString(deskToolbarDriver)
+
+	f := filepath.Join(t.TempDir(), "desk_toolbar_harness.mjs")
+	if err := os.WriteFile(f, []byte(harness.String()), 0o600); err != nil {
+		t.Fatalf("写 harness 失败: %v", err)
+	}
+	cmd := exec.Command(node, f)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("工具栏交互验证失败:\n%s\n%v", string(out), err)
+	}
+	t.Logf("工具栏交互验证输出:\n%s", string(out))
+}
+
+const deskToolbarDriver = `
+// 按选择器缓存元素，让页面脚本与断言看到同一个（代理）元素
+const qcache = new Map();
+const realQ = document.querySelector;
+document.querySelector = (s) => { if (!qcache.has(s)) qcache.set(s, realQ(s)); return qcache.get(s); };
+const q = (s) => qcache.get(s);
+
+const f = path.join(os.tmpdir(), 'ra_bar_' + process.pid + '.mjs');
+writeFileSync(f, SRC);
+try { await import(pathToFileURL(f).href); }
+catch (e) { say('FAIL: script 顶层执行失败 → ' + e.constructor.name + ': ' + e.message); process.exit(1); }
+
+let fail = 0;
+const need = (cond, msg) => { if (!cond) { say('FAIL: ' + msg); fail = 1; } };
+const fire = (el) => el.onclick({ stopPropagation() {} });
+
+globalThis.__setPeer('mike@Mike-PC Windows 11 amd64');
+
+// 1) 默认收起
+need(q('#deskMoreTxt').textContent === '更多', '第二排应默认收起（按钮文案=更多），实际 ' + q('#deskMoreTxt').textContent);
+need(q('#deskMore').dataset.open === 'false', '默认应处于收起态');
+
+// 2) 展开 / 再收起
+fire(q('#deskMore'));
+need(q('#deskMoreTxt').textContent === '收起', '展开后按钮应显示收起，实际 ' + q('#deskMoreTxt').textContent);
+need(q('#deskMore').dataset.open === 'true', '展开后应处于展开态');
+fire(q('#deskMore'));
+need(q('#deskMoreTxt').textContent === '更多', '再次点击应回到更多');
+
+// 3) 连接时长：设置为 61 秒前，等一个 1s tick
+globalThis.__desk.sessStart = Date.now() - 61000;
+globalThis.__deskState('live', '');
+await new Promise(r => setTimeout(r, 1200));
+need(/^00:01:0[12]$/.test(q('#deskClock').textContent), '连接时长格式错误：' + q('#deskClock').textContent);
+
+// 4) 信号颜色：高延迟 → bad；恢复 → ok
+globalThis.__desk.rtt = 260;
+await new Promise(r => setTimeout(r, 1100));
+need(q('#deskSig').dataset.s === 'bad', '高延迟应为 bad，实际 ' + q('#deskSig').dataset.s);
+globalThis.__desk.rtt = 20;
+await new Promise(r => setTimeout(r, 1100));
+need(q('#deskSig').dataset.s === 'ok', '低延迟应恢复 ok，实际 ' + q('#deskSig').dataset.s);
+
+// 5) 状态面板字段
+Object.assign(globalThis.__desk, { mode: 'H.265', encId: 3, capId: 1, procMs: 12, bps: 3 * 1024 * 1024, seqGot: 120, seqGap: 1, rtt: 20, dec: { h265: 'hw', h264: 'hw' } });
+fire(q('#deskSig'));
+const html = q('#deskInfo').innerHTML || '';
+need(q('#deskInfo').hidden === false, '点击信号应展开状态面板');
+for (const kw of ['远端系统', 'mike@Mike-PC', '网络延时', '帧延时', '丢包率', '带宽占用', '编解码器', '编码模式', '采集方式', '硬编 QSV', '浏览器硬解', 'H.265', 'DXGI 桌面复制']) {
+  need(html.indexOf(kw) >= 0, '状态面板缺少字段：' + kw);
+}
+need(/0\.[0-9]%/.test(html), '丢包率未显示百分比');
+need(/3\.0 MB\/s/.test(html), '带宽未换算为 MB/s');
+
+if (fail) process.exit(1);
+say('DESK TOOLBAR OK');
+process.exit(0);
+`

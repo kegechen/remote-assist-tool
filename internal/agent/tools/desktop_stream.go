@@ -55,6 +55,51 @@ type DesktopFrameHeader struct {
 	Reserved uint16
 }
 
+// 帧头 Reserved 字段：低 4 位为服务端编码器类别，高 4 位为采集后端类别。
+// 仅用于 Web GUI 展示「硬编/软编 + 采集方式」，旧客户端忽略；0 表示未知。
+const (
+	encClassUnknown uint8 = iota
+	encClassSoftware
+	encClassNVENC
+	encClassQSV
+	encClassAMF
+	encClassMediaFoundation
+	encClassVideoToolbox
+	encClassVAAPI
+	encClassV4L2
+)
+
+func encoderClassID(name string) uint8 {
+	switch {
+	case strings.Contains(name, "nvenc"):
+		return encClassNVENC
+	case strings.Contains(name, "qsv"):
+		return encClassQSV
+	case strings.Contains(name, "amf"):
+		return encClassAMF
+	case strings.Contains(name, "_mf"):
+		return encClassMediaFoundation
+	case strings.Contains(name, "videotoolbox"):
+		return encClassVideoToolbox
+	case strings.Contains(name, "vaapi"):
+		return encClassVAAPI
+	case strings.Contains(name, "v4l2m2m"):
+		return encClassV4L2
+	case name == "libx264" || name == "libx265":
+		return encClassSoftware
+	}
+	return encClassUnknown
+}
+
+// desktopReserved 把编码器与采集方式压进帧头保留位，不增加帧头长度。
+func desktopReserved(venc VideoEncoder) uint16 {
+	var enc uint8
+	if venc != nil {
+		enc = encoderClassID(venc.Name())
+	}
+	return uint16(enc&0x0f) | uint16(desktopCaptureClass()&0x0f)<<4
+}
+
 // EncodeDesktopFrame 将帧头与裸 payload 打包为单条二进制消息。
 func EncodeDesktopFrame(h DesktopFrameHeader, payload []byte) []byte {
 	out := make([]byte, desktopFrameHeaderSize+len(payload))
@@ -391,6 +436,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					ScreenW:  clampU16(rect.Dx()),
 					ScreenH:  clampU16(rect.Dy()),
 					ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+					Reserved: desktopReserved(venc),
 				}, nil)
 				mb.put(hb)
 				lastSendAt = time.Now()
@@ -506,6 +552,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 								ScreenW:  clampU16(rect.Dx()),
 								ScreenH:  clampU16(rect.Dy()),
 								ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+								Reserved: desktopReserved(venc),
 							}
 							data = nal
 							sentVideo = true
@@ -540,6 +587,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					ScreenW:  clampU16(rect.Dx()),
 					ScreenH:  clampU16(rect.Dy()),
 					ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+					Reserved: desktopReserved(venc),
 				}
 				sentDelta = true
 			}
@@ -568,6 +616,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				ScreenW:  clampU16(rect.Dx()),
 				ScreenH:  clampU16(rect.Dy()),
 				ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+				Reserved: desktopReserved(venc),
 			}
 		}
 

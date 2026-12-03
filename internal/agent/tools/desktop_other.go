@@ -7,3 +7,6 @@ func platformDesktopOps() *DesktopOps { return nil }
 
 // platformReleaseIdle 无缓存资源可释放。
 func platformReleaseIdle() {}
+
+// desktopCaptureClass 该平台不支持桌面抓屏，上报 0（未知）。
+func desktopCaptureClass() uint8 { return 0 }

@@ -184,6 +184,21 @@ func winCaptureAuto(display int) (*image.RGBA, image.Rectangle, error) {
 }
 
 // winCaptureAutoHint 是 DesktopOps.CaptureHint 的实现：DXGI 路径返回脏区提示，GDI 回退路径 prev=nil。
+// desktopCaptureClass 返回当前实际使用的抓屏后端，供帧头 Reserved 上报：
+// 1=DXGI 桌面复制，2=GDI BitBlt。优先看最近真正产出过帧的后端，未出帧时按配置推断。
+func desktopCaptureClass() uint8 {
+	if dxgiStats.dxgiFrames.Load() > 0 {
+		return 1
+	}
+	if dxgiStats.gdiFrames.Load() > 0 {
+		return 2
+	}
+	if dxgiEnabled() {
+		return 1
+	}
+	return 2
+}
+
 func winCaptureAutoHint(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
 	if !dxgiEnabled() {
 		img, r, err := winCapture(display)
