@@ -746,6 +746,7 @@ function resetRemoteState(){
   const clk=$('#deskClock');if(clk)clk.textContent='00:00:00';
   const sig=$('#deskSig');if(sig)sig.dataset.s='idle';
   const inf=$('#deskInfo');if(inf)inf.hidden=true;
+  procAutoStop();
 }
 $('#connect').onclick=async()=>{
   if(connecting)return;
@@ -843,6 +844,8 @@ $('#upgrade-file').onchange=async()=>{
 // tab \u7684 id \u53ea\u662f\u5185\u90e8\u6807\u8bc6\uff08\u53ef\u80fd\u542b\u8def\u5f84\u91cc\u7684 : \ /\uff09\uff0c\u4e0d\u662f DOM \u5143\u7d20 id\u2014\u2014
 // \u6bcf\u4e2a tab \u663e\u5f0f\u8bb0\u5f55\u81ea\u5df1\u8be5\u663e\u793a\u54ea\u4e2a box\uff0c\u5426\u5219 $('#'+id) \u4f1a\u62ff\u8def\u5f84\u53bb\u5f53\u9009\u62e9\u5668\u7528\u3002
 const BOXES=['term-box','search-box','proc-box','file-box','desk-box'];
+// 进程页自动刷新的计时器；声明在 tab 逻辑之前，activateTab 首次调用时即可安全引用
+let procTimer=0;
 // fixed=true 的页常驻、不给关闭叉。终端就是这种：顶部的「终端」按钮已移除，
 // 若还能把它关掉就再也开不出来了。
 function openTab(id,title,boxId,showFn,fixed){
@@ -860,6 +863,7 @@ function activateTab(id){
   $('#'+t.boxId).style.display='flex';
   renderTabs();
   if(t.showFn)t.showFn(t);
+  procAutoSync();
 }
 function closeTab(id){
   const t=tabs.find(x=>x.id===id);
@@ -1285,7 +1289,20 @@ function procToast(msg,bad){
 }
 function openProc(){openTab('proc','进程','proc-box',async()=>{renderProc();if(!procState.rows.length&&!procState.loading)await loadProc(false)})}
 $('#btnProc').onclick=()=>openProc();
-$('#procRefresh').onclick=()=>loadProc(false);
+// 进程页自动刷新：仅在该标签处于活动状态时每 2s 静默刷新一次；手动刷新会重置计时；
+// 正在加载时忽略触发（loadProc 内部也有同样的互斥），避免请求叠加。
+function procAutoStop(){if(procTimer){clearTimeout(procTimer);procTimer=0}}
+function procAutoSync(){
+  procAutoStop();
+  if(!connected||activeTab!=='proc')return;
+  procTimer=setTimeout(()=>{
+    procTimer=0;
+    if(!connected||activeTab!=='proc')return;
+    loadProc(true);
+    procAutoSync();
+  },2000);
+}
+$('#procRefresh').onclick=()=>{if(procState.loading)return;loadProc(false);procAutoSync()};
 // ---- exec 读取脚本 ----
 // Windows：Get-Process 双采样 CPU 秒数（差/实测间隔/核数），拿 PID/名称/内存；命令行另取。
 // 分母必须用实测的采样窗口（$dt），不能按 sleep 时长算：两次枚举本身在被安全软件拖慢的
