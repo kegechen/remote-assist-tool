@@ -1213,7 +1213,7 @@ const PROC_COLS=[
   {k:'act',label:'',act:1}
 ];
 const PROC_W={pid:76,name:172,user:100,cpu:110,mem:96,gpu:104,act:60};
-function procAutoSort(){return procState.stats?{k:'cpu',d:-1}:{k:'pid',d:1}}
+function procAutoSort(){return {k:'pid',d:1}}
 function procVisibleCols(){
   // CPU/内存始终显示：老版被控端没有 stats 字段时也要显示列，值拿不到就显示破折号。
   return PROC_COLS.filter(c=>c.act||((c.opt!=='user'||procState.rows.some(r=>r.user))&&(c.opt!=='gpu'||procState.gpu)));
@@ -1241,45 +1241,107 @@ function procSorted(list){
     return d*s.d;
   });
 }
+let procHeadSig='';
 function renderProc(){
   const cols=procVisibleCols();
-  $('#procCols').innerHTML=cols.map(c=>'<col'+(PROC_W[c.k]?' style="width:'+PROC_W[c.k]+'px"':'')+'>').join('');
   const eff=procState.sortKey?{k:procState.sortKey,d:procState.sortDir}:procAutoSort();
-  $('#procHead').innerHTML='<tr>'+cols.map(c=>{
-    if(c.act)return '<th style="cursor:default"></th>';
-    const on=eff.k===c.k,d=on?eff.d:0;
-    return '<th class="p-th'+(on?' sort-active':'')+'" data-k="'+c.k+'">'+c.label+(on?'<span class="p-arr">'+(d<0?'▼':'▲')+'</span>':'')+'</th>';
-  }).join('')+'</tr>';
+  // 列/排序变化时才重建表头，自动刷新只更新单元格内容
+  const sig=cols.map(c=>c.k).join(',')+'|'+eff.k+(eff.d<0?'v':'^');
+  if(sig!==procHeadSig){
+    procHeadSig=sig;
+    $('#procCols').innerHTML=cols.map(c=>'<col'+(PROC_W[c.k]?' style="width:'+PROC_W[c.k]+'px"':'')+'>').join('');
+    $('#procHead').innerHTML='<tr>'+cols.map(c=>{
+      if(c.act)return '<th style="cursor:default"></th>';
+      const on=eff.k===c.k,d=on?eff.d:0;
+      return '<th class="p-th'+(on?' sort-active':'')+'" data-k="'+c.k+'">'+c.label+(on?'<span class="p-arr">'+(d<0?'▼':'▲')+'</span>':'')+'</th>';
+    }).join('')+'</tr>';
+  }
   const list=procSorted(procFiltered());
   const pages=Math.max(1,Math.ceil(list.length/procState.size));
   if(procState.page>pages)procState.page=pages;
   if(procState.page<1)procState.page=1;
   const slice=list.slice((procState.page-1)*procState.size,(procState.page-1)*procState.size+procState.size);
-  let rows='';
-  for(const r of slice){
-    const self=r.pid===procState.selfPid&&procState.selfPid>0;
-    let tds='';
-    for(const c of cols){
-      if(c.act){tds+='<td class="p-act"></td>';continue}
-      if(c.k==='pid'){tds+='<td class="p-num">'+(r.pid||0)+'</td>';continue}
-      if(c.k==='name'){tds+='<td class="p-name">'+esc(r.name||'—')+(self?'<span class="p-badge">被控端</span>':'')+'</td>';continue}
-      if(c.k==='cpu'){
-        const v=r.cpu==null?null:Math.max(0,r.cpu);
-        const cls=v==null?'':(v>=70?' p-hot':(v>=30?' p-warm':''));
-        const pct=v==null?0:Math.min(100,v);
-        tds+='<td class="p-num'+cls+'"'+(v!=null?' style="background:linear-gradient(90deg,rgba(var(--accent-rgb),.16) '+pct+'%,transparent '+pct+'%)"':'')+'>'+(v==null?'—':v.toFixed(1)+'%')+'</td>';continue}
-      if(c.k==='mem'){tds+='<td class="p-num">'+(r.mem?fmtMem(r.mem):'—')+'</td>';continue}
-      if(c.k==='gpu'){tds+='<td class="p-num">'+fmtMem(r.gpu)+'</td>';continue}
-      if(c.k==='cmdline'){tds+='<td class="p-cmd" title="'+esc(r.cmdline||'')+'">'+esc(r.cmdline||'')+'</td>';continue}
-      tds+='<td>'+esc(r[c.k]||'—')+'</td>';
-    }
-    rows+='<tr data-pid="'+r.pid+'"'+(r.name?' data-name="'+esc(r.name)+'"':'')+'>'+tds+'</tr>';
-  }
-  $('#procBody').innerHTML=rows||'<tr><td class="p-empty" colspan="'+cols.length+'">无匹配进程</td></tr>';
+  procSyncRows(slice,cols);
   $('#procMeta').textContent='共 '+procState.total+' 个进程'+(procState.q.trim()?'，匹配 '+list.length:'')+(procState.truncated?'（超出采样上限，列表不完整）':'');
   $('#procPage').textContent='第 '+procState.page+' / '+pages+' 页';
   $('#procPrev').disabled=procState.page<=1;
   $('#procNext').disabled=procState.page>=pages;
+}
+// 按 PID 复用 <tr>：自动刷新只改单元格，不重建整张表，避免闪烁并保留滚动位置。
+function procSyncRows(slice,cols){
+  const body=$('#procBody'),colKey=cols.map(c=>c.k).join(',');
+  const emptyHTML='<tr><td class="p-empty" colspan="'+cols.length+'">无匹配进程</td></tr>';
+  if(!slice.length){body.innerHTML=emptyHTML;return}
+  const kids=body.children;
+  const realDom=typeof HTMLCollection!=='undefined'&&kids instanceof HTMLCollection;
+  if(!realDom||typeof body.insertBefore!=='function'){
+    // 非完整 DOM（页面级测试桩）：退回整体替换，行为保持一致
+    body.innerHTML=slice.map(r=>procRowHTML(r,cols)).join('');
+    return;
+  }
+  const keep=new Set(slice.map(r=>String(r.pid)));
+  const byPid=new Map();
+  for(const tr of Array.from(kids)){
+    const pid=tr.dataset&&tr.dataset.pid;
+    if(!pid||!keep.has(pid)){tr.remove();continue}
+    byPid.set(pid,tr);
+  }
+  let prev=null;
+  for(const r of slice){
+    const pid=String(r.pid);
+    let tr=byPid.get(pid);
+    if(!tr||tr.dataset.cols!==colKey){
+      if(!tr){tr=document.createElement('tr');tr.dataset.pid=pid;byPid.set(pid,tr)}
+      tr.dataset.cols=colKey;
+      tr.innerHTML=cols.map(()=>'<td></td>').join('');
+    }
+    tr.dataset.name=r.name||'';
+    procFillRow(tr,r,cols);
+    const want=prev?prev.nextSibling:body.firstChild;
+    if(want!==tr)body.insertBefore(tr,want);
+    prev=tr;
+  }
+}
+function procRowHTML(r,cols){
+  const self=r.pid===procState.selfPid&&procState.selfPid>0;
+  let tds='';
+  for(const c of cols){
+    if(c.act){tds+='<td class="p-act"></td>';continue}
+    if(c.k==='pid'){tds+='<td class="p-num">'+(r.pid||0)+'</td>';continue}
+    if(c.k==='name'){tds+='<td class="p-name">'+esc(r.name||'—')+(self?'<span class="p-badge">被控端</span>':'')+'</td>';continue}
+    if(c.k==='cpu'){
+      const v=r.cpu==null?null:Math.max(0,r.cpu);
+      const cls=v==null?'':(v>=70?' p-hot':(v>=30?' p-warm':''));
+      const pct=v==null?0:Math.min(100,v);
+      tds+='<td class="p-num'+cls+'"'+(v!=null?' style="background:linear-gradient(90deg,rgba(var(--accent-rgb),.16) '+pct+'%,transparent '+pct+'%)"':'')+'>'+(v==null?'—':v.toFixed(1)+'%')+'</td>';continue}
+    if(c.k==='mem'){tds+='<td class="p-num">'+(r.mem?fmtMem(r.mem):'—')+'</td>';continue}
+    if(c.k==='gpu'){tds+='<td class="p-num">'+fmtMem(r.gpu)+'</td>';continue}
+    if(c.k==='cmdline'){tds+='<td class="p-cmd" title="'+esc(r.cmdline||'')+'">'+esc(r.cmdline||'')+'</td>';continue}
+    tds+='<td>'+esc(r[c.k]||'—')+'</td>';
+  }
+  return '<tr data-pid="'+r.pid+'"'+(r.name?' data-name="'+esc(r.name)+'"':'')+'>'+tds+'</tr>';
+}
+function procFillRow(tr,r,cols){
+  const self=r.pid===procState.selfPid&&procState.selfPid>0;
+  for(let i=0;i<cols.length;i++){
+    const c=cols[i],td=tr.children[i];if(!td)continue;
+    td.removeAttribute('style');
+    if(c.act){td.className='p-act';td.textContent='';td.removeAttribute('title');continue}
+    if(c.k==='pid'){td.className='p-num';td.textContent=String(r.pid||0);td.removeAttribute('title');continue}
+    if(c.k==='name'){td.className='p-name';td.innerHTML=esc(r.name||'—')+(self?'<span class="p-badge">被控端</span>':'');td.removeAttribute('title');continue}
+    if(c.k==='cpu'){
+      const v=r.cpu==null?null:Math.max(0,r.cpu);
+      const cls=v==null?'':(v>=70?' p-hot':(v>=30?' p-warm':''));
+      td.className='p-num'+cls;
+      td.textContent=v==null?'—':v.toFixed(1)+'%';
+      if(v!=null){const pct=Math.min(100,v);td.style.background='linear-gradient(90deg,rgba(var(--accent-rgb),.16) '+pct+'%,transparent '+pct+'%)'}
+      td.removeAttribute('title');continue;
+    }
+    if(c.k==='mem'){td.className='p-num';td.textContent=r.mem?fmtMem(r.mem):'—';td.removeAttribute('title');continue}
+    if(c.k==='gpu'){td.className='p-num';td.textContent=fmtMem(r.gpu);td.removeAttribute('title');continue}
+    if(c.k==='cmdline'){td.className='p-cmd';td.title=r.cmdline||'';td.textContent=r.cmdline||'';continue}
+    td.className='';td.textContent=String(r[c.k]||'—');td.removeAttribute('title');
+  }
 }
 // 进程操作提示：复用桌面页 toast 的形态与配色，非阻塞自动消失。
 function procToast(msg,bad){
