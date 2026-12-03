@@ -213,6 +213,9 @@ func (h *HelpMode) printJoined(out io.Writer, resp *proto.JoinResponse) {
 		fmt.Fprintf(out, "对端标识: %s\n", resp.PeerHost)
 	}
 	fmt.Fprintf(out, "会话ID: %s\n", resp.SessionID)
+	if resp.DeprecatedNotice != "" {
+		fmt.Fprintf(out, "\n[警告] %s\n", resp.DeprecatedNotice)
+	}
 	self, peer := updateNotices(resp, h.node)
 	if self != nil {
 		fmt.Fprintf(out, "\n[提示] %s\n", self)

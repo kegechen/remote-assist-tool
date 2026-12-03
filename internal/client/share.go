@@ -45,6 +45,9 @@ type ShareMode struct {
 	clientID       string
 	conflictHinted bool // 本轮冲突的醒目提示已打印过；注册成功后复位
 	updateHinted   bool // 新版本提示已打印过；重连再注册不重复刷屏
+	// deprecatedHinted 低版本「即将停止服务」提醒已打印过。与 updateHinted 分开：
+	// 升级后 relay 不再下发 DeprecatedNotice，此时仍应能给出常规「有新版本」提示。
+	deprecatedHinted bool
 	codeFile       string
 	mirrorCodeFile string
 	code           string
@@ -541,6 +544,13 @@ func (s *ShareMode) serveRound(rapidFails int) int {
 		return 0
 	}
 
+	if errors.Is(tunnelErr, errOutdatedRelayLimit) {
+		// 低版本走中继超时：提示升级，不退出。协助码仍可复用，等协助端改用 P2P 直连或升级后重连。
+		s.printf("\n[警告] %v\n", tunnelErr)
+		s.println("协助码仍有效，等待协助端重新连接或改用 P2P 直连...")
+		return 0
+	}
+
 	isPeerDisconnect := errors.Is(tunnelErr, ErrPeerDisconnected)
 	codeExpired := !s.expiresAt.IsZero() && time.Now().After(s.expiresAt)
 
@@ -828,7 +838,14 @@ func (s *ShareMode) register() error {
 		s.println("（以上协助信息已复制到剪贴板）")
 	}
 	// 升级提示放在协助信息块之外：不进剪贴板，避免被原样转给协助端。
-	if !s.updateHinted {
+	// 「即将停止服务」的离开提示与常规「有新版本」提示分开去重：前者由 relay 根据最低版本
+	// 下发，升级后不再出现；后者仍按更到最新版本判断，两者不应该互相吞掉。
+	if resp.DeprecatedNotice != "" {
+		if !s.deprecatedHinted {
+			s.deprecatedHinted = true
+			s.printf("\n[警告] %s\n\n", resp.DeprecatedNotice)
+		}
+	} else if !s.updateHinted {
 		downloadURL, releasePage := updateLinks(node, resp.UpdateInfo)
 		if n, ok := update.CheckSelf(version.Info(), resp.LatestVersion, downloadURL, releasePage); ok {
 			s.updateHinted = true
@@ -1196,6 +1213,10 @@ func (s *ShareMode) upgradeToP2P(mgr shareP2PManager, resultCh <-chan p2p.P2PRes
 // errRelayServer relay 明确回了错误（MsgError）。它不是连接层面的断开，本轮的 P2P 隧道
 // 不跨它保留。
 var errRelayServer = errors.New("server error")
+
+// errOutdatedRelayLimit relay 因为客户端版本过低、中继单次使用超时主动断开。
+// 与普通 relay 错误区分：本端提示用户升级，但不退出进程（协助码仍可复用，等新协助端或用 P2P）。
+var errOutdatedRelayLimit = errors.New("outdated relay limit")
 
 // waitSessionReady 等待会话就绪。onToolHello 在处理 relay 上的 ToolHello 之前调用（可为 nil）。
 func (s *ShareMode) waitSessionReady(onToolHello func()) (*proto.SessionReady, error) {
@@ -1593,6 +1614,9 @@ func (s *ShareMode) handleTunnel() error {
 			closeSSH()
 			if errMsg.Code == proto.ErrCodePeerDisconnected {
 				return ErrPeerDisconnected
+			}
+			if errMsg.Code == proto.ErrCodeOutdatedRelayLimit {
+				return fmt.Errorf("%w: %s", errOutdatedRelayLimit, errMsg.Message)
 			}
 			return fmt.Errorf("%w: %s - %s", errRelayServer, errMsg.Code, errMsg.Message)
 		}

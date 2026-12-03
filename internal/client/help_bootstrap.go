@@ -596,6 +596,14 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 	if sess.Version == proto.ToolProtocolVersionV1 {
 		result.Warning = v1CompatWarning
 	}
+	if resp.DeprecatedNotice != "" {
+		fmt.Fprintf(errw, "MCP: [警告] %s\n", resp.DeprecatedNotice)
+		if result.Warning == "" {
+			result.Warning = resp.DeprecatedNotice
+		} else {
+			result.Warning += "\n" + resp.DeprecatedNotice
+		}
+	}
 	result.UpdateNotice, result.PeerUpdateNotice = updateNotices(resp, h.node)
 	if n := result.UpdateNotice; n != nil {
 		fmt.Fprintf(errw, "MCP: %s\n", n)
