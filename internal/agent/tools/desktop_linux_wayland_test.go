@@ -1,9 +1,13 @@
 package tools
 
 import (
+	"context"
+	"encoding/json"
 	"image"
 	"image/color"
+	"os"
 	"testing"
+	"time"
 )
 
 func TestWaylandWireEncodeDecode(t *testing.T) {
@@ -123,5 +127,44 @@ func TestPickWaylandSocketName(t *testing.T) {
 	}
 	if got := pickWaylandSocketName("", []string{"bus", "wayland-0", "treeland.socket"}); got != "wayland-0" {
 		t.Fatalf("同时存在时应优先标准 wayland-0: %s", got)
+	}
+}
+
+// TestWaylandLiveCapture 在真实 Linux Wayland 会话中验证抓屏与二进制推流（设置 RAT_LIVE_WAYLAND=1 运行）。
+func TestWaylandLiveCapture(t *testing.T) {
+	if os.Getenv("RAT_LIVE_WAYLAND") != "1" {
+		t.Skip("set RAT_LIVE_WAYLAND=1 to run live Wayland capture test")
+	}
+	sc := NewScreenCapture(true)
+	t0 := time.Now()
+	raw, err := sc.Run(context.Background(), json.RawMessage(`{"max_width":1280,"quality":60}`), nil)
+	if err != nil {
+		t.Fatalf("live screen_capture failed: %v", err)
+	}
+	var res ScreenCaptureResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	t.Logf("live screen_capture OK: %dx%d (screen %dx%d, displays=%d, jpeg=%dB, proc=%dms, total=%v)",
+		res.Width, res.Height, res.ScreenWidth, res.ScreenHeight, res.Displays, len(res.Data), res.ProcMS, time.Since(t0))
+
+	// 验证二进制推流（协商 h264 -> jpeg）
+	ds := NewDesktopStream(true)
+	sink := newMemStreamSink()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() {
+		_, _ = ds.Run(ctx, json.RawMessage(`{"max_width":1280,"quality":60,"max_fps":15,"codecs":["h264","jpeg"]}`), sink)
+	}()
+	select {
+	case pkt := <-sink.ch:
+		h, payload, err := DecodeDesktopFrame(pkt)
+		if err != nil {
+			t.Fatalf("decode stream frame failed: %v", err)
+		}
+		t.Logf("live desktop_stream first frame OK: codec=%d flags=%d %dx%d (screen %dx%d) payload=%dB proc=%dms",
+			h.Codec, h.Flags, h.CanvasW, h.CanvasH, h.ScreenW, h.ScreenH, len(payload), h.ProcMS)
+	case <-ctx.Done():
+		t.Fatal("live desktop_stream timed out waiting for first frame")
 	}
 }

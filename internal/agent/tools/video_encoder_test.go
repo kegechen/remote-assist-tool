@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"image"
 	"testing"
 	"time"
 )
@@ -176,5 +177,42 @@ func TestSelectVideoCodecNameH265AndH264(t *testing.T) {
 	}
 	if got := selectVideoCodecName("h265", "off", avail); got != "" {
 		t.Fatalf("off 应禁用编码器: %s", got)
+	}
+}
+
+func TestFFmpegRealEncodeH264AndH265(t *testing.T) {
+	if findFFmpegBinary() == "" {
+		t.Skip("no ffmpeg installed")
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 320, 240))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i] = 80
+		img.Pix[i+1] = 160
+		img.Pix[i+2] = 220
+		img.Pix[i+3] = 255
+	}
+	for _, fam := range []string{"h264", "h265"} {
+		t.Run(fam, func(t *testing.T) {
+			enc, err := newSystemVideoEncoder(fam, 320, 240, 1_000_000, 30)
+			if err != nil {
+				t.Skipf("%s unavailable: %v", fam, err)
+			}
+			defer enc.Close()
+			for i := 0; i < 3; i++ {
+				img.Pix[i*16] = byte(50 + i*60)
+				t0 := time.Now()
+				nal, isKey, err := enc.Encode(img, i == 0)
+				if err != nil {
+					t.Fatalf("%s frame %d encode failed (%s): %v", fam, i, enc.Name(), err)
+				}
+				if len(nal) == 0 {
+					t.Fatalf("%s frame %d empty", fam, i)
+				}
+				if i == 0 && !isKey {
+					t.Fatalf("%s first frame should be keyframe", fam)
+				}
+				t.Logf("%s (%s) frame %d: key=%v bytes=%d cost=%v", fam, enc.Name(), i, isKey, len(nal), time.Since(t0))
+			}
+		})
 	}
 }

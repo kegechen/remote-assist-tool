@@ -3,6 +3,7 @@ package tools
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -18,9 +19,10 @@ import (
 
 // 可选系统视频编码器探针（基于本机或缓存目录中的 ffmpeg，零 cgo 与零硬依赖）：
 // - 支持 H.265 (HEVC) 与 H.264 (AVC) 双模探测与协商。
+// - 采用 fragmented MP4 (frag_every_frame+empty_moov+default_base_moof) 管道输出，
+//   按 4 字节 box 长度精确自定界单帧，0ms 等待且绝不依赖下一帧，再将 AVCC/HVCC 转为 Annex-B。
 // - 若系统未安装 ffmpeg 或设置 REMOTE_DESKTOP_VIDEO_ENCODER=off，立即返回 errNoVideoEncoder，
-//   由 desktop_stream 无感保持纯 Go JPEG/Delta 基线（若开启 REMOTE_DESKTOP_FFMPEG_AUTO_DOWNLOAD=1
-//   则在后台异步下载缓存，不阻塞当前推流）。
+//   由 desktop_stream 无感保持纯 Go JPEG/Delta 基线。
 
 type ffmpegVideoEncoder struct {
 	mu         sync.Mutex
@@ -33,9 +35,11 @@ type ffmpegVideoEncoder struct {
 	stdin      io.WriteCloser
 	frameCh    chan []byte
 	errCh      chan error
+	psMu       sync.Mutex
 	cachedVPS  []byte
 	cachedSPS  []byte
 	cachedPPS  []byte
+	primed     bool
 	closed     bool
 }
 
@@ -118,23 +122,17 @@ func selectVideoCodecName(family, override string, avail map[string]bool) string
 			}
 			return ""
 		}
-		// 若 override 显式指定了 H.264 编码器，则跳过 H.265 让上层继续选 H.264
 		if strings.HasPrefix(ov, "h264") || ov == "x264" || ov == "libx264" {
 			return ""
 		}
 		var order []string
 		switch runtime.GOOS {
 		case "windows":
-			order = []string{"hevc_mf", "libx265"}
+			order = []string{"libx265", "hevc_mf"}
 		case "darwin":
-			order = []string{"hevc_videotoolbox", "libx265"}
-		case "linux":
-			if runtime.GOARCH == "arm64" {
-				order = []string{"hevc_vaapi", "libx265"}
-			} else {
-				order = []string{"libx265", "hevc_vaapi"}
-			}
+			order = []string{"h265_videotoolbox", "hevc_videotoolbox", "libx265"}
 		default:
+			// Linux VAAPI 需特定设备与 hwupload 滤镜，默认优先最稳的 libx265（用户可显式覆写）
 			order = []string{"libx265"}
 		}
 		for _, c := range order {
@@ -176,15 +174,9 @@ func selectVideoCodecName(family, override string, avail map[string]bool) string
 	var order []string
 	switch runtime.GOOS {
 	case "windows":
-		order = []string{"h264_mf", "libx264"}
+		order = []string{"libx264", "h264_mf"}
 	case "darwin":
 		order = []string{"h264_videotoolbox", "libx264"}
-	case "linux":
-		if runtime.GOARCH == "arm64" {
-			order = []string{"h264_vaapi", "libx264"}
-		} else {
-			order = []string{"libx264", "h264_vaapi"}
-		}
 	default:
 		order = []string{"libx264"}
 	}
@@ -244,12 +236,17 @@ func newSystemVideoEncoder(family string, w, h, bitrateBps, fps int) (VideoEncod
 func (e *ffmpegVideoEncoder) start(bin string) error {
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
+		"-fflags", "nobuffer",
+		"-flags", "low_delay",
+		"-probesize", "32",
+		"-analyzeduration", "0",
 		"-f", "rawvideo",
 		"-pix_fmt", "rgba",
 		"-s", fmt.Sprintf("%dx%d", e.w, e.h),
 		"-r", strconv.Itoa(e.fps),
 		"-i", "pipe:0",
 		"-an",
+		"-vsync", "0",
 		"-c:v", e.name,
 		"-pix_fmt", "yuv420p",
 		"-b:v", strconv.Itoa(e.bitrateBps),
@@ -259,20 +256,18 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 	if e.family == "h265" {
 		if e.name == "libx265" {
 			args = append(args, "-preset", "ultrafast", "-tune", "zerolatency",
-				"-x265-params", "aud=1:repeat-headers=1:bframes=0:log-level=error")
-		} else {
-			args = append(args, "-bsf:v", "hevc_metadata=aud=insert")
+				"-x265-params", "frame-threads=1:bframes=0:log-level=error")
 		}
-		args = append(args, "-f", "hevc", "pipe:1")
-	} else {
-		if e.name == "libx264" {
-			args = append(args, "-preset", "ultrafast", "-tune", "zerolatency",
-				"-profile:v", "baseline", "-x264-params", "aud=1:repeat-headers=1")
-		} else {
-			args = append(args, "-bsf:v", "h264_metadata=aud=insert")
-		}
-		args = append(args, "-f", "h264", "pipe:1")
+		args = append(args, "-tag:v", "hvc1")
+	} else if e.name == "libx264" {
+		args = append(args, "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "1", "-profile:v", "baseline")
 	}
+	args = append(args,
+		"-flush_packets", "1",
+		"-f", "mp4",
+		"-movflags", "frag_every_frame+empty_moov+default_base_moof",
+		"pipe:1",
+	)
 
 	cmd := exec.Command(bin, args...)
 	stdin, err := cmd.StdinPipe()
@@ -292,79 +287,224 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 	e.stdin = stdin
 	e.frameCh = make(chan []byte, 4)
 	e.errCh = make(chan error, 1)
-	go e.readLoop(stdout)
+	go e.readMP4Boxes(stdout)
 	return nil
 }
 
-func (e *ffmpegVideoEncoder) readLoop(r io.Reader) {
-	br := bufio.NewReaderSize(r, 64*1024)
-	var acc []byte
-	buf := make([]byte, 32*1024)
-	isHEVC := e.family == "h265"
-	flush := func(frame []byte) {
-		if len(frame) == 0 {
-			return
-		}
-		cp := append([]byte(nil), frame...)
-		select {
-		case e.frameCh <- cp:
-		default:
-			select {
-			case <-e.frameCh:
-			default:
-			}
-			select {
-			case e.frameCh <- cp:
-			default:
-			}
-		}
-	}
+// readMP4Boxes 按 ISO-BMFF 4 字节大端长度精确逐 box 读取，将 moov 中的参数集与每个 mdat 帧转为 Annex-B。
+func (e *ffmpegVideoEncoder) readMP4Boxes(r io.Reader) {
+	br := bufio.NewReaderSize(r, 128*1024)
+	var hdr [8]byte
 	for {
-		n, err := br.Read(buf)
-		if n > 0 {
-			acc = append(acc, buf[:n]...)
-			for {
-				idx := findNextAUDBoundary(acc, isHEVC)
-				if idx <= 0 {
-					break
-				}
-				flush(acc[:idx])
-				acc = append(acc[:0], acc[idx:]...)
-			}
-		}
-		if err != nil {
-			if len(acc) > 0 {
-				flush(acc)
-			}
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			e.errCh <- err
 			close(e.frameCh)
 			return
 		}
+		size := uint64(binary.BigEndian.Uint32(hdr[0:4]))
+		boxType := string(hdr[4:8])
+		headerLen := uint64(8)
+		if size == 1 {
+			var ext [8]byte
+			if _, err := io.ReadFull(br, ext[:]); err != nil {
+				e.errCh <- err
+				close(e.frameCh)
+				return
+			}
+			size = binary.BigEndian.Uint64(ext[:])
+			headerLen = 16
+		}
+		if size < headerLen || size > 64<<20 {
+			e.errCh <- fmt.Errorf("invalid mp4 box %q size=%d", boxType, size)
+			close(e.frameCh)
+			return
+		}
+		body := make([]byte, size-headerLen)
+		if _, err := io.ReadFull(br, body); err != nil {
+			e.errCh <- err
+			close(e.frameCh)
+			return
+		}
+		switch boxType {
+		case "moov":
+			e.parseMoovParamSets(body)
+		case "mdat":
+			annexB := avccToAnnexB(body)
+			if len(annexB) == 0 {
+				continue
+			}
+			select {
+			case e.frameCh <- annexB:
+			default:
+				select {
+				case <-e.frameCh:
+				default:
+				}
+				select {
+				case e.frameCh <- annexB:
+				default:
+				}
+			}
+		}
 	}
 }
 
-// findNextAUDBoundary 查找跳过开头后的下一个 AUD 偏移（H.264 NAL=9，HEVC NAL=35）。
-func findNextAUDBoundary(b []byte, isHEVC bool) int {
-	matchAUD := func(hdr byte) bool {
-		if isHEVC {
-			return ((hdr >> 1) & 0x3F) == 35
-		}
-		return (hdr & 0x1F) == 9
-	}
-	for i := 4; i+4 < len(b); i++ {
-		if b[i] == 0 && b[i+1] == 0 {
-			if b[i+2] == 0 && b[i+3] == 1 && matchAUD(b[i+4]) {
-				return i
+func (e *ffmpegVideoEncoder) parseMoovParamSets(moovBody []byte) {
+	if e.family == "h265" {
+		if hvcc := findMP4SubBox(moovBody, "hvcC"); len(hvcc) > 23 {
+			vps, sps, pps := parseHVCC(hvcc)
+			e.psMu.Lock()
+			if len(vps) > 0 {
+				e.cachedVPS = vps
 			}
-			if b[i+2] == 1 && matchAUD(b[i+3]) {
-				return i
+			if len(sps) > 0 {
+				e.cachedSPS = sps
+			}
+			if len(pps) > 0 {
+				e.cachedPPS = pps
+			}
+			e.psMu.Unlock()
+		}
+		return
+	}
+	if avcc := findMP4SubBox(moovBody, "avcC"); len(avcc) > 7 {
+		sps, pps := parseAVCC(avcc)
+		e.psMu.Lock()
+		if len(sps) > 0 {
+			e.cachedSPS = sps
+		}
+		if len(pps) > 0 {
+			e.cachedPPS = pps
+		}
+		e.psMu.Unlock()
+	}
+}
+
+func findMP4SubBox(b []byte, tag string) []byte {
+	t := []byte(tag)
+	for off := 0; off+8 <= len(b); {
+		idx := bytes.Index(b[off:], t)
+		if idx < 0 {
+			return nil
+		}
+		pos := off + idx
+		if pos >= 4 {
+			sz := int(binary.BigEndian.Uint32(b[pos-4 : pos]))
+			if sz >= 8 && pos-4+sz <= len(b) {
+				return b[pos+4 : pos-4+sz]
 			}
 		}
+		off = pos + 4
 	}
-	return -1
+	return nil
+}
+
+func parseAVCC(b []byte) (sps, pps []byte) {
+	if len(b) < 7 {
+		return nil, nil
+	}
+	pos := 5
+	numSPS := int(b[pos] & 0x1F)
+	pos++
+	for i := 0; i < numSPS && pos+2 <= len(b); i++ {
+		n := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+		pos += 2
+		if pos+n > len(b) {
+			return sps, pps
+		}
+		if sps == nil && n > 0 {
+			sps = append([]byte(nil), b[pos:pos+n]...)
+		}
+		pos += n
+	}
+	if pos >= len(b) {
+		return sps, pps
+	}
+	numPPS := int(b[pos])
+	pos++
+	for i := 0; i < numPPS && pos+2 <= len(b); i++ {
+		n := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+		pos += 2
+		if pos+n > len(b) {
+			return sps, pps
+		}
+		if pps == nil && n > 0 {
+			pps = append([]byte(nil), b[pos:pos+n]...)
+		}
+		pos += n
+	}
+	return sps, pps
+}
+
+func parseHVCC(b []byte) (vps, sps, pps []byte) {
+	if len(b) < 23 {
+		return nil, nil, nil
+	}
+	numArr := int(b[22])
+	pos := 23
+	for i := 0; i < numArr && pos+3 <= len(b); i++ {
+		nalType := b[pos] & 0x3F
+		numNalus := int(binary.BigEndian.Uint16(b[pos+1 : pos+3]))
+		pos += 3
+		for j := 0; j < numNalus && pos+2 <= len(b); j++ {
+			n := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+			pos += 2
+			if pos+n > len(b) {
+				return vps, sps, pps
+			}
+			nal := append([]byte(nil), b[pos:pos+n]...)
+			switch nalType {
+			case 32:
+				if vps == nil {
+					vps = nal
+				}
+			case 33:
+				if sps == nil {
+					sps = nal
+				}
+			case 34:
+				if pps == nil {
+					pps = nal
+				}
+			}
+			pos += n
+		}
+	}
+	return vps, sps, pps
+}
+
+func avccToAnnexB(mdat []byte) []byte {
+	out := make([]byte, 0, len(mdat)+16)
+	pos := 0
+	for pos+4 <= len(mdat) {
+		n := int(binary.BigEndian.Uint32(mdat[pos : pos+4]))
+		pos += 4
+		if n <= 0 || pos+n > len(mdat) {
+			break
+		}
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, mdat[pos:pos+n]...)
+		pos += n
+	}
+	return out
 }
 
 func (e *ffmpegVideoEncoder) Name() string { return e.name }
+
+func (e *ffmpegVideoEncoder) writeRGBA(rgba *image.RGBA) error {
+	if rgba.Stride == e.w*4 {
+		_, err := e.stdin.Write(rgba.Pix[:e.w*e.h*4])
+		return err
+	}
+	rowBytes := e.w * 4
+	for y := 0; y < e.h; y++ {
+		off := y * rgba.Stride
+		if _, err := e.stdin.Write(rgba.Pix[off : off+rowBytes]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, error) {
 	e.mu.Lock()
@@ -376,42 +516,51 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 	if b.Dx() != e.w || b.Dy() != e.h {
 		return nil, false, fmt.Errorf("frame size %dx%d != encoder %dx%d", b.Dx(), b.Dy(), e.w, e.h)
 	}
-	if rgba.Stride == e.w*4 {
-		if _, err := e.stdin.Write(rgba.Pix[:e.w*e.h*4]); err != nil {
-			return nil, false, err
-		}
-	} else {
-		rowBytes := e.w * 4
-		for y := 0; y < e.h; y++ {
-			off := y * rgba.Stride
-			if _, err := e.stdin.Write(rgba.Pix[off : off+rowBytes]); err != nil {
+	if err := e.writeRGBA(rgba); err != nil {
+		return nil, false, err
+	}
+	// FFmpeg rawvideo(1) + fMP4 muxer(1) 管线共有 2 帧启动缓冲：
+	// 首帧多喂 2 次同帧以立即灌满管线并吐出 moov + 首帧 mdat，此后每写 1 帧立刻 1:1 吐出 1 帧。
+	if !e.primed {
+		e.primed = true
+		for i := 0; i < 2; i++ {
+			if err := e.writeRGBA(rgba); err != nil {
 				return nil, false, err
 			}
 		}
 	}
-	timer := time.NewTimer(500 * time.Millisecond)
+	timer := time.NewTimer(1500 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case frame, ok := <-e.frameCh:
 		if !ok {
 			return nil, false, io.EOF
 		}
+		e.psMu.Lock()
+		vps, sps, pps := e.cachedVPS, e.cachedSPS, e.cachedPPS
+		e.psMu.Unlock()
 		if e.family == "h265" {
-			if vps, sps, pps := extractHEVCParamSets(frame); len(vps) > 0 && len(sps) > 0 && len(pps) > 0 {
-				e.cachedVPS, e.cachedSPS, e.cachedPPS = vps, sps, pps
+			if nv, ns, np := extractHEVCParamSets(frame); len(nv) > 0 && len(ns) > 0 && len(np) > 0 {
+				vps, sps, pps = nv, ns, np
+				e.psMu.Lock()
+				e.cachedVPS, e.cachedSPS, e.cachedPPS = nv, ns, np
+				e.psMu.Unlock()
 			}
 			isKey := hevcHasIDR(frame)
 			if isKey {
-				frame = ensureHEVCParamSetsBeforeIDR(frame, e.cachedVPS, e.cachedSPS, e.cachedPPS)
+				frame = ensureHEVCParamSetsBeforeIDR(frame, vps, sps, pps)
 			}
 			return frame, isKey, nil
 		}
-		if sps, pps := extractSPSPPS(frame); len(sps) > 0 && len(pps) > 0 {
-			e.cachedSPS, e.cachedPPS = sps, pps
+		if ns, np := extractSPSPPS(frame); len(ns) > 0 && len(np) > 0 {
+			sps, pps = ns, np
+			e.psMu.Lock()
+			e.cachedSPS, e.cachedPPS = ns, np
+			e.psMu.Unlock()
 		}
 		isKey := annexBHasIDR(frame)
 		if isKey {
-			frame = ensureSPSPPSBeforeIDR(frame, e.cachedSPS, e.cachedPPS)
+			frame = ensureSPSPPSBeforeIDR(frame, sps, pps)
 		}
 		return frame, isKey, nil
 	case err := <-e.errCh:
@@ -431,6 +580,7 @@ func (e *ffmpegVideoEncoder) Reconfigure(w, h, bitrateBps, fps int) error {
 	}
 	e.closeLocked()
 	e.w, e.h, e.bitrateBps, e.fps = w, h, clampBitrate(bitrateBps), fps
+	e.primed = false
 	e.closed = false
 	bin, _ := probeFFmpegEncoders()
 	if bin == "" {
