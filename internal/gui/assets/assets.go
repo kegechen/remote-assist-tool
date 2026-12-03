@@ -461,11 +461,11 @@ let transportPollTimer=null;
 function scheduleTransportPoll(){
   if(transportPollTimer){clearInterval(transportPollTimer);transportPollTimer=null}
   if(!connected)return;
-  transportPollTimer=setInterval(()=>{if(!connected){clearInterval(transportPollTimer);transportPollTimer=null;return}refreshProto()},10000);
+  transportPollTimer=setInterval(()=>{if(!connected){clearInterval(transportPollTimer);transportPollTimer=null;return}refreshProto()},3000);
 }
-// 自动重连或后台 P2P 升级后刷新协议版本与传输路径（P2P 绿色 / 中转 黑色）。
+// 自动重连或后台 P2P 升级后刷新协议版本与传输路径（P2P 绿色 / 中转 黑色）；probe=0 仅读本地状态不发远端探针。
 async function refreshProto(){
-  const r=await api('/api/status',{});
+  const r=await api('/api/status?probe=0',{});
   if(!connected||!r||!r.connected)return;
   if(r.proto_version){protoLegacy=String(r.proto_version)==='1';setCompat(protoLegacy)}
   applyTransportBadge(r);

@@ -560,7 +560,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		result["connected_seconds"] = int64(time.Since(s.connectedAt).Seconds())
 	}
 	s.mu.Unlock()
-	if !connected || client == nil {
+	if !connected || client == nil || r.URL.Query().Get("probe") == "0" {
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
