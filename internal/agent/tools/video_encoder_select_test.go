@@ -84,7 +84,7 @@ func TestEncoderArgsCarryHardwareTuning(t *testing.T) {
 		t.Fatalf("QSV 试编缺少低延迟参数: %s", qsv)
 	}
 	nv := strings.Join(encoderSmokeArgs("hevc_nvenc"), " ")
-	if !strings.Contains(nv, "-tune ull") || !strings.Contains(nv, "-zerolatency 1") {
+	if !strings.Contains(nv, "-tune ull") || !strings.Contains(nv, "-zerolatency 1") || !strings.Contains(nv, "-delay 0") {
 		t.Fatalf("NVENC 试编缺少低延迟参数: %s", nv)
 	}
 }

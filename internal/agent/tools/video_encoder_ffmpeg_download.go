@@ -90,11 +90,30 @@ func commonFFmpegCandidates() []string {
 			`C:\Program Files\ffmpeg\bin\ffmpeg.exe`,
 			`C:\ProgramData\chocolatey\bin\ffmpeg.exe`,
 		)
+		if pd := os.Getenv("ProgramData"); pd != "" {
+			out = append(out, filepath.Join(pd, "RemoteAssist", "ffmpeg.exe"))
+		}
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			out = append(out, filepath.Join(filepath.Dir(exe), "ffmpeg.exe"))
+		}
 		if local := os.Getenv("LOCALAPPDATA"); local != "" {
 			out = append(out, filepath.Join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe"))
 		}
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			out = append(out, filepath.Join(home, "scoop", "shims", "ffmpeg.exe"))
+		}
+		// LocalSystem 服务下 %LOCALAPPDATA% 指向 systemprofile，扫描 C:\Users 下的 WinGet/Scoop 安装
+		if entries, err := os.ReadDir(`C:\Users`); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					continue
+				}
+				base := filepath.Join(`C:\Users`, ent.Name())
+				out = append(out,
+					filepath.Join(base, "AppData", "Local", "Microsoft", "WinGet", "Links", "ffmpeg.exe"),
+					filepath.Join(base, "scoop", "shims", "ffmpeg.exe"),
+				)
+			}
 		}
 		return out
 	case "darwin":

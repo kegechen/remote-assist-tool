@@ -41,6 +41,7 @@ type ffmpegVideoEncoder struct {
 	cachedSPS  []byte
 	cachedPPS  []byte
 	primed     bool
+	pipeDepth  int // 首帧预热后测得的管线缓冲帧数，用于静止时冲刷尾帧
 	closed     bool
 }
 
@@ -119,7 +120,7 @@ func videoEncoderTuning(name string) []string {
 	low := strings.ToLower(name)
 	switch {
 	case strings.Contains(low, "nvenc"):
-		return []string{"-preset", "p1", "-tune", "ull", "-rc", "vbr", "-zerolatency", "1"}
+		return []string{"-preset", "p1", "-tune", "ull", "-rc", "vbr", "-zerolatency", "1", "-delay", "0"}
 	case strings.Contains(low, "qsv"):
 		// async_depth 默认 4 会把首帧压住好几帧，实时流必须降到 1
 		return []string{"-preset", "veryfast", "-look_ahead", "0", "-async_depth", "1"}
@@ -633,6 +634,17 @@ func avccToAnnexB(mdat []byte) []byte {
 
 func (e *ffmpegVideoEncoder) Name() string { return e.name }
 
+// PipelineDepth 返回 FFmpeg 编码管线内部缓冲的帧数（至少 2），供推流循环在画面刚静止时
+// 补喂同帧把最新画面（如刚打的字、刚停下的窗口）立即冲出管线。
+func (e *ffmpegVideoEncoder) PipelineDepth() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pipeDepth > 0 {
+		return e.pipeDepth
+	}
+	return 2
+}
+
 func (e *ffmpegVideoEncoder) writeRGBA(rgba *image.RGBA) error {
 	if rgba.Stride == e.w*4 {
 		_, err := e.stdin.Write(rgba.Pix[:e.w*e.h*4])
@@ -661,8 +673,9 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 	if err := e.writeRGBA(rgba); err != nil {
 		return nil, false, err
 	}
-	// FFmpeg rawvideo(1) + fMP4 muxer(1) 管线共有 2 帧启动缓冲：
-	// 首帧多喂 2 次同帧以立即灌满管线并吐出 moov + 首帧 mdat，此后每写 1 帧立刻 1:1 吐出 1 帧。
+	// FFmpeg rawvideo(1) + fMP4 muxer(1) 管线至少有 2 帧启动缓冲，部分硬件编码器
+	// 还会额外缓冲 1~3 帧。首帧先多喂 2 次同帧；若短暂等待后仍未吐出首帧 mdat，
+	// 再按需补喂最多 4 次，既不让深管线硬编死等超时，也不给浅管线编码器增加额外延迟。
 	firstFrame := false
 	if !e.primed {
 		e.primed = true
@@ -681,13 +694,55 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 			timeout = 6000 * time.Millisecond
 		}
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case frame, ok := <-e.frameCh:
-		if !ok {
-			return nil, false, io.EOF
+	var (
+		frame []byte
+		ok    bool
+	)
+	if firstFrame {
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		const maxExtraPrime = 4
+		extraFed := 0
+		step := time.NewTimer(250 * time.Millisecond)
+		defer step.Stop()
+	primeWait:
+		for {
+			select {
+			case frame, ok = <-e.frameCh:
+				if !ok {
+					return nil, false, io.EOF
+				}
+				e.pipeDepth = 2 + extraFed
+				break primeWait
+			case err := <-e.errCh:
+				return nil, false, err
+			case <-deadline.C:
+				return nil, false, fmt.Errorf("%s encode timeout", e.family)
+			case <-step.C:
+				if extraFed < maxExtraPrime {
+					extraFed++
+					if err := e.writeRGBA(rgba); err != nil {
+						return nil, false, err
+					}
+					step.Reset(250 * time.Millisecond)
+				}
+			}
 		}
+	} else {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case frame, ok = <-e.frameCh:
+			if !ok {
+				return nil, false, io.EOF
+			}
+		case err := <-e.errCh:
+			return nil, false, err
+		case <-timer.C:
+			return nil, false, fmt.Errorf("%s encode timeout", e.family)
+		}
+	}
+	{
 		e.psMu.Lock()
 		vps, sps, pps := e.cachedVPS, e.cachedSPS, e.cachedPPS
 		e.psMu.Unlock()
@@ -715,10 +770,6 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 			frame = ensureSPSPPSBeforeIDR(frame, sps, pps)
 		}
 		return frame, isKey, nil
-	case err := <-e.errCh:
-		return nil, false, err
-	case <-timer.C:
-		return nil, false, fmt.Errorf("%s encode timeout", e.family)
 	}
 }
 

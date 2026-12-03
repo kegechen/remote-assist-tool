@@ -205,11 +205,15 @@ type desktopLatestMailbox struct {
 	mu      sync.Mutex
 	pending []byte
 	notify  chan struct{}
+	space   chan struct{}
 	closed  bool
 }
 
 func newDesktopLatestMailbox() *desktopLatestMailbox {
-	return &desktopLatestMailbox{notify: make(chan struct{}, 1)}
+	return &desktopLatestMailbox{
+		notify: make(chan struct{}, 1),
+		space:  make(chan struct{}, 1),
+	}
 }
 
 func (m *desktopLatestMailbox) put(pkt []byte) (dropped bool) {
@@ -228,6 +232,33 @@ func (m *desktopLatestMailbox) put(pkt []byte) (dropped bool) {
 	return dropped
 }
 
+// putBlocking 用于 H.264/H.265 视频帧：绝不覆盖丢弃未发出的 P 帧（否则会破坏参考链导致
+// 浏览器 VideoDecoder 报错重连），而是在槽位被占时等待发送协程取走，将背压传导到编码前。
+func (m *desktopLatestMailbox) putBlocking(ctx context.Context, pkt []byte) bool {
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return false
+		}
+		if m.pending == nil {
+			m.pending = pkt
+			m.mu.Unlock()
+			select {
+			case m.notify <- struct{}{}:
+			default:
+			}
+			return true
+		}
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-m.space:
+		}
+	}
+}
+
 func (m *desktopLatestMailbox) close() {
 	m.mu.Lock()
 	m.closed = true
@@ -235,6 +266,10 @@ func (m *desktopLatestMailbox) close() {
 	m.mu.Unlock()
 	select {
 	case m.notify <- struct{}{}:
+	default:
+	}
+	select {
+	case m.space <- struct{}{}:
 	default:
 	}
 }
@@ -246,6 +281,10 @@ func (m *desktopLatestMailbox) take(ctx context.Context) ([]byte, bool) {
 			pkt := m.pending
 			m.pending = nil
 			m.mu.Unlock()
+			select {
+			case m.space <- struct{}{}:
+			default:
+			}
 			return pkt, true
 		}
 		if m.closed {
@@ -378,11 +417,15 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		}
 	}()
 
+	type pipelineDepthReporter interface {
+		PipelineDepth() int
+	}
 	var (
 		sentSeq       uint64
 		sentFrames    uint64
 		lastSendAt    time.Time
 		idleRounds    int
+		flushRemain   int // FFmpeg 管线尾帧冲刷计数：画面刚静止时立刻把压在管线里的最新画面顶出来
 		needFullFrame = true
 	)
 
@@ -418,14 +461,36 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			}
 		}
 
-		grid := fc.gridFor(fk, img, prevImg, dirty)
-		since := sentSeq
-		if needFullFrame {
-			since = 0
+		var (
+			seq      uint64
+			same     bool
+			reg      image.Rectangle
+			canDelta bool
+		)
+		// 视频流（H.264/H.265）不需要 JPEG 的瓦片脏区矩阵：当 DXGI 已通过 prevImg 明确告知
+		// 是否为新帧时，直接跳过整帧瓦片哈希计算，省掉每帧 5~10ms CPU。
+		if venc != nil && !videoDisabled && prevImg != nil {
+			if prevImg == img && dirty.Empty() {
+				seq = sentSeq
+				same = true
+			} else {
+				seq = sentSeq + 1
+				same = false
+			}
+		} else {
+			grid := fc.gridFor(fk, img, prevImg, dirty)
+			since := sentSeq
+			if needFullFrame {
+				since = 0
+			}
+			seq, same, reg, canDelta = fc.checkDelta(fk, grid, img, since)
 		}
-		seq, same, reg, canDelta := fc.checkDelta(fk, grid, img, since)
 
-		if same && !needFullFrame {
+		flushingTail := false
+		if same && !needFullFrame && venc != nil && !videoDisabled && flushRemain > 0 {
+			flushingTail = true
+		}
+		if same && !needFullFrame && !flushingTail {
 			// 画面静止：周期性发 36 字节心跳保活，否则等待下个周期或输入唤醒
 			if !lastSendAt.IsZero() && time.Since(lastSendAt) >= desktopStreamHeartbeatWait {
 				hb := EncodeDesktopFrame(DesktopFrameHeader{
@@ -522,10 +587,20 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					nal, isKey, encErr := venc.Encode(scaled, needFullFrame)
 					if encErr != nil || len(nal) == 0 {
 						cb.recordFailure()
-						// 本帧编码失败立即关闭并回落 JPEG，保证流内无缝衔接不卡顿
+						// 本帧编码失败立即关闭；若还有备选视频编码（如 H.265 失败改试 H.264），
+						// 下帧切到下一个候选，全部耗尽才彻底回落 JPEG。
 						venc.Close()
 						venc = nil
-						videoDisabled = true
+						var rest []string
+						for _, p := range videoPrefs {
+							if p != vencFam {
+								rest = append(rest, p)
+							}
+						}
+						videoPrefs = rest
+						if len(videoPrefs) == 0 {
+							videoDisabled = true
+						}
 						needFullFrame = true
 					} else {
 						cb.recordSuccess(time.Since(encT0))
@@ -623,17 +698,35 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		}
 
 		pkt := EncodeDesktopFrame(hdr, data)
-		dropped := mb.put(pkt)
-		if dropped {
-			// 发生积压丢帧：下一帧必须发全帧，防止接收端缺少中间 delta 依赖而花屏。
-			needFullFrame = true
-		} else {
+		if sentVideo {
+			// H.264/H.265 必须保证 P 帧参考链完整，使用编码前背压而非丢弃已编码帧。
+			if !mb.putBlocking(streamCtx, pkt) {
+				break
+			}
 			needFullFrame = false
+			if flushingTail {
+				flushRemain--
+			} else if rep, ok := venc.(pipelineDepthReporter); ok {
+				flushRemain = rep.PipelineDepth()
+			}
+		} else {
+			flushRemain = 0
+			dropped := mb.put(pkt)
+			if dropped {
+				// 发生积压丢帧：下一帧必须发全帧，防止接收端缺少中间 delta 依赖而花屏。
+				needFullFrame = true
+			} else {
+				needFullFrame = false
+			}
 		}
 		sentSeq = seq
 		sentFrames++
 		lastSendAt = time.Now()
 
+		// 正在冲刷 FFmpeg 管线尾帧时不等 frameInterval，立刻把刚打的字/刚停下的窗口冲出。
+		if flushRemain > 0 && flushingTail {
+			continue
+		}
 		if rem := frameInterval - time.Since(began); rem > 0 {
 			timer := time.NewTimer(rem)
 			select {
