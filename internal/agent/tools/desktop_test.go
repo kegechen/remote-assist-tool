@@ -19,9 +19,11 @@ import (
 
 // fakeOps 记录所有注入调用，Capture 返回纯色图。
 type fakeOps struct {
-	calls []string
-	rect  image.Rectangle
-	fail  string // 非空时对应 kind 的调用返回错误
+	calls   []string
+	rect    image.Rectangle
+	fail    string // 非空时对应 kind 的调用返回错误
+	sasErr  error  // 非空时 SAS 调用返回它
+	lockErr error  // 非空时 Lock 调用返回它
 }
 
 func (f *fakeOps) ops() *DesktopOps {
@@ -52,6 +54,8 @@ func (f *fakeOps) ops() *DesktopOps {
 			return nil
 		},
 		Text: func(s string) error { f.calls = append(f.calls, "text:"+s); return nil },
+		SAS:  func() error { f.calls = append(f.calls, "sas"); return f.sasErr },
+		Lock: func() error { f.calls = append(f.calls, "lock"); return f.lockErr },
 	}
 }
 
@@ -367,5 +371,52 @@ func TestInputReleasesHeldOnCancel(t *testing.T) {
 	}
 	if got := strings.Join(f.calls, " "); got != "key:Meta:false key:Meta:true" {
 		t.Fatalf("取消后应抬起 Meta，实际: %s", got)
+	}
+}
+
+// Ctrl+Alt+Del 必须作为单独事件交给平台后端（Windows 走 SendSAS），不能拆成伪造的按键。
+func TestInputLock(t *testing.T) {
+	f := &fakeOps{rect: image.Rect(0, 0, 100, 100)}
+	r, err := runInput(t, newInputTool(f, true), `{"events":[{"type":"lock"}]}`)
+	if err != nil || r.Applied != 1 {
+		t.Fatalf("applied=%d err=%v", r.Applied, err)
+	}
+	if got := strings.Join(f.calls, " "); got != "lock" {
+		t.Fatalf("应只调用一次 Lock 后端，实际: %s", got)
+	}
+	// 平台没有锁屏实现时要给明确错误，不能静默成功。
+	noLock := newInputTool(&fakeOps{rect: image.Rect(0, 0, 100, 100)}, true)
+	noLock.ops.Lock = nil
+	if _, err := noLock.Run(context.Background(), json.RawMessage(`{"events":[{"type":"lock"}]}`), nil); !errors.Is(err, ErrLockUnsupported) {
+		t.Fatalf("应返回 ErrLockUnsupported，得到 %v", err)
+	}
+	// 后端失败要原样带出。
+	bad := &fakeOps{rect: image.Rect(0, 0, 100, 100), lockErr: errors.New("LockWorkStation 失败")}
+	if _, err := runInput(t, newInputTool(bad, true), `{"events":[{"type":"lock"}]}`); err == nil || !strings.Contains(err.Error(), "LockWorkStation") {
+		t.Fatalf("应带出后端错误，得到 %v", err)
+	}
+}
+
+func TestInputSAS(t *testing.T) {
+	f := &fakeOps{rect: image.Rect(0, 0, 100, 100)}
+	r, err := runInput(t, newInputTool(f, true), `{"events":[{"type":"sas"}]}`)
+	if err != nil || r.Applied != 1 {
+		t.Fatalf("applied=%d err=%v", r.Applied, err)
+	}
+	if got := strings.Join(f.calls, " "); got != "sas" {
+		t.Fatalf("应只调用一次 SAS 后端，实际: %s", got)
+	}
+
+	// 平台没有 SAS 实现（非 Windows）时要给明确错误，不能静默成功。
+	noSAS := newInputTool(&fakeOps{rect: image.Rect(0, 0, 100, 100)}, true)
+	noSAS.ops.SAS = nil
+	if _, err := noSAS.Run(context.Background(), json.RawMessage(`{"events":[{"type":"sas"}]}`), nil); !errors.Is(err, ErrSASUnsupported) {
+		t.Fatalf("应返回 ErrSASUnsupported，得到 %v", err)
+	}
+
+	// 后端报错（策略禁止 / 非 LocalSystem）要原样带出，便于前端提示原因。
+	bad := &fakeOps{rect: image.Rect(0, 0, 100, 100), sasErr: errors.New("SendSAS 失败：拒绝访问")}
+	if _, err := runInput(t, newInputTool(bad, true), `{"events":[{"type":"sas"}]}`); err == nil || !strings.Contains(err.Error(), "SendSAS") {
+		t.Fatalf("应带出后端错误，得到 %v", err)
 	}
 }

@@ -239,7 +239,12 @@ var macKeyCodes = map[string]uint16{
 
 	"Meta": 55, "Command": 55, "OS": 55, "Super": 55,
 	"Shift": 56, "CapsLock": 57, "Alt": 58, "Option": 58, "Control": 59, "Ctrl": 59,
-	"Fn": 63,
+	"Fn":          63,
+	"ControlLeft": 59, "ControlRight": 62, "CtrlRight": 62,
+	"ShiftLeft": 56, "ShiftRight": 60,
+	"AltLeft": 58, "AltRight": 61, "OptionRight": 61,
+	"MetaLeft": 55, "MetaRight": 54, "CommandRight": 54,
+	"PrintScreen": 105, "ScrollLock": 107, "Pause": 113,
 
 	"F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97, "F7": 98, "F8": 100,
 	"F9": 101, "F10": 109, "F11": 103, "F12": 111,

@@ -495,6 +495,19 @@ func platformDesktopOps() *DesktopOps {
 		Mouse:       macMouse,
 		Key:         macKey,
 		Text:        macText,
+		Lock: func() error {
+			// macOS 没有“锁屏”API；Ctrl+Cmd+Q 就是系统默认锁屏快捷键，逐键注入即可。
+			seq := []struct {
+				key string
+				up  bool
+			}{{"Control", false}, {"Meta", false}, {"q", false}, {"q", true}, {"Meta", true}, {"Control", true}}
+			for _, s := range seq {
+				if err := macKey(s.key, s.up); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
 	}
 }
 

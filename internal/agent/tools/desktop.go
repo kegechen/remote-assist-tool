@@ -32,6 +32,12 @@ var ErrDesktopDisabled = errors.New("desktop_disabled: share 端未启用远程�
 // ErrDesktopUnsupported 当前平台没有捕获/注入实现。
 var ErrDesktopUnsupported = errors.New("desktop_unsupported: 当前平台暂不支持远程桌面")
 
+// ErrSASUnsupported 对端平台无法发送 Ctrl+Alt+Del（只有 Windows 支持）。
+var ErrSASUnsupported = errors.New("sas_unsupported: 对端不是 Windows，无法发送 Ctrl+Alt+Del")
+
+// ErrLockUnsupported 对端平台没有投递锁屏的实现（Linux 需在远端用 loginctl 等方式）。
+var ErrLockUnsupported = errors.New("lock_unsupported: 对端系统无法通过远程会话投递锁屏")
+
 // DesktopOps 平台后端。所有坐标均为物理像素（虚拟桌面坐标系）。
 type DesktopOps struct {
 	// Displays 返回显示器个数（主显示器为 0）。
@@ -52,6 +58,12 @@ type DesktopOps struct {
 	Key func(key string, up bool) error
 	// Text 直接输入一段 Unicode 文本。
 	Text func(s string) error
+	// SAS 发送 Ctrl+Alt+Del（安全注意序列）。普通按键注入伪造不出来，
+	// 各平台按自己的系统接口实现；不支持的平台在构造时留空。
+	SAS func() error
+	// Lock 锁屏。用系统调用投递（Windows LockWorkStation / macOS Ctrl+Cmd+Q），
+	// 不像 SAS 那样受策略与 LocalSystem 令牌限制；不支持的平台留空。
+	Lock func() error
 }
 
 // 长轮询参数：单次最长等待、等待期间的最小重查间隔。
@@ -509,6 +521,10 @@ func validateEvent(ev InputEvent) error {
 		if len(ev.Text) > desktopMaxTextLen {
 			return fmt.Errorf("text too long (max %d bytes)", desktopMaxTextLen)
 		}
+	case "sas":
+		// Ctrl+Alt+Del 不能靠组合键伪造（系统安全边界），由平台后端单独实现。
+	case "lock":
+		// 锁屏由平台后端用系统调用投递（Windows LockWorkStation、macOS Ctrl+Cmd+Q）。
 	default:
 		return fmt.Errorf("unknown event type %q", ev.Type)
 	}
@@ -581,6 +597,16 @@ func (t *InputTool) apply(o *DesktopOps, rect image.Rectangle, ev InputEvent) er
 		return o.Key(ev.Key, true)
 	case "text":
 		return o.Text(ev.Text)
+	case "sas":
+		if o.SAS == nil {
+			return ErrSASUnsupported
+		}
+		return o.SAS()
+	case "lock":
+		if o.Lock == nil {
+			return ErrLockUnsupported
+		}
+		return o.Lock()
 	}
 	return fmt.Errorf("unknown event type %q", ev.Type)
 }

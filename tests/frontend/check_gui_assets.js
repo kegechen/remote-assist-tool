@@ -26,6 +26,8 @@ if (!jsMatch) {
   process.exit(1);
 }
 const js = jsMatch.map((m) => m[1]).join('\n');
+// 页面脚本在浏览器里共享全局词法作用域；这里多拼一段把测试需要的顶层声明挂到 globalThis。
+const jsExp = js + '\n;globalThis.deskKeyList=deskKeyList;globalThis.deskKeysValid=deskKeysValid;globalThis.deskKeysRender=deskKeysRender;globalThis.deskKeyBtns=document.querySelector("#deskKeyBtns");globalThis.DESK_SOFT_KB=DESK_SOFT_KB;\n';
 
 let failed = 0;
 const check = (name, ok, detail) => {
@@ -98,11 +100,13 @@ const ctx = {
   URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
   Blob: function () {},
   window: { innerWidth: 1280, innerHeight: 800, addEventListener() {} },
+  localStorage: (() => { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }; })(),
 };
 ctx.globalThis = ctx;
+ctx.setInterval = () => 0; ctx.clearInterval = () => {};
 vm.createContext(ctx);
 try {
-  vm.runInContext(js, ctx, { filename: 'assets-inline.js' });
+  vm.runInContext(jsExp, ctx, { filename: 'assets-inline.js' });
   check('加载并初始化', true);
 } catch (e) {
   check('加载并初始化', false, `${e.name}: ${e.message}`);
@@ -187,7 +191,7 @@ for (const [label, bytes, want] of [
 // 配 min-height:0 才生效。
 const cssMatch = html.match(/<style>([\s\S]*?)<\/style>/);
 const css = cssMatch ? cssMatch[1] : '';
-for (const sel of ['#term-output', '#file-content', '#search-output', '#proc-output', '#term-box', '#file-box', '#search-box', '#proc-box']) {
+for (const sel of ['#term-output', '#file-content', '#search-output', '#proc-wrap', '#term-box', '#file-box', '#search-box', '#proc-box']) {
   const bodies = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^}]*)\}/g)]
     .filter((m) => m[1].split(',').map((x) => x.trim()).includes(sel))
     .map((m) => m[2]);
@@ -349,6 +353,10 @@ for (const sel of ['#term-output', '#file-content', '#search-output', '#proc-out
 // 桌面页：每个组合键必须在「一次 input 调用」里发完整的 按下…抬起，修饰键才不会卡住；
 // 允许操控关闭时不得发送；发送失败要有可见提示。终端页：紧急输入失败（pty_write_blocked）不得被吞掉。
 const keysChecks = (async () => {
+  const keyOf = (id, darwin) => {
+    const it = ctx.deskKeyList.find((x) => x.id === id) || {};
+    return darwin && it.darwinKeys ? it.darwinKeys : it.keys;
+  };
   const ev = (id, darwin) => JSON.stringify(ctx.deskComboEvents(id, darwin));
   const seq = (...a) => JSON.stringify(a.map(([t, k]) => ({ type: t, key: k })));
   check('Ctrl+C 序列', ev('ctrl-c', false) === seq(['key_down', 'Control'], ['key_down', 'c'], ['key_up', 'c'], ['key_up', 'Control']), ev('ctrl-c', false));
@@ -358,6 +366,21 @@ const keysChecks = (async () => {
   check('macOS 对端 Ctrl+V 换成 Cmd(Meta)+V', ev('ctrl-v', true) === seq(['key_down', 'Meta'], ['key_down', 'v'], ['key_up', 'v'], ['key_up', 'Meta']), ev('ctrl-v', true));
   check('macOS 对端 Esc 不变', ev('esc', true) === ev('esc', false));
   check('识别 darwin 对端', ctx.peerHostIsDarwin('alice@mac darwin arm64') === true && ctx.peerHostIsDarwin('darwin-box linux amd64') === false);
+  check('默认快捷键不含 Ctrl+Alt+Del，含锁屏', !ctx.deskKeyList.some((x) => x.keys.includes('sas')) && ctx.deskKeyList.some((x) => x.keys[0] === 'lock'));
+  check('锁屏走后端 lock 事件（不是注入 Win+L）', ev('lock', false) === JSON.stringify([{ type: 'lock' }]), ev('lock', false));
+  check('Win 键可发送（单按/组合都合法）', ctx.deskKeysValid(['Meta']) === '' && ctx.deskKeysValid(['Meta', 'e']) === '' && ctx.deskKeysValid(['MetaRight', 'l']) === '');
+  check('只有 Ctrl+Alt+Del 被禁', !!ctx.deskKeysValid(['sas']) && !!ctx.deskKeysValid(['Alt', 'Control', 'Delete']) === false);
+  check('组合键校验：无修饰键的普通键被拒', !!ctx.deskKeysValid(['a']) && ctx.deskKeysValid(['Escape']) === '' && ctx.deskKeysValid(['Control', 'Alt', 'Delete']) === '');
+  check('SAS 一律拒绝（不再支持作为快捷键）', !!ctx.deskKeysValid(['sas']) && !!ctx.deskKeysValid(['sas', 'a']));
+  check('右侧修饰键也算修饰键', ctx.deskKeysValid(['ControlRight', 'c']) === '' && ctx.deskKeysValid(['AltRight', 'Tab']) === '');
+  const softRows = ctx.DESK_SOFT_KB;
+  const rowUnits = (r) => r.reduce((n, d) => n + (d.gap || d.w || 1), 0);
+  check('软键盘为 87 键 TKL 布局且每行 18.5 格', softRows.length === 6 && softRows.every((r) => Math.abs(rowUnits(r) - 18.5) < 1e-9), softRows.map(rowUnits).join(','));
+  const softKeys = softRows.flat().filter((d) => d.k);
+  check('软键盘共 87 键', softKeys.length === 87, String(softKeys.length));
+  check('软键盘含右侧修饰键与导航键', ['ControlRight', 'AltRight', 'MetaRight', 'ContextMenu', 'Insert', 'Home', 'PageUp', 'Delete', 'End', 'PageDown', 'ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight'].every((k) => softKeys.some((d) => d.k === k)));
+  check('Backspace 用紧凑符号占 2 格', softKeys.some((d) => d.k === 'Backspace' && d.l === '⌫' && d.w === 2));
+  check('软键盘每行 74 列网格轨道一致', softRows.every((r) => r.reduce((n, d) => n + Math.round((d.gap != null ? d.gap : (d.w || 1)) * 4), 0) === 74));
 
   const realApi = ctx.api;
   const apiCalls = [];
@@ -371,14 +394,27 @@ const keysChecks = (async () => {
   apiCalls.length = 0; ctl.checked = false;
   const off = await ctx.deskCombo('ctrl-c');
   check('关闭「允许操控」时不发送并提示', off === false && apiCalls.length === 0 && /允许操控/.test(toast.textContent), toast.textContent);
-  ctx.deskKeysSync();
-  check('关闭「允许操控」时按钮禁用', els.get('deskK-ctrl-c').disabled === true && els.get('deskK-win').disabled === true);
+  ctx.deskKeysRender();
+  const keyBtns = ctx.deskKeyBtns.children;
+  const keyBtn = (id) => keyBtns.find((b) => b.dataset.keyId === id);
+  check('关闭「允许操控」时按钮禁用', !!keyBtn('ctrl-c') && keyBtn('ctrl-c').disabled === true && keyBtn('win').disabled === true);
+  check('工具栏不再有 Ctrl+Alt+Del 按钮、保留锁屏按钮', !Array.from(keyBtns).some((b) => /Ctrl\+Alt\+Del/.test(b.textContent)) && Array.from(keyBtns).some((b) => /锁屏/.test(b.textContent)));
   ctl.checked = true; ctx.deskKeysSync();
-  check('开启「允许操控」时按钮可用', els.get('deskK-ctrl-c').disabled === false);
+  check('开启「允许操控」时按钮可用', keyBtn('ctrl-c').disabled === false);
   apiReply = { ok: false, error: 'desktop_disabled' }; toast.textContent = '';
   const bad = await ctx.deskCombo('alt-tab');
   check('发送失败时 deskToast 可见提示', bad === false && /快捷键发送失败/.test(toast.textContent), toast.textContent);
   ctx.api = realApi;
+
+  // 旧配置里存过 SAS / Win 组合键：读入时应被剔除，不留死按钮。
+  const store = vm.runInContext('(()=>{try{return localStorage.getItem(DESK_KEYS_STORE)}catch(e){return null}})()', ctx);
+  vm.runInContext("localStorage.setItem(DESK_KEYS_STORE, JSON.stringify([{id:'a',label:'Ctrl+Alt+Del',keys:['sas']},{id:'b',label:'Win+L',keys:['Meta','l']},{id:'c',label:'Ctrl+C',keys:['Control','c']}]))", ctx);
+  const pruned = vm.runInContext('deskKeysLoad()', ctx);
+  check('旧配置：SAS 项剔除，Win+L 锁屏改成后端 lock', pruned.length === 2 && pruned[0].label === '锁屏' && JSON.stringify(pruned[0].keys) === '["lock"]' && pruned[1].label === 'Ctrl+C', JSON.stringify(pruned));
+  await new Promise((r) => setTimeout(r, 0)); // 回写走 setTimeout(...,0)
+  const wroteBack = JSON.parse(String(vm.runInContext('localStorage.getItem(DESK_KEYS_STORE)', ctx)));
+  check('旧配置改写后回写 localStorage', wroteBack.length === 2 && JSON.stringify(wroteBack[0].keys) === '["lock"]' && !JSON.stringify(wroteBack).includes('sas'), JSON.stringify(wroteBack));
+  vm.runInContext('localStorage.setItem(DESK_KEYS_STORE, ' + JSON.stringify(store) + ')', ctx);
 
   // 终端页：单独加载 pty_term.js
   const ptyEls = new Map(['ptyKeyMsg'].map((id) => [id, mkEl(id)]));

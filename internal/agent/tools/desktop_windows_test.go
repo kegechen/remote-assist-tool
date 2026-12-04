@@ -9,7 +9,6 @@ import (
 	"image/jpeg"
 	"testing"
 	"unsafe"
-
 )
 
 var pGetCursorPos = user32.NewProc("GetCursorPos")
@@ -66,7 +65,9 @@ func TestWindowsRealMouseMove(t *testing.T) {
 }
 
 func TestWindowsResolveVK(t *testing.T) {
-	cases := map[string]uint16{"Enter": 0x0D, "ArrowLeft": 0x25, "F5": 0x74, "F12": 0x7B, "Escape": 0x1B, "a": 'A', "A": 'A', "5": '5'}
+	cases := map[string]uint16{"Enter": 0x0D, "ArrowLeft": 0x25, "F5": 0x74, "F12": 0x7B, "Escape": 0x1B, "a": 'A', "A": 'A', "5": '5',
+		"ControlRight": 0xA3, "AltRight": 0xA5, "ShiftRight": 0xA1, "MetaRight": 0x5C,
+		"ScrollLock": 0x91, "PrintScreen": 0x2C, "Pause": 0x13}
 	for k, want := range cases {
 		if got, ok := resolveVK(k); !ok || got != want {
 			t.Errorf("resolveVK(%q)=%#x,%v 期望 %#x", k, got, ok, want)
