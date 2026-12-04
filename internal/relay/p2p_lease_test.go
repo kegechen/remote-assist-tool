@@ -12,6 +12,9 @@ import (
 // 连接方式与「share 暂时掉线但会话仍在用」的判断，不参与会话清理、断开、转发等任何既有
 // 逻辑。上报按墙钟（now.Unix()）记账，方案接受墙钟在时钟回拨下的边界。
 
+// boolPtr 构造 *bool：p2p_alive 用指针区分「明确上报 false」与「无上报能力（nil）」。
+func boolPtr(b bool) *bool { return &b }
+
 // leaseState 读会话的租约字段，调用方断言用。
 type leaseState struct {
 	alive      bool
@@ -161,7 +164,7 @@ func TestServerP2PLeaseViaRegisterAndHeartbeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	share := &ClientConn{ID: "c-share", Conn: &reuseProtocolConn{remoteAddr: "203.0.113.7:50001"}}
-	m, _ := proto.NewMessage(proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v1.3.1", P2PAlive: true})
+	m, _ := proto.NewMessage(proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v1.3.1", P2PAlive: boolPtr(true)})
 	srv.handleMessage(share, m)
 	got := leaseOf(t, srv.sessions, share.ID)
 	now := time.Now().Unix()
@@ -169,15 +172,15 @@ func TestServerP2PLeaseViaRegisterAndHeartbeat(t *testing.T) {
 		t.Fatalf("register p2p_alive 后 = %+v，期望 since≈%d exp=since+120", got, now)
 	}
 
-	// share 心跳报 false：立即清除。
-	hb, _ := proto.NewMessage(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: now, P2PAlive: false})
+	// share 心跳明确报 false：立即清除。
+	hb, _ := proto.NewMessage(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: now, P2PAlive: boolPtr(false)})
 	srv.handleMessage(share, hb)
 	if got := leaseOf(t, srv.sessions, share.ID); got.alive || got.exp != 0 {
 		t.Fatalf("share 心跳 false 后 = %+v，期望立即清除", got)
 	}
 
 	// share 心跳报 true：恢复。
-	hb, _ = proto.NewMessage(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: now, P2PAlive: true})
+	hb, _ = proto.NewMessage(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: now, P2PAlive: boolPtr(true)})
 	srv.handleMessage(share, hb)
 	if got := leaseOf(t, srv.sessions, share.ID); !got.alive || got.exp == 0 {
 		t.Fatalf("share 心跳 true 后 = %+v，期望恢复", got)
@@ -202,7 +205,7 @@ func TestServerP2PLeaseViaRegisterAndHeartbeat(t *testing.T) {
 		t.Fatal("协助端加入失败")
 	}
 	before := leaseOf(t, srv.sessions, share.ID)
-	hb, _ = proto.NewMessage(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: now, P2PAlive: true})
+	hb, _ = proto.NewMessage(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: now, P2PAlive: boolPtr(true)})
 	srv.handleMessage(help, hb)
 	if after := leaseOf(t, srv.sessions, share.ID); after != before {
 		t.Fatalf("协助端的 p2p_alive 心跳不应改动租约\n得到 %+v\n期望 %+v", after, before)

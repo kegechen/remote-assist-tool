@@ -1237,7 +1237,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 		}
 		client.directoryPos = clientDirectoryPosition(req.DirectorySerial, req.DirectoryKeySerial)
 		closeConn := s.handleRegister(client)
-		if !closeConn && req.P2PAlive {
+		if !closeConn && req.P2PAlive != nil && *req.P2PAlive {
 			// share 重连注册时上报 P2P 存活，恢复会话的 P2P 租约（见 SessionManager.UpdateP2PStatus）。
 			s.sessions.UpdateP2PStatus(client.ID, true, time.Now())
 		}
@@ -1295,12 +1295,14 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 				s.logSampled("Heartbeat rate limited (global) from %s", host)
 				return false
 			}
-			// 心跳可选携带 p2p_alive：share 的上报用来维护 P2P 租约。限流通过后才解析
-			// payload；协助端心跳不带该字段，不做任何记录。
+			// 心跳可选携带 p2p_alive：share 的上报用来维护 P2P 租约。只对字段存在的心跳记账：
+			// v1.4.0 之前的客户端不带该字段，omitempty 下 false 与「无上报能力」线上不可区分，
+			// 把缺字段当「明确断开」会让老客户端的真实 P2P 直连被误判成中继而限时断开。
+			// 限流通过后才解析 payload；协助端心跳不带该字段，不做任何记录。
 			if client.Type == connStateShare {
 				var hb proto.Heartbeat
-				if err := proto.DecodePayload(msg, &hb); err == nil {
-					s.sessions.UpdateP2PStatus(client.ID, hb.P2PAlive, time.Now())
+				if err := proto.DecodePayload(msg, &hb); err == nil && hb.P2PAlive != nil {
+					s.sessions.UpdateP2PStatus(client.ID, *hb.P2PAlive, time.Now())
 				}
 			}
 			s.sendHeartbeat(client)
@@ -1511,6 +1513,14 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 		// 数据面（UDP 中继）不重新激活：保留下来的只有直连，这一对不会再走 UDP 中继。
 		log.Printf("Kept helper in session %s across share reconnect (P2P alive)", sessionID)
 		s.scheduleVerifyPairing(sessionID, client, reuseResult.KeptHelp)
+		// 按新 share 连接重启低版本中继限时监督：旧 watcher 以旧 share 连接 ID 为键，
+		// 换代后 SessionRelayState 查不到配对即退出；不重启的话，这对会话之后回落
+		// 中继转发（P2P 断开）就永远不受限时约束。
+		shareOutdated := isOutdatedClientVersion(client.Version, s.config.MinClientVersion)
+		helpOutdated := isOutdatedClientVersion(reuseResult.KeptHelp.Version, s.config.MinClientVersion)
+		if (shareOutdated || helpOutdated) && s.outdatedRelayLimit() > 0 {
+			go s.watchOutdatedRelayLimit(sessionID, client, reuseResult.KeptHelp, shareOutdated, helpOutdated)
+		}
 	}
 	if reuseResult != nil && reuseResult.OldHelp != nil && reuseResult.OldHelp.Conn != nil {
 		// 现有 Help 客户端无法在已建立的 relay/P2P 流程中处理换代通知。
@@ -1570,7 +1580,7 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 	// 低版本中继冷却：冷却期内拒绝新的中继会话。不计 join 失败次数、不计封禁分，
 	// 也不给协助码枚举信号（正常协助端拿对码也只会看到升级提示）。放在限流之后：
 	// 冷却客户端刷 join 依旧受 per-IP / 全局限流约束，不会绕过防刷。
-	if rem := s.cooldownRemainingForClient(client, client.Version, s.outdatedClock()); rem > 0 {
+	if rem := s.cooldownRemainingForClient(client, s.outdatedClock()); rem > 0 {
 		s.rejectJoinWithMessage(client, code, outdatedCooldownReason, s.outdatedCooldownMessage(client.Version, rem))
 		return false
 	}
@@ -1597,9 +1607,10 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 	}
 
 	// 目标 share 处于低版本中继冷却期时回滚配对并提示升级（同样不计失败、不计封禁分）。
-	if rem := s.cooldownRemainingForClient(joinResult.Share, joinResult.ShareVersion, s.outdatedClock()); rem > 0 {
+	// 被拒的是协助端：措辞要说明冷却的是被协助端。
+	if rem := s.cooldownRemainingForClient(joinResult.Share, s.outdatedClock()); rem > 0 {
 		s.sessions.RollbackJoin(joinResult.SessionID, client.ID)
-		s.rejectJoinWithMessage(client, code, outdatedCooldownReason, s.outdatedCooldownMessage(joinResult.ShareVersion, rem))
+		s.rejectJoinWithMessage(client, code, outdatedCooldownReason, s.outdatedCooldownMessageForShare(joinResult.ShareVersion, rem))
 		return false
 	}
 

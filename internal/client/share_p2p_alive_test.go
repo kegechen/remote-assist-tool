@@ -41,16 +41,17 @@ func TestHasLiveP2PTunnel(t *testing.T) {
 	}
 }
 
-// 心跳载荷：nil / false 时不含 p2p_alive，true 时含。
+// 心跳载荷：未设置（nil）时不含 p2p_alive；设置后恒含字段——false 也必须显式发出，
+// relay 靠「字段存在」区分「明确断开」与「无上报能力（旧客户端）」。
 func TestSendHeartbeatP2PAliveField(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		status  func() bool
-		wantHas bool
+		name     string
+		status   func() bool
+		wantFrag string
 	}{
-		{"未设置（nil）", nil, false},
-		{"返回 false", func() bool { return false }, false},
-		{"返回 true", func() bool { return true }, true},
+		{"未设置（nil）", nil, ""},
+		{"返回 false", func() bool { return false }, `"p2p_alive":false`},
+		{"返回 true", func() bool { return true }, `"p2p_alive":true`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -91,22 +92,26 @@ func TestSendHeartbeatP2PAliveField(t *testing.T) {
 			if !strings.Contains(payload, `"timestamp"`) {
 				t.Fatalf("心跳载荷缺 timestamp: %s", payload)
 			}
-			if got := strings.Contains(payload, "p2p_alive"); got != tc.wantHas {
-				t.Fatalf("p2p_alive 出现=%v，期望 %v: %s", got, tc.wantHas, payload)
+			if tc.wantFrag == "" {
+				if strings.Contains(payload, "p2p_alive") {
+					t.Fatalf("未设置状态时不应含 p2p_alive: %s", payload)
+				}
+			} else if !strings.Contains(payload, tc.wantFrag) {
+				t.Fatalf("应含 %s: %s", tc.wantFrag, payload)
 			}
 		})
 	}
 }
 
-// 注册请求带上当前隧道存活状态：true 时含 p2p_alive，false 时不含。
+// 注册请求带上当前隧道存活状态：存活为 true、已断为显式 false（不得省略字段）。
 func TestShareRegisterCarriesP2PAlive(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		status  func() bool
-		wantHas bool
+		name     string
+		live     bool
+		wantFrag string
 	}{
-		{"隧道存活", func() bool { return true }, true},
-		{"隧道已断", func() bool { return false }, false},
+		{"隧道存活", true, `"p2p_alive":true`},
+		{"隧道已断", false, `"p2p_alive":false`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -125,7 +130,7 @@ func TestShareRegisterCarriesP2PAlive(t *testing.T) {
 			})
 			s, _, _ := plainShare(t, r.addr)
 			// 注册读的是真实隧道状态：存活用例装一条活隧道，已断用例不装。
-			if tc.wantHas {
+			if tc.live {
 				conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 				if err != nil {
 					t.Fatal(err)
@@ -147,8 +152,8 @@ func TestShareRegisterCarriesP2PAlive(t *testing.T) {
 			if len(payloads) != 1 {
 				t.Fatalf("应收到 1 条注册请求，得到 %d", len(payloads))
 			}
-			if got := strings.Contains(payloads[0], `"p2p_alive":true`); got != tc.wantHas {
-				t.Fatalf("p2p_alive 出现=%v，期望 %v: %s", got, tc.wantHas, payloads[0])
+			if !strings.Contains(payloads[0], tc.wantFrag) {
+				t.Fatalf("应含 %s: %s", tc.wantFrag, payloads[0])
 			}
 		})
 	}

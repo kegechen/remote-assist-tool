@@ -104,6 +104,19 @@ type ShareMode struct {
 	// console 是 share 端的控制台输出：文件传输时在这里原地刷新一行进度，其他提示
 	// 经它输出才不会和进度行串在一起。nil（测试里直接构造的 ShareMode）时直接打 stdout。
 	console *transferProgress
+
+	// reconnectHook 会话轮次收尾重连的测试钩子：单测无法真连 relay，注入它替代
+	// reconnectWithBackoff。nil（生产）时走真实重连。
+	reconnectHook func()
+}
+
+// reconnectAfterRound 会话轮次结束后的重连入口（限时断开且协助码过期这条路径）。
+func (s *ShareMode) reconnectAfterRound() {
+	if s.reconnectHook != nil {
+		s.reconnectHook()
+		return
+	}
+	s.reconnectWithBackoff()
 }
 
 func (s *ShareMode) printf(format string, args ...any) {
@@ -544,15 +557,29 @@ func (s *ShareMode) serveRound(rapidFails int) int {
 		return 0
 	}
 
+	codeExpired := !s.expiresAt.IsZero() && time.Now().After(s.expiresAt)
+
 	if errors.Is(tunnelErr, errOutdatedRelayLimit) {
-		// 低版本走中继超时：提示升级，不退出。协助码仍可复用，等协助端改用 P2P 直连或升级后重连。
-		s.printf("\n[警告] %v\n", tunnelErr)
+		// 低版本走中继超时：提示升级，不退出。协助码仍可复用的话原地等新协助端
+		//（改用 P2P 直连或升级后重连）；已过期则退避重连换新码——旧码下新协助端
+		// join 不进来，原地等待只会空等到 relay 清理会话。
+		var limErr *outdatedLimitError
+		if errors.As(tunnelErr, &limErr) {
+			s.printf("\n[警告] %s\n", limErr.msg)
+		} else {
+			// 兜底：类型断言失败时退回原始错误，宁可带哨兵前缀也不能吞掉警告。
+			s.printf("\n[警告] %v\n", tunnelErr)
+		}
+		if codeExpired {
+			s.println("协助码已过期，正在重连获取新协助码...")
+			s.reconnectAfterRound()
+			return 0
+		}
 		s.println("协助码仍有效，等待协助端重新连接或改用 P2P 直连...")
 		return 0
 	}
 
 	isPeerDisconnect := errors.Is(tunnelErr, ErrPeerDisconnected)
-	codeExpired := !s.expiresAt.IsZero() && time.Now().After(s.expiresAt)
 
 	// 对端断开 + 协助码仍有效 → 在当前连接上等待新的协助端（不重连不退出）
 	if isPeerDisconnect && !codeExpired {
@@ -728,11 +755,13 @@ func (s *ShareMode) register() error {
 		return err
 	}
 	hostInfo := sysinfo.Summary()
+	// P2P 租约：重连时告诉 relay 隧道是否仍通，供会话快照显示连接方式。恒发字段（含 false），
+	// relay 靠「字段存在」区分「明确断开」与「无上报能力（旧客户端）」。
+	p2pAlive := s.hasLiveP2PTunnel()
 	req := &proto.RegisterRequest{
 		ClientID: clientID, Version: version.Info(), Host: hostInfo, SupportsUpdateNotice: true,
 		SupportsStickyCode: true,
-		// P2P 租约：重连时告诉 relay 隧道仍通，供会话快照显示连接方式。
-		P2PAlive: s.hasLiveP2PTunnel(),
+		P2PAlive:           &p2pAlive,
 	}
 	// 携带进程内缓存的码：首次注册为空；重连（含 relay 重启、掉线超宽限）时请 relay 原样复用，
 	// 使码在本进程存活期间不变。旧 relay 忽略这两个字段并按旧逻辑发码。换了节点时不带（见 codePrefix）。
@@ -839,13 +868,13 @@ func (s *ShareMode) register() error {
 	}
 	// 升级提示放在协助信息块之外：不进剪贴板，避免被原样转给协助端。
 	// 「即将停止服务」的离开提示与常规「有新版本」提示分开去重：前者由 relay 根据最低版本
-	// 下发，升级后不再出现；后者仍按更到最新版本判断，两者不应该互相吞掉。
-	if resp.DeprecatedNotice != "" {
-		if !s.deprecatedHinted {
-			s.deprecatedHinted = true
-			s.printf("\n[警告] %s\n\n", resp.DeprecatedNotice)
-		}
-	} else if !s.updateHinted {
+	// 下发，升级后不再出现；后者仍按更到最新版本判断。两个提示各自独立判断、互不吞掉
+	//（此前用 else-if，持续下发的弃用提醒会把带平台下载链接的升级提示整个吞掉）。
+	if resp.DeprecatedNotice != "" && !s.deprecatedHinted {
+		s.deprecatedHinted = true
+		s.printf("\n[警告] %s\n\n", resp.DeprecatedNotice)
+	}
+	if !s.updateHinted {
 		downloadURL, releasePage := updateLinks(node, resp.UpdateInfo)
 		if n, ok := update.CheckSelf(version.Info(), resp.LatestVersion, downloadURL, releasePage); ok {
 			s.updateHinted = true
@@ -1217,6 +1246,14 @@ var errRelayServer = errors.New("server error")
 // errOutdatedRelayLimit relay 因为客户端版本过低、中继单次使用超时主动断开。
 // 与普通 relay 错误区分：本端提示用户升级，但不退出进程（协助码仍可复用，等新协助端或用 P2P）。
 var errOutdatedRelayLimit = errors.New("outdated relay limit")
+
+// outdatedLimitError relay 限时断开错误：哨兵（errOutdatedRelayLimit）供程序判断，
+// msg 是 relay 下发的给人看的提示文案。serveRound 展示时只取文案，不把内部哨兵前缀
+// 带进终端。
+type outdatedLimitError struct{ msg string }
+
+func (e *outdatedLimitError) Error() string { return errOutdatedRelayLimit.Error() + ": " + e.msg }
+func (e *outdatedLimitError) Unwrap() error { return errOutdatedRelayLimit }
 
 // waitSessionReady 等待会话就绪。onToolHello 在处理 relay 上的 ToolHello 之前调用（可为 nil）。
 func (s *ShareMode) waitSessionReady(onToolHello func()) (*proto.SessionReady, error) {
@@ -1616,7 +1653,7 @@ func (s *ShareMode) handleTunnel() error {
 				return ErrPeerDisconnected
 			}
 			if errMsg.Code == proto.ErrCodeOutdatedRelayLimit {
-				return fmt.Errorf("%w: %s", errOutdatedRelayLimit, errMsg.Message)
+				return &outdatedLimitError{msg: errMsg.Message}
 			}
 			return fmt.Errorf("%w: %s - %s", errRelayServer, errMsg.Code, errMsg.Message)
 		}

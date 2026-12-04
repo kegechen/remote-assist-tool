@@ -179,7 +179,7 @@ type TunnelSession struct {
 	p2pSince      int64  // P2P 首次建立时刻（Unix 秒），relay 重启后由重连上报恢复
 	p2pLastReport int64  // 最近一次收到 p2p_alive 上报的时刻（Unix 秒）
 	p2pLeaseExp   int64  // P2P 租约到期时刻（Unix 秒），超过则视为 P2P 已失效
-	p2pReportedBy string // 最近一次上报的 share 连接 ID（仅作记录）
+	p2pReportedBy string // 最近一次上报的 share 连接 ID（存活与断开上报都记账，见 UpdateP2PStatus）
 
 	// dataPlaneReady 数据面（UDP relay）是否就绪。仅 ActivateDataPlane 置 true；
 	// 任何断连、Share 复用、新 Help 换代、过期/关闭都必须先置 false，配合控制面
@@ -1323,6 +1323,9 @@ func (sm *SessionManager) UpdateP2PStatus(shareConnID string, alive bool, now ti
 		// share 报告 P2P 已断开：立即清租约，快照不再显示 P2P。
 		session.p2pAlive = false
 		session.p2pLeaseExp = 0
+		// 断开上报同样记账到本代连接：换代后旧代的 reportedBy 残留会让直连判定
+		// 把本代的诚实上报当成「从未上报」，退回旧推断逃过中继计时。
+		session.p2pReportedBy = shareConnID
 	}
 	// 事件的版本号递增点：租约变化并入下一次会话事件（本函数不单独发事件）。
 	session.eventRevision++
@@ -1354,20 +1357,51 @@ func (session *TunnelSession) p2pPathLocked() string {
 }
 
 // SessionRelayState 查询指定配对是否仍活跃，以及当前是否处于 P2P 直连状态。
-// P2P 走 udp_relay 时数据面仍经过 relay，故 p2pDirect 返回 false。
+// 活跃含两种形态：数据面就绪的常规配对，与 share 重连保留协助端的配对（数据面不复活，
+// 只剩直连与其断开后的 TCP 控制隧道回落，见 ReuseSessionResult.KeptHelp）。
 func (sm *SessionManager) SessionRelayState(sessionID, shareID, helpID string) (active bool, p2pDirect bool) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	session := sm.sessions[sessionID]
-	if session == nil || !session.dataPlaneReady || session.pendingHelpID != "" {
+	if session == nil || session.pendingHelpID != "" {
 		return false, false
 	}
 	if session.Share == nil || session.Help == nil ||
 		session.Share.ID != shareID || session.Help.ID != helpID {
 		return false, false
 	}
-	direct := session.activeP2PTS != nil && session.p2pPathLocked() != proto.P2PPathUDPRelay
-	return true, direct
+	return true, session.p2pDirectLocked(time.Now().Unix())
+}
+
+// p2pDirectLocked 当前这对连接是否正走 P2P 直连。调用方须持 sm.mu。
+//   - kept-help 配对（数据面未复活）：本代 share 上报过 P2P 状态（v1.4.0+ 注册/心跳带
+//     p2p_alive）时以租约为准，直连断开（p2p_alive=false）或 share 失联（租约过期）
+//     都视为回落中继；没有上报能力（v1.3.x）时只能信任注册时「直连一直通着」的声明
+//     （声明本身也是自报的软约束，协议上无法对老版本做持续校验），无法感知中途断开。
+//   - 常规配对：这一代必须有 p2p_connected 上报才谈得上直连；share 上报过状态时再以
+//     租约校验（这一代 p2p_connected 之前、租约残留期间不得按直连豁免计时）；
+//     没上报能力的维持原推断。
+//
+// udp_relay 路径的数据面仍经 relay 中转，一律不算直连。
+func (session *TunnelSession) p2pDirectLocked(nowUnix int64) bool {
+	if session.p2pPathLocked() == proto.P2PPathUDPRelay {
+		return false
+	}
+	leaseValid := session.p2pReportedBy == session.Share.ID &&
+		session.p2pAlive && nowUnix <= session.p2pLeaseExp
+	if !session.dataPlaneReady {
+		if session.p2pReportedBy == session.Share.ID {
+			return leaseValid
+		}
+		return true
+	}
+	if session.activeP2PTS == nil {
+		return false
+	}
+	if session.p2pReportedBy == session.Share.ID {
+		return leaseValid
+	}
+	return true
 }
 
 // MarkP2PConnected 记录当前这对连接里有一端报告打通了 P2P 隧道。path 为已校验的路径

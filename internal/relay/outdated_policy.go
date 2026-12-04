@@ -217,10 +217,7 @@ func (s *Server) updateInfoFor(clientVer string) proto.UpdateInfo {
 		formatVersionLabel(clientVer), formatDurationCN(s.outdatedRelayLimit()),
 		s.outdatedCooldownText(), s.config.MinClientVersion,
 	)
-	if link := s.outdatedUpgradeHintLink(); link != "" {
-		msg += "：" + link
-	}
-	info.DeprecatedNotice = msg
+	info.DeprecatedNotice = s.appendUpgradeLink(msg)
 	return info
 }
 
@@ -239,34 +236,58 @@ func (s *Server) updateInfoForPair(helpVer, shareVer string) proto.UpdateInfo {
 		formatVersionLabel(shareVer), formatDurationCN(s.outdatedRelayLimit()),
 		s.outdatedCooldownText(), s.config.MinClientVersion,
 	)
-	if link := s.outdatedUpgradeHintLink(); link != "" {
-		msg += "：" + link
-	}
-	info.DeprecatedNotice = msg
+	info.DeprecatedNotice = s.appendUpgradeLink(msg)
 	return info
 }
 
-func (s *Server) outdatedCooldownMessage(clientVer string, rem time.Duration) string {
-	msg := fmt.Sprintf(
-		"当前客户端版本（%s）过低，中继单次使用已达上限，冷却中（剩余 %s 后可再次通过中继连接）。请升级至 %s 及以上版本",
-		formatVersionLabel(clientVer), formatDurationCN(rem), s.config.MinClientVersion,
-	)
+// appendUpgradeLink 提示文案后追加下载入口（没有发布页时不加）。
+func (s *Server) appendUpgradeLink(msg string) string {
 	if link := s.outdatedUpgradeHintLink(); link != "" {
-		msg += "：" + link
+		return msg + "：" + link
 	}
 	return msg
 }
 
+// outdatedCooldownMessage 冷却拒绝给被冷却端自己的措辞。ver 是连接自报的版本：
+// 冷却表命中但版本已不低（刚升级完，或被冷却端谎报高版本）时只说明冷却，不叫用户去升级。
+func (s *Server) outdatedCooldownMessage(ver string, rem time.Duration) string {
+	if !isOutdatedClientVersion(ver, s.config.MinClientVersion) {
+		return fmt.Sprintf("中继会话冷却中（剩余 %s 后可再次通过中继连接）", formatDurationCN(rem))
+	}
+	return s.appendUpgradeLink(fmt.Sprintf(
+		"当前客户端版本（%s）过低，中继单次使用已达上限，冷却中（剩余 %s 后可再次通过中继连接）。请升级至 %s 及以上版本",
+		formatVersionLabel(ver), formatDurationCN(rem), s.config.MinClientVersion,
+	))
+}
+
+// outdatedCooldownMessageForShare share 处于冷却、被拒的是协助端时的措辞：
+// 版本说的是被协助端，不能写成「当前客户端」让协助端以为是自己该升级。
+func (s *Server) outdatedCooldownMessageForShare(shareVer string, rem time.Duration) string {
+	if !isOutdatedClientVersion(shareVer, s.config.MinClientVersion) {
+		return fmt.Sprintf("被协助端的中继会话冷却中（剩余 %s 后可再次通过中继连接）", formatDurationCN(rem))
+	}
+	return s.appendUpgradeLink(fmt.Sprintf(
+		"被协助端客户端版本（%s）过低，中继单次使用已达上限，冷却中（剩余 %s 后可再次通过中继连接）。建议对方升级至 %s 及以上版本",
+		formatVersionLabel(shareVer), formatDurationCN(rem), s.config.MinClientVersion,
+	))
+}
+
 func (s *Server) outdatedLimitReachedMessage(clientVer string) string {
-	msg := fmt.Sprintf(
+	return s.appendUpgradeLink(fmt.Sprintf(
 		"客户端版本（%s）过低，本次中继会话已达 %s 上限，已主动断开。请升级至 %s 及以上版本%s",
 		formatVersionLabel(clientVer), formatDurationCN(s.outdatedRelayLimit()),
 		s.config.MinClientVersion, s.outdatedCooldownText(),
-	)
-	if link := s.outdatedUpgradeHintLink(); link != "" {
-		msg += "：" + link
-	}
-	return msg
+	))
+}
+
+// outdatedLimitReachedMessageForShare 只有 share 过低、超时通知发给（版本正常的）
+// 协助端时的措辞：版本说的是被协助端，不能让协助端以为是自己该升级。
+func (s *Server) outdatedLimitReachedMessageForShare(shareVer string) string {
+	return s.appendUpgradeLink(fmt.Sprintf(
+		"被协助端客户端版本（%s）过低，本次中继会话已达 %s 上限，已主动断开。建议对方升级至 %s 及以上版本%s",
+		formatVersionLabel(shareVer), formatDurationCN(s.outdatedRelayLimit()),
+		s.config.MinClientVersion, s.outdatedCooldownText(),
+	))
 }
 
 // recordOutdatedCooldown 把仍在线的低版本连接记入冷却（按设备键/ClientID/IP）。
@@ -277,9 +298,11 @@ func (s *Server) recordOutdatedCooldown(c *ClientConn, now time.Time) {
 	s.outdatedCooldown.record(outdatedCooldownKey(c), s.outdatedCooldownDuration(), now)
 }
 
-// cooldownRemainingForClient 返回该连接若在本次 join 时命中冷却的剩余时长。
-func (s *Server) cooldownRemainingForClient(c *ClientConn, ver string, now time.Time) time.Duration {
-	if s.outdatedCooldown == nil || !isOutdatedClientVersion(ver, s.config.MinClientVersion) {
+// cooldownRemainingForClient 返回该连接在本次 join 时命中冷却的剩余时长。
+// 只查冷却表、不看自报版本：版本号是客户端自报的，被冷却端改个高版本号就能绕过检查；
+// 表里命中就拒，真的升级到新版本的客户端最多多等一个冷却周期。
+func (s *Server) cooldownRemainingForClient(c *ClientConn, now time.Time) time.Duration {
+	if s.outdatedCooldown == nil {
 		return 0
 	}
 	return s.outdatedCooldown.remaining(outdatedCooldownKey(c), now)
@@ -350,6 +373,12 @@ func (s *Server) watchOutdatedRelayLimit(sessionID string, share, help *ClientCo
 			lowVer = share.Version
 		}
 		msg := s.outdatedLimitReachedMessage(lowVer)
+		// 只有 share 过低时，发给（版本正常的）协助端的消息要说明是「被协助端」的版本，
+		// 不能让它以为是自己该升级。
+		msgHelp := msg
+		if !helpOutdated {
+			msgHelp = s.outdatedLimitReachedMessageForShare(share.Version)
+		}
 		log.Printf("Outdated relay limit reached: session=%s share=%s(%s) help=%s(%s) limit=%s cooldown=%s",
 			sessionID, share.ID, share.Version, help.ID, help.Version, limit, s.outdatedCooldownDuration())
 
@@ -362,7 +391,7 @@ func (s *Server) watchOutdatedRelayLimit(sessionID string, share, help *ClientCo
 			s.recordOutdatedCooldown(share, now)
 		}
 
-		s.sendError(help, proto.ErrCodeOutdatedRelayLimit, msg)
+		s.sendError(help, proto.ErrCodeOutdatedRelayLimit, msgHelp)
 		s.sendError(share, proto.ErrCodeOutdatedRelayLimit, msg)
 
 		// 关闭 help 连接立即终止本次中继转发；share 的协助码保持可复用，冷却在 handleJoin 里拦。

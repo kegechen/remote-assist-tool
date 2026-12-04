@@ -443,7 +443,10 @@ func (c *Client) ReadMessage() (*proto.Message, error) {
 func (c *Client) SendHeartbeat() error {
 	hb := &proto.Heartbeat{Timestamp: time.Now().Unix()}
 	if c.heartbeatStatusFunc != nil {
-		hb.P2PAlive = c.heartbeatStatusFunc()
+		// 恒发字段（含 false）：relay 靠「字段存在」区分「明确断开」与「无上报能力」，
+		// omitempty 让 false 不发会让 relay 把本端当成老客户端，P2P 断开后租约残留。
+		alive := c.heartbeatStatusFunc()
+		hb.P2PAlive = &alive
 	}
 	return c.SendMessage(proto.MsgHeartbeat, hb)
 }
