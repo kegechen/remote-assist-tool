@@ -72,6 +72,18 @@ type windowsServiceConfig struct {
 	DirectoryURL string `json:"directory_url,omitempty"`
 	// DirectoryRefresh 拉取节点列表的间隔（如 "5m"，不小于 1m），对应 --directory-refresh；空串用 relay 默认值。
 	DirectoryRefresh string `json:"directory_refresh,omitempty"`
+	// MinClientVersion 最低推荐客户端版本（对应 --min-client-version，如 "v1.2.3"）。指针区分三态：
+	// nil（配置里没写）= 不传旗标、不限制任何客户端；写发布版号 = 启用低版本治理；写空串或
+	// none/off（不分大小写）= 显式关闭（也不传旗标，语义与不写相同，便于覆盖导入的配置）。
+	// 不设内置默认版本：必须由运维显式指定才生效。omitempty：不写的配置重写后不出现该字段，
+	// 旧版 relay（严格解析）仍能读；写了该字段的配置回滚到旧版本前先删掉。
+	MinClientVersion *string `json:"min_client_version,omitempty"`
+	// OutdatedRelayLimit / OutdatedCooldown 对应 --outdated-relay-limit / --outdated-cooldown，
+	// 只在启用 min_client_version 时才传给 relay：limit 必须为正（空串 = relay 默认 30m）；
+	// cooldown 可为 "0"（只断开、不限制重连；空串 = relay 默认 5m），不能为负。写了就校验
+	// （与 ext_* 一致），没启用时不生效但原样保留在配置里。
+	OutdatedRelayLimit string `json:"outdated_relay_limit,omitempty"`
+	OutdatedCooldown   string `json:"outdated_cooldown,omitempty"`
 	// 扩展接口，对应 --ext-listen / --ext-key-file / --ext-buffer-mb / --ext-spill-mb：ext_listen 非空才
 	// 开启，其余字段只在开启时转成参数。全部 omitempty，默认值函数一个都不预填：没开扩展接口的配置
 	// 重写后不出现任何 ext_* 字段，旧版 relay（严格解析）仍能读。两个上限用 *int 区分「没写」（nil，
@@ -127,6 +139,19 @@ func defaultWindowsServiceConfig(paths windowsServicePaths) windowsServiceConfig
 		BlocklistEnabled: true,
 		BlocklistDB:      paths.blocklistFile,
 	}
+}
+
+// normalizeMinClientVersion 归一化 min_client_version 的取值：去空白；none/off（不分大小写）
+// 与空串都归一为空串（=显式关闭）；其余原样返回（待 IsRelease 校验）。nil 表示配置里没写。
+func normalizeMinClientVersion(p *string) string {
+	if p == nil {
+		return ""
+	}
+	v := strings.ToLower(strings.TrimSpace(*p))
+	if v == "none" || v == "off" {
+		return ""
+	}
+	return v
 }
 
 // stateDirFor 服务默认的状态目录（复用令牌密钥落盘处）：数据目录下的 state 子目录。
@@ -218,6 +243,9 @@ func (cfg windowsServiceConfig) validate() error {
 	}); err != nil {
 		return fmt.Errorf("directory_url: %w", err)
 	}
+	if err := cfg.validateMinClientVersion(); err != nil {
+		return err
+	}
 	if err := cfg.validateExt(); err != nil {
 		return err
 	}
@@ -235,6 +263,28 @@ func (cfg windowsServiceConfig) validate() error {
 	for name, path := range paths {
 		if path != "" && !filepath.IsAbs(path) {
 			return fmt.Errorf("%s must be an absolute path: %s", name, path)
+		}
+	}
+	return nil
+}
+
+// validateMinClientVersion 与 relay 的 --min-client-version / --outdated-* 校验一致：
+// 版本必须是发布版号（空串 / none / off = 显式关闭，跳过）；两个时长写了就校验（limit 必须为正、
+// cooldown 不能为负，与 ext_* 的「写了就校验」一致），非法值在安装/加载时就报错，而不是推迟到
+// 将来启用时才暴露。时长只在启用 min_client_version 时才传给 relay。
+func (cfg windowsServiceConfig) validateMinClientVersion() error {
+	ver := normalizeMinClientVersion(cfg.MinClientVersion)
+	if ver != "" && !update.IsRelease(ver) {
+		return fmt.Errorf("min_client_version: %q must be a release version like v1.3.0 (or empty/none to disable)", ver)
+	}
+	if cfg.OutdatedRelayLimit != "" {
+		if d, err := time.ParseDuration(cfg.OutdatedRelayLimit); err != nil || d <= 0 {
+			return fmt.Errorf("outdated_relay_limit must be a positive duration: %q", cfg.OutdatedRelayLimit)
+		}
+	}
+	if cfg.OutdatedCooldown != "" {
+		if d, err := time.ParseDuration(cfg.OutdatedCooldown); err != nil || d < 0 {
+			return fmt.Errorf("outdated_cooldown must be a non-negative duration (0 disables the cooldown): %q", cfg.OutdatedCooldown)
 		}
 	}
 	return nil
@@ -327,6 +377,15 @@ func (cfg windowsServiceConfig) relayArgs() []string {
 	}
 	if cfg.DirectoryRefresh != "" {
 		args = append(args, "--directory-refresh", cfg.DirectoryRefresh)
+	}
+	if ver := normalizeMinClientVersion(cfg.MinClientVersion); ver != "" {
+		args = append(args, "--min-client-version", ver)
+		if cfg.OutdatedRelayLimit != "" {
+			args = append(args, "--outdated-relay-limit", cfg.OutdatedRelayLimit)
+		}
+		if cfg.OutdatedCooldown != "" {
+			args = append(args, "--outdated-cooldown", cfg.OutdatedCooldown)
+		}
 	}
 	if cfg.ExtListen != "" {
 		args = append(args, "--ext-listen", cfg.ExtListen,
