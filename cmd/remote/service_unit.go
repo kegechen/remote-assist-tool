@@ -312,8 +312,10 @@ func pickWaylandSocketFrom(entries []string) string {
 
 // serviceShareArgs 构造写入 unit 的 share 命令行（不含 exe 自身）。与 Windows 版
 // service install 保持一致：--new-instance 独立实例，桌面默认开。
+// --service-managed 让升级编排识别「这个 share 由服务监管」，改走「结束子进程、由监管拉起
+// 新版」，而不是会与服务自动重启冲突的 make-before-break。
 func serviceShareArgs(server string, enableDesktop bool, codeFile, logFile string, extra []string) []string {
-	args := []string{"share", "--new-instance"}
+	args := []string{"share", "--new-instance", serviceManagedFlag}
 	if enableDesktop {
 		args = append(args, "--enable-desktop")
 	}

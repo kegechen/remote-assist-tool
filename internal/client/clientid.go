@@ -11,7 +11,13 @@ import (
 	"time"
 )
 
-const clientIDFileName = ".remote_assist_client_id"
+const (
+	clientIDFileName = ".remote_assist_client_id"
+	// clientIDServiceFileName 是系统服务监管的 share 专用的 ClientID 文件。服务与同一用户
+	// 手工启动的 share 现在各有一把实例锁、可以并发运行；若共用 ClientID，relay 会把它们
+	// 当成同一个客户端互相顶掉（client_id_conflict）。
+	clientIDServiceFileName = ".remote_assist_client_id.service"
+)
 
 // 文件已存在却读到空内容时，最多等 clientIDWaitTries 次、每次 clientIDWaitStep：多半是另一个进程刚建好、
 // 还没写完。一直等不到（上次写到一半退出，留下空文件）才自己写。
@@ -26,12 +32,23 @@ func GetOrCreateClientID() (string, error) {
 	return id, err
 }
 
+// GetOrCreateServiceClientID 同 GetOrCreateClientID，但使用服务专用文件：服务 share 重启后
+// 仍是同一个 ID（relay 复用会话与协助码），同时不与该用户手工 share 的 ID 冲突。
+func GetOrCreateServiceClientID() (string, error) {
+	id, _, err := loadOrCreateClientIDFile(clientIDServiceFileName)
+	return id, err
+}
+
 // loadOrCreateClientID 同 GetOrCreateClientID，另外报告 ID 是否已落盘：主目录拿不到、文件建不了或读不了时
 // 返回的是临时 ID，下次调用会是另一个值。
 //
 // share 和 help 都会读写这个文件，首次运行时可能同时创建：用 O_EXCL 保证只有一方建成，其余读它写进去的值。
 // 各写各的会互相覆盖，先注册的 share 下次重连读到别人的值，ClientID 一变，relay 复用不了原会话，协助码跟着变。
 func loadOrCreateClientID() (id string, persisted bool, err error) {
+	return loadOrCreateClientIDFile(clientIDFileName)
+}
+
+func loadOrCreateClientIDFile(name string) (id string, persisted bool, err error) {
 	// 尝试从用户主目录读取
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
@@ -39,7 +56,7 @@ func loadOrCreateClientID() (id string, persisted bool, err error) {
 		id, err = generateClientID()
 		return id, false, err
 	}
-	idPath := filepath.Join(homeDir, clientIDFileName)
+	idPath := filepath.Join(homeDir, name)
 
 	id, err = generateClientID()
 	if err != nil {

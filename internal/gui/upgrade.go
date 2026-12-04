@@ -813,6 +813,37 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	// 服务监管的 share 不能走 make-before-break：服务看到子进程退出会再拉起一个，
+	// 升级器自己起的候选会与它并存（正是多进程的来源）。改走「过渡 share 接管通道 →
+	// 换文件 → 结束旧子进程（监管拉起新版）→ 读回协助码」。这一段在探测之后立刻分流，
+	// 后续的上传/版本校验在两边共用。
+	//
+	// 新版本的服务安装会在 share 命令行写 --service-managed；旧版本没有，靠父进程是不是
+	// `service run` 兜底识别（仅 Windows，见 probeServiceAncestor）。
+	// 服务名不能按 share 自己的 argv 推：`service run --name X --` 在父进程的命令行里，
+	// 自定义 --name 的安装会因此得到错误的默认名。Windows 从进程树取，Linux 从 cgroup
+	// 的 systemd unit 取。
+	managed := upgradeflags.ServiceManaged(probe.Argv)
+	svcName := ""
+	// 没有 code-file 的 share 即使由服务监管也无法走服务升级（读不回新码），探测只是白跑
+	// 一次 PowerShell，跳过。
+	if probe.OS == "windows" && (managed || upgradeflags.HostCodeFile(probe.Argv) != "") {
+		if ok, name, probeErr := probeServiceAncestor(ctx, client, probe); probeErr == nil {
+			managed = managed || ok
+			svcName = name
+		}
+	} else if probe.OS == "linux" && managed {
+		if name, probeErr := probeLinuxServiceUnit(ctx, client); probeErr == nil {
+			svcName = name
+		}
+	}
+	if svc := detectServiceIdentityFlag(probe, managed); svc != nil {
+		if svcName != "" {
+			svc.Name = svcName
+		}
+		s.handleServiceUpgrade(ctx, w, client, localPath, header.Filename, probe, svc, oldCode, oldServer, oldNoAuth, oldMinProto, effectiveServer, defaultServer)
+		return
+	}
 	packageArch, err := inspectUpgradeBinary(localPath, probe.OS)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})

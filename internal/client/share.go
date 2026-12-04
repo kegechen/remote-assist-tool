@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/remote-assist/tool/internal/agent"
@@ -18,6 +19,7 @@ import (
 	"github.com/remote-assist/tool/internal/directory"
 	"github.com/remote-assist/tool/internal/p2p"
 	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/selfupdate"
 	"github.com/remote-assist/tool/internal/sysinfo"
 	"github.com/remote-assist/tool/internal/update"
 	"github.com/remote-assist/tool/internal/version"
@@ -39,28 +41,32 @@ type shareP2PManager interface {
 
 // ShareMode 被协助模式
 type ShareMode struct {
-	client         *Client
-	sshAddr        string
-	newInstance    bool
+	client      *Client
+	sshAddr     string
+	newInstance bool
+	// serviceManaged：由系统服务（Windows SCM / systemd）监管的 share。它使用持久
+	// ClientID（而不是 --new-instance 的进程内随机 ID）：服务重启后代号不变，升级编排
+	// 才能用「重启服务」把协助码接住。
+	serviceManaged bool
 	clientID       string
 	conflictHinted bool // 本轮冲突的醒目提示已打印过；注册成功后复位
 	updateHinted   bool // 新版本提示已打印过；重连再注册不重复刷屏
 	// deprecatedHinted 低版本「即将停止服务」提醒已打印过。与 updateHinted 分开：
 	// 升级后 relay 不再下发 DeprecatedNotice，此时仍应能给出常规「有新版本」提示。
 	deprecatedHinted bool
-	codeFile       string
-	mirrorCodeFile string
-	code           string
-	reuseToken     string    // relay 签发的复用令牌（持有证明）：只缓存在进程内存，重连时回传；不展示、不落盘、不进剪贴板
-	expiresAt      time.Time // 零值 = relay 声明码在 share 在线期间恒定有效（无固定到期）
-	codeSticky     bool      // 最近一次注册时 relay 是否声明了「固定码」能力
-	stickyHinted   bool      // 「中转服务不支持固定码」的提示已打印过；重连不重复刷屏
-	sbCfg          agent.SandboxConfig
-	minProto       string // 可接受的最低工具协议版本，空串视作 proto.DefaultMinProto
-	allowPTY       bool   // 是否开放真终端（PTY），默认 false=关闭，需被控端显式 --allow-pty
-	enableDesktop  bool   // 是否允许远程桌面（screen_capture / input），默认关闭
-	daemon         *agent.Daemon
-	daemonOnce     sync.Once
+	codeFile         string
+	mirrorCodeFile   string
+	code             string
+	reuseToken       string    // relay 签发的复用令牌（持有证明）：只缓存在进程内存，重连时回传；不展示、不落盘、不进剪贴板
+	expiresAt        time.Time // 零值 = relay 声明码在 share 在线期间恒定有效（无固定到期）
+	codeSticky       bool      // 最近一次注册时 relay 是否声明了「固定码」能力
+	stickyHinted     bool      // 「中转服务不支持固定码」的提示已打印过；重连不重复刷屏
+	sbCfg            agent.SandboxConfig
+	minProto         string // 可接受的最低工具协议版本，空串视作 proto.DefaultMinProto
+	allowPTY         bool   // 是否开放真终端（PTY），默认 false=关闭，需被控端显式 --allow-pty
+	enableDesktop    bool   // 是否允许远程桌面（screen_capture / input），默认关闭
+	daemon           *agent.Daemon
+	daemonOnce       sync.Once
 
 	// nodes 非 nil 时是自动模式（spec 6.3）：按节点列表选节点，没有能用的列表时连 config.ServerAddr。
 	// nil 时只连 config.ServerAddr（显式模式，或本程序没有内置根公钥），与没有节点列表时完全一样。
@@ -108,6 +114,12 @@ type ShareMode struct {
 	// reconnectHook 会话轮次收尾重连的测试钩子：单测无法真连 relay，注入它替代
 	// reconnectWithBackoff。nil（生产）时走真实重连。
 	reconnectHook func()
+
+	// selfUpdate 非 nil 时启用自升级（--self-update）：注册响应里 relay 下发了新版本就下载暂存，
+	// 空闲时切换。runner 由 SetSelfUpdate 注入；busy 记录当前是否有协助会话在用，
+	// runner 的 IsIdle 据此判断。
+	selfUpdate *selfupdate.Runner
+	busy       atomic.Int32
 }
 
 // reconnectAfterRound 会话轮次结束后的重连入口（限时断开且协助码过期这条路径）。
@@ -448,10 +460,19 @@ func (s *ShareMode) currentDaemon() *agent.Daemon {
 // 原来的 --code-file 路径在升级后仍由 new share 继续刷新（见 upgradeflags.HostCodeFile）。
 // newInstance 为 true 时使用进程内 ClientID，允许 CLI 额外启动独立 share。
 func NewShareMode(cfg *Config, sshAddr string, newInstance bool, sbCfg agent.SandboxConfig, codeFile, mirrorCodeFile string) *ShareMode {
+	return NewShareModeWithDaemon(cfg, sshAddr, newInstance, false, sbCfg, codeFile, mirrorCodeFile)
+}
+
+// NewShareModeWithDaemon 同 NewShareMode，额外指定是否为系统服务监管的实例。
+// 服务实例用持久 ClientID（服务重启后代号不变，升级编排靠「重启服务」把协助码接住）。
+// 服务启动子进程时带 --new-instance（不参与手工 share 的单实例锁），此时以 serviceManaged
+// 为准仍取持久 ClientID。
+func NewShareModeWithDaemon(cfg *Config, sshAddr string, newInstance, serviceManaged bool, sbCfg agent.SandboxConfig, codeFile, mirrorCodeFile string) *ShareMode {
 	share := &ShareMode{
 		client:         NewClient(cfg),
 		sshAddr:        sshAddr,
 		newInstance:    newInstance,
+		serviceManaged: serviceManaged,
 		codeFile:       codeFile,
 		mirrorCodeFile: mirrorCodeFile,
 		sbCfg:          sbCfg,
@@ -459,7 +480,9 @@ func NewShareMode(cfg *Config, sshAddr string, newInstance bool, sbCfg agent.San
 	}
 	tty, width := consoleInfo(os.Stdout)
 	share.console = newTransferProgress(os.Stdout, tty, width)
-	if newInstance {
+	// --new-instance 用进程内随机 ID，但服务监管的实例除外：服务重启后必须沿用原来的
+	// ClientID，relay 才能复用同一会话与协助码（见 registrationClientID）。
+	if newInstance && !serviceManaged {
 		share.clientID, _ = generateClientID()
 	}
 	return share
@@ -881,6 +904,10 @@ func (s *ShareMode) register() error {
 			s.printf("\n[提示] %s\n\n", n)
 		}
 	}
+	// 自升级：第三方节点下一律不提供可执行信息（见 selfUpdateInfo）；未启用时 Offered 是空操作。
+	if s.selfUpdate != nil {
+		s.selfUpdate.Offered(selfUpdateInfo(node, resp.UpdateInfo))
+	}
 	s.println("等待协助端连接...")
 	s.writeCodeFile()
 	return nil
@@ -943,6 +970,11 @@ func nodeChangeNotice(prev, cur, relay string) string {
 }
 
 func (s *ShareMode) registrationClientID() (string, error) {
+	// 服务实例用单独的持久 ID 文件：重启不变（relay 复用会话与协助码），又不与该用户
+	// 手工 share 的 ID 冲突——两者现在各持一把实例锁，可以并发运行。
+	if s.serviceManaged {
+		return GetOrCreateServiceClientID()
+	}
 	if s.newInstance {
 		return s.clientID, nil
 	}
@@ -1018,6 +1050,23 @@ func writeCodeFileTo(path string, data []byte) {
 // 直接接着用；否则等协助端带着续会话证明重新加入、share 校验通过，继续沿用；证明缺失或
 // 不对（换了协助端、对端是旧版本），照旧拆掉旧隧道重新协商。
 func (s *ShareMode) waitAndHandleTunnel() (err error) {
+	// 自升级的空闲判据是「协助端是否在会话里」，**不是**本函数是否在跑：share 与服务
+	// 绝大多数时间停在本函数开头的「等待协助端连接...」上，把整轮都算忙等于 auto 模式
+	// 永远等不到切换窗口（实机验证发现：日志停在下载完成，之后再无切换尝试）。
+	// 协助端接入那一刻才置忙，本轮结束释放；waitSessionReady 里提前到达的 ToolHello
+	// 同样视为协助端已到，见 waitSessionReady 的 onToolHello 回调。
+	busyMarked := false
+	beginBusy := func() {
+		if !busyMarked {
+			busyMarked = true
+			s.markSessionBusy()
+		}
+	}
+	defer func() {
+		if busyMarked {
+			s.releaseSessionBusy()
+		}
+	}()
 	// 必须在 waitSessionReady 之前开新一轮：ShareMode 对象跨会话复用，daemonSess 不清
 	// 就会永久为真，之后每个纯 SSH 会话都被误判成工具模式、走 8s mode header 超时，
 	// 而 SSH 的首字节要等用户真正开连接（可能几分钟）——直连被白白掐掉，
@@ -1037,6 +1086,8 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 
 	if helpKept {
 		// relay 保留了协助端配对：会话在 relay 上已经是配好的，不会再有 SessionReady。
+		// 协助端仍在会话里，先置忙再进主循环。
+		beginBusy()
 		if kept {
 			s.println("已重新接入中转，协助端仍在线，继续使用 P2P 直连")
 		} else {
@@ -1046,6 +1097,7 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 	}
 
 	ready, err := s.waitSessionReady(func() {
+		beginBusy()
 		if kept {
 			epoch, sessionDone = s.beginP2PSession()
 			kept = false
@@ -1054,6 +1106,8 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 	if err != nil {
 		return err
 	}
+	// 协助端已接入：从这里到本轮结束都算忙，自升级不得切换。
+	beginBusy()
 	s.printPeerJoined(ready)
 
 	if kept && s.tryResumeP2P(ready) {
@@ -1856,6 +1910,38 @@ func desktopUseNotice(tool string) string {
 
 // SetEnableDesktop 开关远程桌面工具；必须在 Run 之前调用。
 func (s *ShareMode) SetEnableDesktop(on bool) { s.enableDesktop = on }
+
+// SetSelfUpdate 注入自升级执行器（--self-update）；必须在 Run 之前调用。
+// 注入后每次注册响应里的 UpdateInfo 都交给它判断是否下载，IsIdle 用 s.Idle。
+func (s *ShareMode) SetSelfUpdate(r *selfupdate.Runner) { s.selfUpdate = r }
+
+// Idle 报告当前是否没有协助会话在用：自升级只在空闲时切换。
+//
+// 「等待协助端连接」算空闲——share / 服务绝大多数时间停在这个状态，把它算忙就永远
+// 没有切换窗口。协助端接入（含 ToolHello 提前到达、relay 保留配对）到本轮结束算忙。
+//
+// 另一个不能切的窗口：relay 断开后 P2P 直连被 holdP2PForResume 保留（p2pAwaitingResume），
+// 协助端的工具调用还在直连上跑。此时 busy 计数已随本轮结束清零，若只看计数，
+// relay 抖动超过两个空闲 tick（约 60 秒）自升级就会换文件退出、打断活动会话。
+func (s *ShareMode) Idle() bool {
+	if s.busy.Load() != 0 {
+		return false
+	}
+	return !s.p2pHeldForResume()
+}
+
+// setBusy 增减忙计数；计数不能为负。
+func (s *ShareMode) setBusy(delta int32) {
+	if v := s.busy.Add(delta); v < 0 {
+		s.busy.Store(0)
+	}
+}
+
+// markSessionBusy 在协助端接入时调用：协助端一进来即为忙，直到本轮结束。
+func (s *ShareMode) markSessionBusy() { s.setBusy(1) }
+
+// releaseSessionBusy 在会话轮次结束时调用（与 markSessionBusy 配对）。
+func (s *ShareMode) releaseSessionBusy() { s.setBusy(-1) }
 
 // SetAllowPTY 显式开放真终端（默认关闭）；必须在 Run 之前调用。
 func (s *ShareMode) SetAllowPTY(on bool) { s.allowPTY = on }

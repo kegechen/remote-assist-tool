@@ -34,8 +34,12 @@ func runUpgradeStage(args []string) error {
 	pidFile := fs.String("pid-file", "", "new share PID file")
 	logFile := fs.String("log-file", "", "new share log file")
 	server := fs.String("server", "", "effective relay server")
+	controller := fs.Bool("controller", false, "start a detached transition share (service upgrade)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *controller {
+		return startServiceControllerShare(*oldPID, *home, *codeFile, *pidFile, *logFile, *server)
 	}
 	if *oldPID <= 1 || *home == "" || *codeFile == "" || *pidFile == "" || *logFile == "" {
 		return errors.New("old-pid, home, code-file, pid-file and log-file are required")
@@ -83,6 +87,58 @@ func runUpgradeStage(args []string) error {
 	}
 	pid := cmd.Process.Pid
 	if err := writeFileAtomic(*pidFile, []byte(strconv.Itoa(pid)+"\n"), 0600); err != nil {
+		_ = cmd.Process.Kill()
+		logOut.Close()
+		return fmt.Errorf("write pid file: %w", err)
+	}
+	_ = cmd.Process.Release()
+	return logOut.Close()
+}
+
+// startServiceControllerShare 服务模式升级的过渡 share（Windows 侧见同名函数）。
+// 进程以候选二进制、独立会话（Setsid）运行；不碰已安装文件，不参与实例锁交接。
+func startServiceControllerShare(oldPID int, home, codeFile, pidFile, logFile, server string) error {
+	if oldPID <= 1 || codeFile == "" || pidFile == "" || logFile == "" {
+		return errors.New("old-pid, code-file, pid-file and log-file are required")
+	}
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(oldPID), "cmdline"))
+	if err != nil {
+		return fmt.Errorf("read old command line: %w", err)
+	}
+	parts := bytes.Split(bytes.TrimRight(raw, "\x00"), []byte{0})
+	oldArgv := make([]string, 0, len(parts))
+	for _, part := range parts {
+		oldArgv = append(oldArgv, string(part))
+	}
+	shareArgs, err := upgradedShareArgsWith(oldArgv, server, codeFile, logFile, true)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(codeFile), 0700); err != nil {
+		return fmt.Errorf("create upgrade directory: %w", err)
+	}
+	logOut, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return fmt.Errorf("open log: %w", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		logOut.Close()
+		return err
+	}
+	cmd := exec.Command(exe, shareArgs...)
+	// 过渡 share 是独立的普通实例，HOME 不隔离：与 Windows 侧一致，服务 share 用的是
+	// 服务账户家目录里的持久 ClientID，过渡 share 走 --new-instance 的进程内 ID，互不影响。
+	cmd.Stdin = nil
+	cmd.Stdout = logOut
+	cmd.Stderr = logOut
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		logOut.Close()
+		return fmt.Errorf("start transition share: %w", err)
+	}
+	pid := cmd.Process.Pid
+	if err := writeFileAtomic(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0600); err != nil {
 		_ = cmd.Process.Kill()
 		logOut.Close()
 		return fmt.Errorf("write pid file: %w", err)

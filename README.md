@@ -288,7 +288,9 @@ To join the official node list so that automatic mode can select your relay, fol
 | `--latest-version` | relay's own version | Latest version announced to clients; older clients print an upgrade hint (hint only, never rejects). Must be a release tag like `v1.2.3`; a non-release relay build announces nothing. `none` disables |
 | `--download-url` | GitHub asset of that version | HTTPS URL template for the hint; put the published tag directly in the URL (for example `v1.1.0`) and keep only `{os}`/`{arch}`/`{ext}` for client-side expansion. The operator must verify the final URL. Verify links with `go test -tags network ./internal/update -run TestReleaseURLsExist` |
 | `--release-page` | GitHub release page of that version | Fallback link when the platform is unknown or has no released asset |
-| `--update-info-file` | empty | Reloadable JSON announcement file; the relay polls metadata every 5 seconds and reparses only when it changes, without restarting the service |
+| `--update-info-file` | empty | Reloadable JSON announcement file; the relay polls metadata every 5 seconds and reparses only when it changes, without restarting the service. Supports `sha256_by_platform` for multi-platform self-update |
+| `--sha256` | empty | SHA-256 of the published client binary (64 hex chars). Sent with `--auto-update` so clients can verify a self-update download |
+| `--auto-update` | `false` | Announce that clients may self-update (sends `sha256` plus a capability flag). Clients must also enable `--self-update` locally |
 | `--print-default-limits` | `false` | Print the complete default rate-limit JSON and exit |
 | `--directory-url` | empty | Node mode: https URL of the signed node list (the official list is `https://relay-list.ifly.qzz.io/v1/directory`). The relay identifies itself in the list by its TLS certificate fingerprint, issues codes with its node prefix, applies the status assigned by the directory admin and forwards the list to new clients. Requires TLS and `--state-dir`; incompatible with `--no-auth`. See the [deployment guide](docs/DEPLOYMENT.md#节点模式加入节点列表) (Chinese) for enrollment |
 | `--directory-refresh` | `5m` | Node mode: directory polling interval (minimum `1m`); when a fetch fails the last verified list remains usable until it expires |
@@ -375,6 +377,7 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `--deny-exec` | `rm,shutdown,reboot,mkfs,dd` | exec command deny list |
 | `--elevate` | `false` | Windows: request administrator privileges via UAC at startup |
 | `--unsafe-exec` | `false` | **Dangerous**: disables the exec deny/allow lists so any command can run (startup shows a 5-second red confirmation countdown). Does not affect `--root` |
+| `--self-update` | `off` | Self-update mode: `off`, `stage` (download, verify and install; the next start runs the new build without exiting), `auto` (replace and restart when no assist session is active). The relay must announce `--auto-update` with a checksum |
 | `--plain` | `false` | Non-TLS (development only) |
 
 ### remote help — assistance mode
@@ -393,6 +396,7 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `--mcp-stdio` | `false` | Run as an MCP stdio server (for any MCP-capable AI agent) |
 | `--legacy-ssh` | `false` | Force the traditional SSH tunnel mode (this is the mode when `--mcp-stdio` is not given) |
 | `--log-file` | `auto` | Same as share (file name `help-<pid>.log`); with `--mcp-stdio` only the log path goes to stderr, tool responses are never written to the file |
+| `--self-update` | `off` | Same as share, but help only ever stages (installs for the next start); replacing a running helper would drop the SSH/MCP session |
 | `--plain` | `false` | Non-TLS (development only) |
 
 ## MCP Tools Overview (12)

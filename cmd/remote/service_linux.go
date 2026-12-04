@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/remote-assist/tool/internal/selfupdate"
 )
 
 // Linux systemd 服务模式：与 Windows 版 service 子命令语义对齐
@@ -58,6 +60,7 @@ func printServiceUsage() {
       --enable-desktop     启用远程桌面（默认 true）
       --code-file string   协助码文件路径（默认 <运行用户家目录>/.remote_assist/assist_code.json）
       --log-file string    share 日志路径（默认 <运行用户家目录>/.remote_assist/share.log）
+      --self-update string 自升级档位 off/stage/auto（默认 auto：服务长期无人值守，空闲时自行升级）
       --no-start           仅安装不立即启动
 
   remote service uninstall [--name remote-assist]
@@ -198,7 +201,13 @@ func runServiceInstall(args []string) error {
 	codeFile := fs.String("code-file", "", "Assist code file path (default: <user home>/.remote_assist/assist_code.json)")
 	logFile := fs.String("log-file", "", "Share log file path (default: <user home>/.remote_assist/share.log)")
 	noStart := fs.Bool("no-start", false, "Install without starting immediately")
+	// 服务长期无人值守：默认开启自升级（与 Windows 服务安装一致）。
+	selfUpdate := fs.String("self-update", string(selfupdate.ModeAuto), "Self-update mode for the service: off, stage or auto")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	suMode, err := selfupdate.ParseMode(*selfUpdate)
+	if err != nil {
 		return err
 	}
 	extra := fs.Args()
@@ -256,6 +265,9 @@ func runServiceInstall(args []string) error {
 		return err
 	}
 
+	if suMode != selfupdate.ModeOff {
+		extra = append(extra, "--self-update", string(suMode))
+	}
 	shareArgs := serviceShareArgs(*server, *enableDesktop, codeFilePath, logFilePath, extra)
 	unit, err := buildSystemdUnit(serviceUnitConfig{
 		Name:      name,

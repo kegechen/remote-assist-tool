@@ -288,7 +288,9 @@ MCP server 名建议用 `remote-debug`。
 | `--latest-version` | relay 自身版本 | 下发给客户端的最新版本号；客户端版本更低时打印升级提示（只提示，不拒绝连接）。必须是 `v1.2.3` 这样的正式 tag，非正式构建的 relay 不下发。`none` 关闭 |
 | `--download-url` | GitHub 该版本产物 | 升级提示里的 HTTPS 下载链接模板；建议把版本 tag 直接写入链接（例如 `v1.1.0`），只保留 `{os}`/`{arch}`/`{ext}` 占位符，配置者需确保最终 URL 可访问。
 | `--release-page` | GitHub 该版本 Release 页 | 平台未知或该平台无发布产物时的兜底链接 |
-| `--update-info-file` | 空 | 独立加载升级公告 JSON 文件；relay 每 5 秒检查元数据，文件变更后重新解析，删除文件时恢复启动时配置。
+| `--update-info-file` | 空 | 独立加载升级公告 JSON 文件；relay 每 5 秒检查元数据，文件变更后重新解析，删除文件时恢复启动时配置。 |
+| `--sha256` | 空 | 客户端产物的 sha256（64 位十六进制）。配合 `--auto-update` 下发，供客户端自升级下载后校验；多平台发布用 update-info 文件的 `sha256_by_platform` |
+| `--auto-update` | `false` | 声明允许客户端自升级（同时下发 `sha256` 与能力位）。客户端还要本地开 `--self-update` 才会下载，二者都满足才生效 |
 | `--directory-url` | 空 | 节点模式：签名节点列表的 https 地址（官方列表是 `https://relay-list.ifly.qzz.io/v1/directory`）。relay 按自己 TLS 证书的指纹在列表里认出自己，发以本节点前缀开头的协助码、执行管理员设的节点状态，并把列表转发给新客户端。要求 TLS 和 `--state-dir`，不能与 `--no-auth` 同用。入网流程见[部署说明](docs/DEPLOYMENT.md#节点模式加入节点列表) |
 | `--directory-refresh` | `5m` | 节点模式拉取列表的间隔（不小于 `1m`）；拉不到时继续用手里那份，直到它过期 |
 | `--no-auth` | `false` | 固定码无鉴权模式，仅限完全可信私网 |
@@ -374,6 +376,7 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `--deny-exec` | `rm,shutdown,reboot,mkfs,dd` | exec 命令黑名单 |
 | `--elevate` | `false` | Windows：启动时经 UAC 请求管理员权限 |
 | `--unsafe-exec` | `false` | **危险**：关闭 exec 黑/白名单，任意命令可跑（启动有 5 秒红色确认倒计时）。不影响 `--root` |
+| `--self-update` | `off` | 自升级档位：`off`、`stage`（下载校验并装好，下次启动用新版，不退出）、`auto`（没有协助会话时换文件并重启自身）。需要 relay 开 `--auto-update` 并给出校验和 |
 | `--plain` | `false` | 非 TLS（仅开发） |
 
 ### remote help — 协助模式
@@ -392,6 +395,7 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `--mcp-stdio` | `false` | 作为 MCP stdio server 运行（供任何支持 MCP 的 AI agent） |
 | `--legacy-ssh` | `false` | 强制传统 SSH 隧道模式（不加 `--mcp-stdio` 时即此模式） |
 | `--log-file` | `auto` | 同 share（文件名 `help-<pid>.log`）；`--mcp-stdio` 下日志路径只打到 stderr，工具响应内容不进文件 |
+| `--self-update` | `off` | 同 share，但 help 只装不切（下载校验后装好、下次启动生效）；替换正在运行的协助进程会断开 SSH/MCP 会话 |
 | `--plain` | `false` | 非 TLS（仅开发） |
 
 ## MCP 工具一览（12 个）

@@ -176,6 +176,13 @@ func normalizeArch(arch string) string {
 	}
 }
 
+// NormalizeArch 公开 normalizeArch：发布产物用 Go 架构名（amd64/arm64），运维手抄
+// uname 输出常写成 x86_64/aarch64。sha256_by_platform 的键在两端都要按同一张映射
+// 归一化——relay 解析公告文件时规范键（internal/relay），客户端查找本平台校验和时
+// 兼容别名（internal/selfupdate）——否则这类配置会静默失配，客户端永远提示
+// 「未提供本平台 sha256」。
+func NormalizeArch(arch string) string { return normalizeArch(arch) }
+
 // PlatformFromHost 从 sysinfo.Summary 身份串（"user@host Windows 11 amd64"、
 // "uos@pc uos arm64"）推断 GOOS/GOARCH。只看末尾：最后一个字段是架构，前面是
 // osName——Windows 为 "Windows <版本>"，其余平台为单个字段（Linux 是发行版 ID，

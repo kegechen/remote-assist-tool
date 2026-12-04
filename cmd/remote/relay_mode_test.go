@@ -314,7 +314,7 @@ func TestNewHelpRunnerAppliesRelayMode(t *testing.T) {
 				// newHelpRunner 会改 cfg（configure），每例各用一份。
 				cfg := &client.Config{ServerAddr: "relay.example.test:8443", UseTLS: true}
 				stderr := captureStderr(t, func() {
-					newHelpRunner(cfg, tc.code, "127.0.0.1:0", tc.mcp, helpRelay{auto: auto})
+					newHelpRunner(cfg, tc.code, "127.0.0.1:0", tc.mcp, helpRelay{auto: auto}, nil)
 				})
 				if got := strings.Contains(stderr, "REMOTE_RELAY_DIRECTORY"); got != auto {
 					t.Fatalf("接上节点列表 = %v，想要 %v；stderr:\n%s", got, auto, stderr)
@@ -343,7 +343,7 @@ func TestNewHelpRunnerConfiguresP2P(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &client.Config{ServerAddr: tc.server, UseTLS: true, P2PMode: tc.p2p, STUNServer: tc.stun}
-			captureStderr(t, func() { newHelpRunner(cfg, "W234-5678-9ABC", "127.0.0.1:0", true, helpRelay{auto: tc.auto}) })
+			captureStderr(t, func() { newHelpRunner(cfg, "W234-5678-9ABC", "127.0.0.1:0", true, helpRelay{auto: tc.auto}, nil) })
 			if cfg.STUNServer != tc.wantSTUN || cfg.P2PMode != tc.wantPM {
 				t.Fatalf("STUN = %q、P2P = %q，想要 %q、%q", cfg.STUNServer, cfg.P2PMode, tc.wantSTUN, tc.wantPM)
 			}

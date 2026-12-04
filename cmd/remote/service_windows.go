@@ -16,6 +16,8 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/remote-assist/tool/internal/selfupdate"
 )
 
 const (
@@ -75,6 +77,7 @@ func printServiceUsage() {
       --enable-desktop     启用远程桌面（默认 true）
       --code-file string   协助码文件路径（默认 C:\ProgramData\RemoteAssist\assist_code.json）
       --log-file string    share 日志路径（默认 C:\ProgramData\RemoteAssist\share.log）
+      --self-update string 自升级档位 off/stage/auto（默认 auto：服务长期无人值守，空闲时自行升级）
       --no-start           仅安装不立即启动
 
   remote service uninstall [--name RemoteAssistShare]
@@ -123,7 +126,14 @@ func runServiceInstall(args []string) error {
 	codeFile := fs.String("code-file", filepath.Join(dataDir, "assist_code.json"), "Assist code file path")
 	logFile := fs.String("log-file", filepath.Join(dataDir, "share.log"), "Share log file path")
 	noStart := fs.Bool("no-start", false, "Install without starting immediately")
+	// 服务是长期无人值守的，默认开启自升级（stage 语义不退出；auto 在空闲时换文件重启）。
+	// help 端的 --self-update 由用户在命令行单独给。不想要就给 --self-update=off。
+	selfUpdate := fs.String("self-update", string(selfupdate.ModeAuto), "Self-update mode for the service: off, stage or auto")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	suMode, err := selfupdate.ParseMode(*selfUpdate)
+	if err != nil {
 		return err
 	}
 	extra := fs.Args()
@@ -144,7 +154,9 @@ func runServiceInstall(args []string) error {
 		_ = os.MkdirAll(filepath.Dir(*logFile), 0o755)
 	}
 
-	shareArgs := []string{"share", "--new-instance"}
+	// --service-managed 让升级编排识别「这个 share 由服务监管」，改走「结束子进程、由监管
+	// 拉起新版」，而不是会与服务自动重启冲突的 make-before-break。
+	shareArgs := []string{"share", "--new-instance", serviceManagedFlag}
 	if *enableDesktop {
 		shareArgs = append(shareArgs, "--enable-desktop")
 	}
@@ -156,6 +168,9 @@ func runServiceInstall(args []string) error {
 	}
 	if strings.TrimSpace(*logFile) != "" {
 		shareArgs = append(shareArgs, "--log-file", strings.TrimSpace(*logFile))
+	}
+	if suMode != selfupdate.ModeOff {
+		shareArgs = append(shareArgs, "--self-update", string(suMode))
 	}
 	shareArgs = append(shareArgs, extra...)
 	runArgs := buildServiceRunArgs(*svcName, shareArgs)
@@ -392,7 +407,7 @@ func runServiceExec(args []string) error {
 
 	svcName, shareArgs := splitServiceRunArgs(args)
 	if len(shareArgs) == 0 {
-		shareArgs = []string{"share", "--new-instance", "--enable-desktop"}
+		shareArgs = []string{"share", "--new-instance", serviceManagedFlag, "--enable-desktop"}
 	}
 	exePath, err := os.Executable()
 	if err != nil {

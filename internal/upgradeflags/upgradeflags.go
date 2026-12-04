@@ -33,6 +33,24 @@ func HasValuePrefix(arg, name string) bool {
 	return len(arg) > len(name) && arg[:len(name)+1] == name+"="
 }
 
+// ServiceManaged reports whether argv marks the share as supervised by an OS service
+// (Windows SCM / systemd). Such a share must not use the make-before-break in-channel
+// upgrade: the service supervisor restarts a child that exits, so the old and staged
+// shares would both keep running. The upgrade orchestrator instead hands the control
+// channel to a transitional share, swaps the executable, and lets the supervisor
+// restart the child from the same path.
+func ServiceManaged(argv []string) bool {
+	for _, a := range argv {
+		if a == "--service-managed" {
+			return true
+		}
+		if matched, enabled, err := ExplicitBoolFlag(a, "--service-managed"); err == nil && matched {
+			return enabled
+		}
+	}
+	return false
+}
+
 // RejectStandaloneNoAuth returns an error if argv enables --standalone or
 // --no-auth (either bare or =true). A standalone/no-auth share embeds its relay
 // / uses a fixed code, so a freshly staged copy can't reuse the old channel.

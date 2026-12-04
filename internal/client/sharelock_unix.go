@@ -14,17 +14,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func shareInstanceLockPath() (string, error) {
+// shareInstanceLockPath 返回单实例锁文件的完整路径。name 由调用方决定（默认实例或服务实例）。
+func shareInstanceLockPath(name string) (string, error) {
 	effectiveUID := os.Geteuid()
 	currentUser, err := user.LookupId(strconv.Itoa(effectiveUID))
 	if err == nil {
 		if homeDir := strings.TrimSpace(currentUser.HomeDir); homeDir != "" {
-			return filepath.Join(homeDir, shareLockFileName), nil
+			return filepath.Join(homeDir, name), nil
 		}
 	}
 	// 静态二进制所在的精简系统可能没有当前 UID 的 passwd 条目。固定按 UID 落到
 	// /tmp，避免退回读取热升级改写过的 HOME，也避免不同用户共用同一把锁。
-	return filepath.Join("/tmp", shareLockFileName+"."+strconv.Itoa(effectiveUID)), nil
+	return filepath.Join("/tmp", name+"."+strconv.Itoa(effectiveUID)), nil
 }
 
 func lockShareFile(path string) (*shareInstanceLock, error) {

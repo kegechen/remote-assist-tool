@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -82,7 +83,7 @@ func TestResponsesCarryUpdateInfo(t *testing.T) {
 	if err := json.Unmarshal(shareConn.frame(t, proto.MsgRegisterResponse), &reg); err != nil {
 		t.Fatal(err)
 	}
-	if reg.UpdateInfo != want {
+	if !reflect.DeepEqual(reg.UpdateInfo, want) {
 		t.Errorf("RegisterResponse.UpdateInfo = %+v, want %+v", reg.UpdateInfo, want)
 	}
 
@@ -90,7 +91,7 @@ func TestResponsesCarryUpdateInfo(t *testing.T) {
 	if err := json.Unmarshal(helpConn.frame(t, proto.MsgJoinResponse), &join); err != nil {
 		t.Fatal(err)
 	}
-	if !join.Success || join.UpdateInfo != want {
+	if !join.Success || !reflect.DeepEqual(join.UpdateInfo, want) {
 		t.Errorf("JoinResponse = %+v, want success with %+v", join, want)
 	}
 	if join.PeerHost != "u@pc Windows 10 amd64" || join.PeerVersion != "0.0.7" {

@@ -1,0 +1,587 @@
+package gui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// serviceUpgradePlan 把服务模式升级中「可复用的纯逻辑」抽出来，便于单测：
+// 备份/失败文件名、服务控制命令、恢复命令。
+type serviceUpgradePlan struct {
+	svc    *serviceIdentity
+	backup string // 旧 exe 备份
+	failed string // 换上新 exe 后失败时移开的位置
+	helper string // 候选二进制（用于 upgrade-finalize 替换/回滚）
+}
+
+func newServiceUpgradePlan(svc *serviceIdentity, helper, id string) serviceUpgradePlan {
+	return serviceUpgradePlan{
+		svc:    svc,
+		backup: svc.ExePath + ".old-" + id,
+		failed: svc.ExePath + ".failed-" + id,
+		helper: helper,
+	}
+}
+
+// decodeCodeFile 解析协助码文件（纯函数）。
+func decodeCodeFile(raw string, out *upgradeCodeFile) error {
+	return json.Unmarshal([]byte(strings.TrimSpace(raw)), out)
+}
+
+// handleServiceUpgrade 服务模式（SCM / systemd）下的通道内升级：
+//
+//	上传候选 → 起过渡 share 接管通道 → 装新 exe → 结束旧服务子进程（服务监管自动拉起
+//	新版）→ 从服务的 --code-file 读回新协助码 → 连到服务 share → 结束过渡 share。
+//
+// 为什么不能直接停服务：服务 share 就是这条控制通道本身，停服务等于亲手切断自己，
+// 后续命令（含回滚）都发不出去，服务会停在 STOPPED。过渡 share 让通道活过服务重启；
+// 同一时刻最多两个 share，收尾只剩服务监管的那一个。Linux 的 systemd unit 以普通用户
+// 运行，systemctl stop/start 需要 root/polkit，所以两个平台都只杀主进程、交给监管拉起。
+func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter, client *MCPClient,
+	localPath, filename string, probe remoteProcessProbe, svc *serviceIdentity,
+	oldCode, oldServer string, oldNoAuth bool, oldMinProto, effectiveServer, defaultServer string) {
+
+	packageArch, err := inspectUpgradeBinary(localPath, probe.OS)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if packageArch != probe.Arch {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("升级包架构为 %s/%s，远端为 %s/%s", probe.OS, packageArch, probe.OS, probe.Arch)})
+		return
+	}
+	if localVersion := localCandidateVersion(localPath); localVersion != "" {
+		if newer, known := newerBuild(localVersion, probe.Version); known && !newer {
+			writeUpgradeNotNeeded(w, probe.Version, localVersion)
+			return
+		}
+	}
+
+	id := randomUpgradeID()
+	upgradeDir := remoteJoin(probe.OS, upgradeStageParent(probe), ".remote-assist-upgrade-"+id)
+	candidate := remoteJoin(probe.OS, upgradeDir, "remote-assist-new"+exeSuffix(probe.OS))
+	controllerCode := remoteJoin(probe.OS, upgradeDir, "controller.json")
+	controllerPID := remoteJoin(probe.OS, upgradeDir, "controller.pid")
+	controllerLog := remoteJoin(probe.OS, upgradeDir, "controller.log")
+	plan := newServiceUpgradePlan(svc, candidate, id)
+
+	if err := prepareRemoteUpgradeDir(ctx, client, probe.OS, upgradeDir); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "创建远端升级目录失败: " + err.Error()})
+		return
+	}
+	// 过渡 share 由我们自己起，收尾必须由我们结束；失败分支同样要清理。
+	controllerAttempted := false // 已发出启动命令（子进程可能已经起来了）
+	controllerPIDValue := 0
+	controllerDone := false // 已主动结束，defer 不再处理
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if !controllerDone {
+			pid := controllerPIDValue
+			if pid <= 1 && controllerAttempted {
+				// 启动命令已发出但没等到回执（exec 超时等）：按本次升级目录里的 pid 文件兜底。
+				// 目录名每次随机新建，文件只可能是本流程的过渡 share 写的。
+				if raw, err := readRemoteText(cleanCtx, client, controllerPID); err == nil {
+					if v, perr := parseUpgradePID(raw); perr == nil {
+						pid = v
+					}
+				}
+			}
+			if pid > 1 {
+				_ = killRemotePID(cleanCtx, client, probe.OS, pid)
+			}
+		}
+		_ = removeRemoteUpgradeDir(cleanCtx, client, probe.OS, upgradeDir)
+	}()
+
+	s.upgradeProgress("正在上传 " + filename)
+	var transfer struct {
+		Bytes int64 `json:"bytes"`
+	}
+	if err := callRemoteJSON(ctx, client, "upload_file", map[string]any{"local_path": localPath, "remote_path": candidate}, &transfer); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上传升级包失败，服务未改动: " + err.Error()})
+		return
+	}
+	if probe.OS == "linux" {
+		if _, err := execRemote(ctx, client, []string{"chmod", "0755", candidate}); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "设置升级包执行权限失败: " + err.Error()})
+			return
+		}
+	}
+	versionResult, err := execRemote(ctx, client, []string{candidate, "--version"})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "候选二进制无法在远端运行: " + err.Error()})
+		return
+	}
+	candidateVersion := extractVersion(versionResult.Stdout)
+	if candidateVersion == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无法读取候选二进制版本"})
+		return
+	}
+	if newer, known := newerBuild(candidateVersion, probe.Version); known && !newer {
+		writeUpgradeNotNeeded(w, probe.Version, candidateVersion)
+		return
+	}
+
+	// 1) 先让过渡 share 接管通道：服务 share 随后会被服务监管结束，而这条控制通道
+	//    （我们）必须活下来。过渡 share 是普通的 --new-instance，不碰服务实例锁与宿主
+	//    code-file，也不与服务的持久 ClientID 冲突。
+	s.upgradeProgress("正在启动过渡 share 接管通道")
+	controllerAttempted = true
+	if err := startServiceTransition(ctx, client, probe, candidate, controllerCode, controllerPID, controllerLog, effectiveServer); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "启动过渡 share 失败，服务未改动: " + err.Error()})
+		return
+	}
+	progressCtx, progressCancel := context.WithTimeout(ctx, 60*time.Second)
+	controllerInfo, controllerPIDObserved, err := waitForUpgradeFiles(progressCtx, client, controllerCode, controllerPID)
+	progressCancel()
+	// 先记录已经观测到的 PID：即使这里失败，defer 也能把过渡 share 收掉，不留孤儿。
+	controllerPIDValue = controllerPIDObserved
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "过渡 share 未能发布协助码，服务未改动: " + err.Error()})
+		return
+	}
+	controllerServer := upgradeReconnectServer(oldServer, defaultServer, controllerInfo.Server)
+	controllerMeta, connErr := reconnectPeer(ctx, client, controllerInfo.Code, controllerServer, oldNoAuth, oldMinProto)
+	if retry, used, ok := upgradeRetryServer(oldServer, defaultServer, controllerServer, connErr); ok {
+		s.upgradeProgress("连不上过渡 share 写下的地址 " + controllerServer + "，改用连 old 时的地址 " + used + " 再试")
+		if meta, retryErr := reconnectPeer(ctx, client, controllerInfo.Code, retry, oldNoAuth, oldMinProto); retryErr == nil {
+			controllerMeta, connErr, controllerServer = meta, nil, retry
+		}
+	}
+	if connErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "连接过渡 share 失败，服务未改动: " + connErr.Error()})
+		return
+	}
+	// 通道已迁到过渡 share：此后即使本流程中途失败，自动重连也应以它为准。
+	s.setLiveTarget(controllerInfo.Code, controllerServer, controllerMeta)
+	// 过渡 share 的版本即候选版本：它已是新版，后续步骤用它自带的 upgrade-finalize
+	// 做清理/回滚也一致（服务装上的就是同一个二进制）。
+	s.upgradeProgress("通道已切到过渡 share（" + controllerMeta.PeerVersion + "）")
+
+	// 记录码文件基准时间：用来判定"服务 share 已写新码"（见 codeFileBaseline）。
+	// 服务 share 用持久 ClientID，relay 复用会话时新码可能与旧码相同（"协助码不变"
+	// 正是设计目标），所以只认"文件在基准之后被重写过"，不比对内容。
+	codeMTime, _ := remoteMTime(ctx, client, svc.OS, svc.CodeFile)
+	codeMTime = codeFileBaseline(codeMTime)
+
+	// 2) 装新 exe。Windows 上运行中的 exe 可以改名：旧文件挪成备份、候选放到原路径，
+	//    服务监管之后从原路径拉起的就是新版。
+	s.upgradeProgress("正在安装新版本")
+	if err := replaceServiceExecutable(ctx, client, svc, plan); err != nil {
+		msg := "安装新版本失败，服务未改动: " + err.Error()
+		msg += s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg})
+		return
+	}
+
+	// 3) 结束旧服务子进程，让服务监管（SCM / systemd）立刻从原路径拉起新版。服务本身
+	//    不进入 STOPPED，控制通道由过渡 share 持有。systemd 的 unit 主进程就是 share，
+	//    旧 share 的 PID 要现查（probe.PID 在升级时刻可能已被服务重启换过人）。
+	oldServicePID := probe.PID
+	if svc.OS == "linux" {
+		if pid, pidErr := linuxMainPID(ctx, client, svc); pidErr == nil {
+			oldServicePID = pid
+		}
+	}
+	s.upgradeProgress("正在重启服务 " + svc.Name)
+	if err := restartServiceChild(ctx, client, svc, oldServicePID); err != nil {
+		msg := "重启服务失败: " + err.Error()
+		msg += s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg})
+		return
+	}
+
+	// 4) 从服务的 --code-file 读回新码，连到服务 share。
+	s.upgradeProgress("等待服务 share 写出新协助码")
+	serviceCode, err := waitServiceCode(ctx, client, svc, codeMTime, serviceCodeTimeout)
+	if err != nil {
+		msg := "服务已重启，但没有读到新协助码: " + err.Error()
+		msg += s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	s.upgradeProgress("正在连接服务 share")
+	svcServer := upgradeReconnectServer(oldServer, defaultServer, serviceCode.Server)
+	svcMeta, connErr := reconnectPeer(ctx, client, serviceCode.Code, svcServer, oldNoAuth, oldMinProto)
+	if retry, used, ok := upgradeRetryServer(oldServer, defaultServer, svcServer, connErr); ok {
+		s.upgradeProgress("连不上服务 share 写下的地址 " + svcServer + "，改用连 old 时的地址 " + used + " 再试")
+		if meta, retryErr := reconnectPeer(ctx, client, serviceCode.Code, retry, oldNoAuth, oldMinProto); retryErr == nil {
+			svcMeta, connErr, svcServer = meta, nil, retry
+		}
+	}
+	if connErr != nil {
+		// 过渡 share 马上会被 defer 结束，自动重连的目标要立刻改成服务 share 的新码，
+		// 断线后 guardLoop 才能回连到真正活着的那个，而不是去撞已经退出的过渡 share。
+		s.setReconnectTarget(serviceCode.Code, svcServer)
+		msg := "升级已生效，但本端没能连上服务 share: " + connErr.Error()
+		msg += "；请在远端用协助码 " + formatCodeForUser(serviceCode.Code) + " 重新连接"
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg, "new_code": serviceCode.Code, "new_version": candidateVersion})
+		return
+	}
+	if svcMeta.PeerVersion != "" && extractVersion(svcMeta.PeerVersion) != candidateVersion {
+		// 通道本身是通的（连上的就是服务 share），只是版本不符。不要把界面标成已断开：
+		// 记下新目标，由用户决定是否继续使用该通道。
+		s.setReconnectTarget(serviceCode.Code, svcServer)
+		msg := fmt.Sprintf("升级后服务 share 版本不符：期望 %s，实际 %s", candidateVersion, svcMeta.PeerVersion)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg, "new_code": serviceCode.Code})
+		return
+	}
+
+	// 5) 收尾：结束过渡 share，清理旧 exe 备份。Windows 上服务监管进程还映射着旧映像时
+	//    备份删不掉，登记为重启后删除。
+	s.upgradeProgress("正在结束过渡 share")
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	_ = killRemotePID(cleanCtx, client, probe.OS, controllerPIDValue)
+	controllerDone = true // 已主动结束，defer 不再重复
+	cleanupNote := removeBackupBestEffort(cleanCtx, client, svc, candidate, plan.backup)
+	cancel()
+
+	s.mu.Lock()
+	if s.client == client {
+		s.connected = true
+		s.recordConnectMetadata(mustJSON(svcMeta), serviceCode.Code, svcServer, oldNoAuth, oldMinProto)
+	}
+	s.mu.Unlock()
+	s.upgrading.Store(false)
+	s.broadcast("event: connected\n")
+	s.upgradeProgress("升级完成")
+	result := map[string]any{
+		"ok": true, "current_version": probe.Version, "new_version": candidateVersion,
+		"peer_version": svcMeta.PeerVersion, "replaced_path": probe.Exe,
+		"service": svc.Name, "new_code": serviceCode.Code,
+	}
+	if cleanupNote != "" {
+		result["warning"] = strings.TrimPrefix(cleanupNote, "；")
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// setLiveTarget 更新自动重连用的「最近一次连接目标」。升级把通道在 old / 过渡 / 服务
+// share 之间迁移时同步记录，中途断线才能回到正确的一方，而不是过期的那一方。
+func (s *Server) setLiveTarget(code, server string, meta connectMetadata) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastCode, s.lastServer = code, server
+	if meta.PeerVersion != "" {
+		s.peerVersion = meta.PeerVersion
+	}
+	if meta.PeerHost != "" {
+		s.peerHost = meta.PeerHost
+	}
+	if meta.Server != "" {
+		s.effectiveSrv = meta.Server
+	}
+	if meta.SessionID != "" {
+		s.sessionID = meta.SessionID
+	}
+	s.connected = true
+}
+
+// setReconnectTarget 只更新自动重连目标，不改连通状态。用于「当前通道马上会被结束，
+// 但下一次断线应该回连别处」的场合：guardLoop 在通道退出时读取 lastCode/lastServer。
+func (s *Server) setReconnectTarget(code, server string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastCode, s.lastServer = code, server
+}
+
+func exeSuffix(remoteOS string) string {
+	if remoteOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
+// formatCodeForUser 让协助码更易读（12 位分 4 组）。
+func formatCodeForUser(code string) string {
+	var b strings.Builder
+	for i, r := range code {
+		if i > 0 && i%4 == 0 {
+			b.WriteByte('-')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// startServiceTransition 用候选二进制起一个「过渡 share」：它接管 help 通道，在服务重启
+// 期间替我们执行命令。以 upgrade-stage --controller 启动，进程脱离当前会话；参数沿用
+// old share 的策略，只换 server/code-file，并剥掉服务相关旗标。
+//
+// Linux 旧版服务安装的 share 命令行里没有 --service-managed（systemd 直接 exec share，
+// 进程树里也认不出），升级时传给过渡 share 的参数里可能带着 --enable-desktop 之外的东西
+// 但绝不可能带着服务标记，这正是过渡 share 应有的身份。
+func startServiceTransition(ctx context.Context, client *MCPClient, probe remoteProcessProbe, helper, codeFile, pidFile, logFile, server string) error {
+	if server == "" {
+		return errors.New("没有可用的中转服务地址，无法启动过渡 share")
+	}
+	// `--` 之前是 upgrade-stage 自己的参数，之后必须原样是 old share 的命令行：
+	// --controller 会在里面剥掉 --service-managed / --upgrade-successor / --log-file，
+	// 换成过渡 share 自己的日志文件（服务的日志由服务拉起的新子进程持有，两边同时写
+	// 会互相截断）。
+	args := []string{helper, "upgrade-stage", "--controller",
+		"--old-pid", strconv.Itoa(probe.PID),
+		"--code-file", codeFile, "--pid-file", pidFile, "--log-file", logFile,
+		"--server", server, "--"}
+	args = append(args, probe.Argv...)
+	if _, err := execRemoteTimeout(ctx, client, args, 90000); err != nil {
+		return err
+	}
+	return nil
+}
+
+// restartServiceChild 结束旧的服务子进程，让服务监管立刻从原路径拉起新版：
+// Windows 的 SCM 主体在子进程退出后 2 秒内重拉；systemd 的 Restart=always 在
+// RestartSec 后重拉。服务本身保持运行，不经过 STOPPED。
+// probePID 是升级前那个 share（服务子进程）的 PID，只能按 PID 结束——绝不能按映像名。
+//
+// Linux 不调 systemctl restart：unit 以普通用户运行（User=...），对系统 unit 执行
+// restart/stop 需要 root 或 polkit 授权，服务进程自己多半没有；而 kill 自己的主进程
+// 不需要任何权限，Restart=always 会照常拉起。
+func restartServiceChild(ctx context.Context, client *MCPClient, svc *serviceIdentity, probePID int) error {
+	if svc.OS == "windows" {
+		if probePID > 1 {
+			if err := killRemotePID(ctx, client, svc.OS, probePID); err != nil {
+				return fmt.Errorf("结束旧服务子进程失败: %w", err)
+			}
+		}
+		// SCM 主体不随子进程退出，服务状态应保持 RUNNING。
+		return waitServiceState(ctx, client, svc, true, serviceStartTimeout)
+	}
+	pid := probePID
+	if cur, err := linuxMainPID(ctx, client, svc); err == nil {
+		pid = cur
+	}
+	if pid <= 1 {
+		return errors.New("无法确定服务主进程 PID")
+	}
+	if err := killRemotePID(ctx, client, svc.OS, pid); err != nil {
+		return fmt.Errorf("结束旧服务主进程失败: %w", err)
+	}
+	if err := waitServiceMainPIDChange(ctx, client, svc, pid, serviceStartTimeout); err != nil {
+		return err
+	}
+	return waitServiceState(ctx, client, svc, true, 10*time.Second)
+}
+
+// waitServiceMainPIDChange 等 systemd 用新进程替换 oldPID。杀掉主进程后 is-active 可能
+// 短暂仍是 active（systemd 还没处理完退出），只等状态会立刻返回，所以必须等 MainPID 变。
+func waitServiceMainPIDChange(ctx context.Context, client *MCPClient, svc *serviceIdentity, oldPID int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if pid, err := linuxMainPID(ctx, client, svc); err == nil && pid != oldPID {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("服务 %s 未在主进程 %d 退出后重新拉起", svc.Name, oldPID)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// killRemotePID 按 PID 结束远端进程（Windows 用 taskkill /PID，Linux 用 kill -TERM）。
+// 只按 PID，不用映像名：按映像名的 taskkill /IM 会误伤同一二进制的其他实例（包括
+// 协助端自己的 remote-debug MCP 服务端）。目标已退出时按成功处理——并发重启、服务监管
+// 提前重拉都会让 PID 消失，这不是失败。
+func killRemotePID(ctx context.Context, client *MCPClient, remoteOS string, pid int) error {
+	if pid <= 1 {
+		return nil
+	}
+	if remoteOS == "windows" {
+		_, err := execRemoteTimeout(ctx, client, []string{"taskkill", "/F", "/PID", strconv.Itoa(pid)}, 20000)
+		if err == nil {
+			return nil
+		}
+		// taskkill 对已退出的 PID 返回非零，且错误文本随系统语言变化。按 PID 复查一次：
+		// 进程已不在就是成功（并发重启、服务监管提前重拉都会出现这种情况）。
+		res, probeErr := execRemoteTimeout(ctx, client, []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+			fmt.Sprintf("if (Get-Process -Id %d -ErrorAction SilentlyContinue) { exit 0 } else { exit 3 }", pid)}, 15000)
+		if probeErr != nil && res.ExitCode == 3 {
+			return nil // 复查确认进程不存在
+		}
+		return err
+	}
+	res, err := execRemoteTimeout(ctx, client, []string{"kill", "-TERM", strconv.Itoa(pid)}, 20000)
+	if err != nil && !strings.Contains(res.Stderr, "No such process") {
+		return err
+	}
+	return nil
+}
+
+// linuxMainPID 取 systemd unit 的主进程 PID；取不到时返回 0。
+func linuxMainPID(ctx context.Context, client *MCPClient, svc *serviceIdentity) (int, error) {
+	res, err := execRemoteTimeout(ctx, client, []string{"systemctl", "show", "-p", "MainPID", "--value", svc.Name + ".service"}, 15000)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(res.Stdout))
+	if err != nil || pid <= 1 {
+		return 0, fmt.Errorf("无法读取服务 %s 的主进程 PID: %q", svc.Name, strings.TrimSpace(res.Stdout))
+	}
+	return pid, nil
+}
+
+// stopServiceForUpgrade 停服务并等它真正停下（回滚路径使用）。
+func stopServiceForUpgrade(ctx context.Context, client *MCPClient, svc *serviceIdentity) error {
+	if _, err := execRemoteTimeout(ctx, client, serviceControl(svc, "stop"), 30000); err != nil {
+		// 已经停止的服务 sc.exe 会返回非零，用状态兜底确认。
+		if stateErr := waitServiceState(ctx, client, svc, false, 5*time.Second); stateErr != nil {
+			return fmt.Errorf("%w（状态确认: %v）", err, stateErr)
+		}
+	}
+	return waitServiceState(ctx, client, svc, false, serviceStopTimeout)
+}
+
+// startServiceForUpgrade 起服务并等它进入运行状态。
+func startServiceForUpgrade(ctx context.Context, client *MCPClient, svc *serviceIdentity) error {
+	if _, err := execRemoteTimeout(ctx, client, serviceControl(svc, "start"), 30000); err != nil {
+		return err
+	}
+	return waitServiceState(ctx, client, svc, true, serviceStartTimeout)
+}
+
+// replaceServiceExecutable 把候选文件换成服务可执行文件：先备份原文件，再把候选
+// 复制/移动到目标路径。Windows 上运行中的 exe 不能覆盖，但可以改名；Linux 可直接
+// 原子替换运行中的文件。
+func replaceServiceExecutable(ctx context.Context, client *MCPClient, svc *serviceIdentity, plan serviceUpgradePlan) error {
+	if svc.OS == "windows" {
+		// 原文件改名到备份，再把候选复制到原路径（候选可能在系统临时目录，跨卷 rename 不可靠）。
+		if _, err := execRemoteTimeout(ctx, client, []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+			windowsPowerShellArgScript(plan.svc.ExePath+"\n"+plan.backup+"\n"+plan.helper, "Move-Item -LiteralPath ($value -split \"`n\")[0] -Destination ($value -split \"`n\")[1] -Force; Copy-Item -LiteralPath ($value -split \"`n\")[2] -Destination ($value -split \"`n\")[0] -Force")}, 60000); err != nil {
+			return fmt.Errorf("替换 Windows 服务可执行文件失败: %w", err)
+		}
+		return nil
+	}
+	// Linux 允许替换运行中的文件；先复制一份备份（回滚靠它），再原子替换并保留权限。
+	if _, err := execRemoteTimeout(ctx, client, []string{"cp", "-p", "--", plan.svc.ExePath, plan.backup}, 60000); err != nil {
+		return fmt.Errorf("备份 Linux 服务可执行文件失败: %w", err)
+	}
+	if _, err := execRemoteTimeout(ctx, client, []string{plan.helper, "upgrade-finalize", "--source", plan.helper, "--target", plan.svc.ExePath}, 60000); err != nil {
+		// 替换失败时服务仍是旧版本，备份留着只会误导回滚，删掉。
+		_ = removeWithRetryRemote(ctx, client, plan.svc.OS, plan.backup)
+		return fmt.Errorf("替换 Linux 服务可执行文件失败: %w", err)
+	}
+	return nil
+}
+
+// restoreServiceFile 只恢复旧可执行文件，不动服务状态。
+func restoreServiceFile(ctx context.Context, client *MCPClient, svc *serviceIdentity, plan serviceUpgradePlan) error {
+	if svc.OS == "windows" {
+		script := "if (Test-Path -LiteralPath (($value -split \"`n\")[1])) { if (Test-Path -LiteralPath (($value -split \"`n\")[0])) { Move-Item -LiteralPath (($value -split \"`n\")[0]) -Destination (($value -split \"`n\")[2]) -Force }; Move-Item -LiteralPath (($value -split \"`n\")[1]) -Destination (($value -split \"`n\")[0]) -Force }"
+		if _, err := execRemoteTimeout(ctx, client, []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+			windowsPowerShellArgScript(svc.ExePath+"\n"+plan.backup+"\n"+plan.failed, script)}, 60000); err != nil {
+			return fmt.Errorf("恢复旧可执行文件失败: %w", err)
+		}
+		return nil
+	}
+	if _, err := execRemoteTimeout(ctx, client, []string{"sh", "-c",
+		`if [ -f "$1" ]; then mv -f "$1" "$0"; fi`, plan.svc.ExePath, plan.backup, plan.failed}, 60000); err != nil {
+		return fmt.Errorf("恢复旧可执行文件失败: %w", err)
+	}
+	return nil
+}
+
+// rollbackServiceUpgrade 回滚：换回旧可执行文件、重新拉起服务，并用原协助码重新连上。
+// 控制通道此时在过渡 share，不受服务重启影响。返回给用户看的说明。
+func (s *Server) rollbackServiceUpgrade(client *MCPClient, svc *serviceIdentity, plan serviceUpgradePlan, oldCode, oldServer string, oldNoAuth bool, oldMinProto, defaultServer string) string {
+	rbCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	var errs []string
+	if svc.OS == "windows" {
+		// Windows 必须先停服务：运行中的 exe 能改名，但"换回旧文件"必须先让监管停下，
+		// 否则 SCM 会在文件还没放回时重新拉起。
+		if err := stopServiceForUpgrade(rbCtx, client, svc); err != nil {
+			errs = append(errs, "停止服务失败: "+err.Error())
+		}
+		if err := restoreServiceFile(rbCtx, client, svc, plan); err != nil {
+			errs = append(errs, err.Error())
+		}
+		if err := startServiceForUpgrade(rbCtx, client, svc); err != nil {
+			errs = append(errs, "重新启动服务失败: "+err.Error())
+		}
+	} else {
+		// Linux 不需要 systemctl stop/start（服务进程多半没有那个权限）：先原地放回旧文件
+		// （运行中的映像可以替换），再结束当前主进程，由 Restart=always 用旧文件重新拉起。
+		if err := restoreServiceFile(rbCtx, client, svc, plan); err != nil {
+			errs = append(errs, err.Error())
+		}
+		needStart := false
+		pid, pidErr := linuxMainPID(rbCtx, client, svc)
+		switch {
+		case pidErr != nil:
+			// unit 已经不在运行（可能因新版本崩溃循环用满 StartLimitBurst 停在 failed）。
+			needStart = true
+		default:
+			if killErr := killRemotePID(rbCtx, client, svc.OS, pid); killErr != nil {
+				errs = append(errs, "结束当前服务进程失败: "+killErr.Error())
+				needStart = true
+			} else if waitErr := waitServiceMainPIDChange(rbCtx, client, svc, pid, serviceStartTimeout); waitErr != nil {
+				errs = append(errs, waitErr.Error())
+				needStart = true
+			}
+		}
+		if needStart {
+			// 尝试显式 start；非 root 下可能被 polkit 拒绝，如实报告。
+			if startErr := startServiceForUpgrade(rbCtx, client, svc); startErr != nil {
+				errs = append(errs, "重新启动服务失败: "+startErr.Error())
+			}
+		}
+	}
+	if oldCode != "" {
+		// 先记下回滚目标：即使这次立即回连失败，过渡 share 被结束后 guardLoop 也会
+		// 按它重试恢复后的服务 share，而不是撞向已经退出的过渡 share。
+		s.setReconnectTarget(oldCode, oldServer)
+		if meta, err := reconnectPeer(rbCtx, client, oldCode, oldServer, oldNoAuth, oldMinProto); err != nil {
+			errs = append(errs, "用原协助码回连失败: "+err.Error())
+		} else {
+			// 通道已回到旧 share：自动重连目标也要跟着回去，否则下次断线会连过渡 share。
+			s.setLiveTarget(oldCode, oldServer, meta)
+		}
+	}
+	if len(errs) == 0 {
+		return "；已恢复旧版本并重新连上"
+	}
+	return "；回滚也失败: " + strings.Join(errs, "；") + "。请手动检查服务状态与可执行文件"
+}
+
+// removeWithRetryRemote 删除远端文件，Windows 用 PowerShell 重试（文件可能被扫描占用）。
+func removeWithRetryRemote(ctx context.Context, client *MCPClient, remoteOS, path string) error {
+	if remoteOS == "windows" {
+		script := "for ($i=0; $i -lt 20; $i++) { try { Remove-Item -LiteralPath $value -Force -ErrorAction Stop; exit 0 } catch { Start-Sleep -Milliseconds 250 } }; exit 1"
+		_, err := execRemoteTimeout(ctx, client, []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+			windowsPowerShellArgScript(path, script)}, 30000)
+		return err
+	}
+	_, err := execRemoteTimeout(ctx, client, []string{"rm", "-f", path}, 15000)
+	return err
+}
+
+// removeBackupBestEffort 删除旧 exe 备份。Windows 上服务监管进程（SCM 主体）仍映射着
+// 旧映像时删不掉，这不是失败：改用 upgrade-finalize cleanup 把它登记为重启后删除，
+// 避免备份永久残留。返回给用户看的说明（空串表示干净删除）。
+func removeBackupBestEffort(ctx context.Context, client *MCPClient, svc *serviceIdentity, helper, backup string) string {
+	if svc.OS != "windows" {
+		if err := removeWithRetryRemote(ctx, client, svc.OS, backup); err != nil {
+			return "；旧文件备份 " + backup + " 未删除，可手动删除"
+		}
+		return ""
+	}
+	if err := removeWithRetryRemote(ctx, client, svc.OS, backup); err == nil {
+		return ""
+	}
+	if _, err := execRemoteTimeout(ctx, client, []string{helper, "upgrade-finalize", "--action", "cleanup", "--path", backup}, 60000); err != nil {
+		return "；旧文件备份 " + backup + " 未删除（可手动删除）: " + err.Error()
+	}
+	return "；旧文件备份 " + backup + " 正被服务进程占用，已登记为系统重启后删除"
+}

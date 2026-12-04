@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
+	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/update"
 	"github.com/remote-assist/tool/internal/version"
 )
@@ -68,6 +70,65 @@ func TestResolveUpdateInfo(t *testing.T) {
 	} {
 		if _, err := resolve(args...); err == nil {
 			t.Errorf("%v should be rejected", args)
+		}
+	}
+}
+
+// TestResolveUpdateInfoAutoUpdate 覆盖自升级相关的 --sha256 / --auto-update 校验：
+// 只有在同时给出合法 sha256 时才声明允许自升级，缺校验和必须报错而不是静默关闭。
+func TestResolveUpdateInfoAutoUpdate(t *testing.T) {
+	sha := strings.Repeat("ab", 32)
+	resolve := func(args ...string) (proto.UpdateInfo, error) {
+		t.Helper()
+		opts, err := parseRelayOptions(args, &bytes.Buffer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resolveUpdateInfo(opts)
+	}
+
+	// 默认：不自升级、无校验和。
+	info, err := resolve("--latest-version", "v1.2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.AutoUpdate || info.SHA256 != "" {
+		t.Errorf("default must not allow auto-update: %+v", info)
+	}
+
+	// 显式开启 + 校验和。
+	info, err = resolve("--latest-version", "v1.2.0", "--sha256", strings.ToUpper(sha), "--auto-update")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.AutoUpdate || info.SHA256 != sha {
+		t.Errorf("auto-update should be announced: %+v", info)
+	}
+
+	// 只给校验和、不开 auto-update：校验和仍下发（供运维灰度），但不声明允许自升级。
+	info, err = resolve("--latest-version", "v1.2.0", "--sha256", sha)
+	if err != nil || info.SHA256 != sha || info.AutoUpdate {
+		t.Errorf("sha without auto-update: %+v err=%v", info, err)
+	}
+
+	// 开了 auto-update 却没校验和 / 校验和非法：报错。
+	for _, args := range [][]string{
+		{"--latest-version", "v1.2.0", "--auto-update"},
+		{"--latest-version", "v1.2.0", "--auto-update", "--sha256", "abc"},
+		{"--latest-version", "v1.2.0", "--sha256", strings.Repeat("g", 64)},
+	} {
+		if _, err := resolve(args...); err == nil {
+			t.Errorf("%v should be rejected", args)
+		}
+	}
+
+	// 打开了自升级却不会下发任何版本（none）：报错，不静默吞掉配置。
+	for _, args := range [][]string{
+		{"--latest-version", "none", "--sha256", sha},
+		{"--latest-version", "none", "--auto-update", "--sha256", sha},
+	} {
+		if _, err := resolve(args...); err == nil {
+			t.Errorf("%v should be rejected: no version is announced", args)
 		}
 	}
 }

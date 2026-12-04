@@ -13,7 +13,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func shareInstanceLockPath() (string, error) {
+// shareInstanceLockPath 返回单实例锁文件的完整路径。name 由调用方决定（默认实例或服务实例）。
+func shareInstanceLockPath(name string) (string, error) {
 	currentUser, err := user.Current()
 	if err != nil {
 		return "", fmt.Errorf("无法获取 Windows 用户，不能建立 share 单实例锁: %w", err)
@@ -23,7 +24,7 @@ func shareInstanceLockPath() (string, error) {
 		return "", errors.New("Windows 用户目录为空，不能建立 share 单实例锁")
 	}
 	// Windows 的 HomeDir 来自当前进程令牌，不读取可被升级隔离的 HOME/USERPROFILE。
-	return filepath.Join(homeDir, shareLockFileName), nil
+	return filepath.Join(homeDir, name), nil
 }
 
 func lockShareFile(path string) (*shareInstanceLock, error) {

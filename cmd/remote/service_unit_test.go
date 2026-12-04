@@ -126,7 +126,7 @@ func TestBuildSystemdUnit(t *testing.T) {
 		`Environment="XDG_RUNTIME_DIR=/run/user/1000"`,
 		`Environment="WAYLAND_DISPLAY=wayland-0"`,
 		"WorkingDirectory=/home/alice",
-		"ExecStart=/home/alice/src/remote-assist-cli-linux-arm64 share --new-instance --enable-desktop",
+		"ExecStart=/home/alice/src/remote-assist-cli-linux-arm64 share --new-instance --service-managed --enable-desktop",
 		"--code-file /home/alice/.remote_assist/assist_code.json",
 		"--log-file /home/alice/.remote_assist/share.log",
 		"--p2p disabled",
@@ -223,21 +223,21 @@ func TestIsLogFileSpecialValue(t *testing.T) {
 
 func TestServiceShareArgs(t *testing.T) {
 	got := serviceShareArgs("", true, "/h/a.json", "/h/s.log", nil)
-	want := []string{"share", "--new-instance", "--enable-desktop",
+	want := []string{"share", "--new-instance", serviceManagedFlag, "--enable-desktop",
 		"--code-file", "/h/a.json", "--log-file", "/h/s.log"}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Errorf("serviceShareArgs all-on = %v, want %v", got, want)
 	}
 
 	got = serviceShareArgs("relay.example.test:8443", false, "", "", []string{"--transport", "tcp"})
-	want = []string{"share", "--new-instance", "--server", "relay.example.test:8443", "--transport", "tcp"}
+	want = []string{"share", "--new-instance", serviceManagedFlag, "--server", "relay.example.test:8443", "--transport", "tcp"}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Errorf("serviceShareArgs selective = %v, want %v", got, want)
 	}
 
 	// server/codeFile/logFile 前后空白要被裁掉。
 	got = serviceShareArgs("  relay:8443  ", true, " /h/a.json ", " /h/s.log ", nil)
-	want = []string{"share", "--new-instance", "--enable-desktop",
+	want = []string{"share", "--new-instance", serviceManagedFlag, "--enable-desktop",
 		"--server", "relay:8443", "--code-file", "/h/a.json", "--log-file", "/h/s.log"}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Errorf("serviceShareArgs trim = %v, want %v", got, want)

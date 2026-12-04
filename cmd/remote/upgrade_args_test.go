@@ -127,6 +127,92 @@ func TestUpgradedShareArgsDropsEnableDesktop(t *testing.T) {
 	}
 }
 
+// 服务模式升级的过渡 share：普通 --new-instance，剥掉服务标记与继任者标记、不写宿主
+// code-file（那是服务 share 的码来源）、换掉服务日志文件，且不参与实例锁交接。
+// 自升级参数也要剥掉：过渡 share 只活几分钟，替换自己所在的候选文件会和升级事务打架。
+func TestUpgradedShareArgsServiceController(t *testing.T) {
+	got, err := upgradedShareArgsWith([]string{
+		"/opt/remote", "share", "--new-instance", "--service-managed", "--enable-desktop",
+		"--server", "old:1", "--code-file", "/srv/assist_code.json", "--log-file", "/srv/share.log",
+		"--self-update", "auto",
+	}, "new:8443", "/tmp/up/code.json", "/tmp/up/controller.log", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"share", "--new-instance", "--enable-desktop", "--server", "new:8443",
+		"--code-file", "/tmp/up/code.json", "--log-file", "/tmp/up/controller.log",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+	for _, a := range got {
+		switch {
+		case a == "--service-managed":
+			t.Fatal("transition share must not be service-managed (would share the service's persistent ClientID)")
+		case a == upgradeSuccessorFlag:
+			t.Fatal("transition share must not wait for the service instance lock")
+		case a == "--code-file-mirror":
+			t.Fatal("transition share must not overwrite the service's host code file")
+		case a == "--self-update":
+			t.Fatal("transition share must not self-update its own candidate file")
+		}
+	}
+}
+
+// 普通（非过渡）升级继续透传 --self-update：升级后的 share 应保留安装时的自升级档位。
+func TestUpgradedShareArgsKeepsSelfUpdateForNormalUpgrade(t *testing.T) {
+	for _, form := range [][]string{
+		{"--self-update", "auto"},
+		{"--self-update=stage"},
+	} {
+		args := append([]string{"/opt/remote", "share"}, form...)
+		got, err := upgradedShareArgs(args, "relay:8443", "/tmp/c.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := append(append([]string{"share"}, form...),
+			"--relay-hint", "relay:8443", "--code-file", "/tmp/c.json", upgradeSuccessorFlag)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("form %v: got %#v, want %#v", form, got, want)
+		}
+	}
+}
+
+// 过渡 share 的 old 命令行里没有 --new-instance 时补上：它绝不能以普通实例身份参与
+// （或占用）手工 share 的单实例锁。
+func TestUpgradedShareArgsServiceControllerAddsNewInstance(t *testing.T) {
+	got, err := upgradedShareArgsWith([]string{"/opt/remote", "share", "--root=/srv/app"}, "relay:8443", "/tmp/c.json", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"share", "--root=/srv/app", "--relay-hint", "relay:8443", "--code-file", "/tmp/c.json", "--new-instance"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+// 普通（非过渡）升级仍原样透传 --log-file，升级后的 share 继续写同一个日志。
+// 空格写法（--log-file <路径>）与 =value 写法都要只透传一次：case 分支里的 append
+// 若是 break 而不是 continue，会再落到底部的透传 append 上，重复两次。
+func TestUpgradedShareArgsKeepsLogFileForNormalUpgrade(t *testing.T) {
+	for _, form := range [][]string{
+		{"--log-file=/srv/share.log"},
+		{"--log-file", "/srv/share.log"},
+	} {
+		args := append([]string{"/opt/remote", "share"}, form...)
+		got, err := upgradedShareArgs(args, "relay:8443", "/tmp/c.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := append([]string{"share"}, form...)
+		want = append(want, "--relay-hint", "relay:8443", "--code-file", "/tmp/c.json", upgradeSuccessorFlag)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("form %v: got %#v, want %#v", form, got, want)
+		}
+	}
+}
+
 // 旧进程是自动模式（没写 --server）：新进程也是自动模式，只是先试旧进程所在的节点（spec 6.3）。
 // 写 --server 会把它变成显式模式，从此不再按节点列表选节点。链式升级时上一次的 --relay-hint 换成这次的。
 func TestUpgradedShareArgsAutoModeUsesRelayHint(t *testing.T) {

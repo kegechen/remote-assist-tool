@@ -17,6 +17,7 @@ import (
 	"github.com/remote-assist/tool/internal/mcp"
 	"github.com/remote-assist/tool/internal/p2p"
 	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/selfupdate"
 	"github.com/remote-assist/tool/internal/update"
 	"github.com/remote-assist/tool/internal/version"
 )
@@ -100,6 +101,9 @@ type HelpMCPBootstrap struct {
 	lastDrop string
 	// newP2PManager 测试注入点，nil 时用 p2p.NewP2PManager。
 	newP2PManager func(p2p.P2PMode, string, string) shareP2PManager
+	// selfUpdate 非 nil 时启用自升级（--self-update）：每次 connect 成功后把 relay 下发的
+	// UpdateInfo 交给它判断是否下载暂存，空闲时切换。help 默认只暂存不切换（见 cmd/remote）。
+	selfUpdate *selfupdate.Runner
 	// lanServer 测试注入点，nil 时用 IsLANServer。本机回环上的端到端测试要走 auto 模式的
 	// P2P，得绕开「私网 relay 跳过 P2P」。
 	lanServer func(string) bool
@@ -127,6 +131,9 @@ func NewHelpMCPBootstrap(cfg *Config) *HelpMCPBootstrap {
 	return &HelpMCPBootstrap{cfg: cfg}
 }
 
+// SetSelfUpdate 注入自升级执行器（--self-update）；必须在 Run 之前调用。
+func (b *HelpMCPBootstrap) SetSelfUpdate(r *selfupdate.Runner) { b.selfUpdate = r }
+
 // errw 返回 connect 提示的去处，见 stderr；没换的时候是 stderr，有日志文件时再写一份进去（spec 6.8）。
 func (b *HelpMCPBootstrap) errw() io.Writer {
 	if b.stderr != nil {
@@ -138,6 +145,9 @@ func (b *HelpMCPBootstrap) errw() io.Writer {
 // Run 阻塞跑 MCP stdio server，直到 stdin EOF
 func (b *HelpMCPBootstrap) Run(ctx context.Context) error {
 	fmt.Fprintln(stderrLog(), "MCP stdio 模式（bootstrap）：等待 AI agent 通过 connect 工具提供协助码")
+	if b.selfUpdate != nil {
+		go b.selfUpdate.Run(ctx)
+	}
 	srv := mcp.NewServer(b)
 	return srv.Serve(ctx, os.Stdin, os.Stdout)
 }
@@ -610,6 +620,10 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 	}
 	if n := result.PeerUpdateNotice; n != nil {
 		fmt.Fprintf(errw, "MCP: %s\n", n.PeerString())
+	}
+	// 自升级：第三方节点下一律不提供可执行信息（见 selfUpdateInfo）。
+	if b.selfUpdate != nil {
+		b.selfUpdate.Offered(selfUpdateInfo(h.node, resp.UpdateInfo))
 	}
 
 	// 必须在启动读循环前发布活动状态。否则连接若立即断开，teardown 可能先运行却

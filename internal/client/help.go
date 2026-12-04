@@ -15,6 +15,7 @@ import (
 	"github.com/remote-assist/tool/internal/directory"
 	"github.com/remote-assist/tool/internal/p2p"
 	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/selfupdate"
 	"github.com/remote-assist/tool/internal/sysinfo"
 	"github.com/remote-assist/tool/internal/update"
 	"github.com/remote-assist/tool/internal/version"
@@ -43,6 +44,9 @@ type HelpMode struct {
 	learn *dirManager
 	// learned 是最近一次加入时 learn 认出的列表节点（relay 出示的证书属于它），没认出时为 nil。
 	learned *directory.Node
+	// selfUpdate 非 nil 时启用自升级（--self-update）：加入成功后把 relay 的 UpdateInfo 交给
+	// 它下载暂存。help 只暂存不切换（下次启动生效），见 cmd/remote。
+	selfUpdate *selfupdate.Runner
 }
 
 // NewHelpMode 创建协助模式
@@ -66,6 +70,9 @@ func NewHelpModeMCP(cfg *Config, code string) *HelpMode {
 		minProto: cfg.MinProto,
 	}
 }
+
+// SetSelfUpdate 注入自升级执行器（--self-update）；必须在 Run 之前调用。
+func (h *HelpMode) SetSelfUpdate(r *selfupdate.Runner) { h.selfUpdate = r }
 
 // Join 失败的公开文案。relay 出于防协助码枚举的考虑，对多数内部失败只回统一的
 // "join failed"，客户端无法区分「码错 / 已过期 / 对端离线 / 已有协助端」。这里把可能
@@ -227,11 +234,19 @@ func (h *HelpMode) printJoined(out io.Writer, resp *proto.JoinResponse) {
 
 // Run 运行协助模式
 func (h *HelpMode) Run() error {
+	if h.selfUpdate != nil {
+		go h.selfUpdate.Run(context.Background())
+	}
 	resp, err := h.connectAndJoin()
 	if err != nil {
 		return err
 	}
 	defer h.client.Close()
+	// 自升级：第三方节点下一律不提供可执行信息（见 selfUpdateInfo）。help 只暂存不切换，
+	// 在加入成功后把 relay 的公告交给执行器即可（下载在后台进行，下次启动生效）。
+	if h.selfUpdate != nil {
+		h.selfUpdate.Offered(selfUpdateInfo(h.node, resp.UpdateInfo))
+	}
 
 	{
 		// mcp-stdio 模式下所有 user-facing 输出走 stderr，避免污染 MCP JSON-RPC 帧流；都再写一份到日志文件（spec 6.8）

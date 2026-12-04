@@ -61,7 +61,10 @@ type windowsServiceConfig struct {
 	LatestVersion    string `json:"latest_version,omitempty"`
 	DownloadURL      string `json:"download_url,omitempty"`
 	ReleasePage      string `json:"release_page,omitempty"`
-	UpdateInfoFile   string `json:"update_info_file,omitempty"`
+	// SHA256 / AutoUpdate 对应 --sha256 / --auto-update：客户端自升级用的校验和与能力位。
+	SHA256         string `json:"sha256,omitempty"`
+	AutoUpdate     bool   `json:"auto_update,omitempty"`
+	UpdateInfoFile string `json:"update_info_file,omitempty"`
 	// AdvertiseSTUN 逗号分隔的 host:port，对应 --advertise-stun。
 	AdvertiseSTUN string `json:"advertise_stun,omitempty"`
 	// BlocklistEnabled / BlocklistDB 对应 --blocklist-enabled / --blocklist-db。旧配置里没有这两项时
@@ -224,6 +227,18 @@ func (cfg windowsServiceConfig) validate() error {
 			return fmt.Errorf("%s must be an https URL without spaces or control characters", name)
 		}
 	}
+	sha := strings.ToLower(strings.TrimSpace(cfg.SHA256))
+	if sha != "" && !isHexSHA256(sha) {
+		return fmt.Errorf("sha256 must be 64 hex characters: %q", cfg.SHA256)
+	}
+	if cfg.AutoUpdate && sha == "" {
+		return errors.New("auto_update requires sha256")
+	}
+	// 自升级配置必须能随公告一起下发：none / 空 latest_version 时 relay 不下发任何版本，
+	// 静默吞掉这两个字段只会让运维以为已经打开。
+	if (cfg.AutoUpdate || sha != "") && (cfg.LatestVersion == "" || strings.EqualFold(cfg.LatestVersion, "none")) {
+		return errors.New("latest_version must name a release version when auto_update or sha256 is set")
+	}
 	if err := relay.ValidateAdvertiseSTUN(splitList(cfg.AdvertiseSTUN)); err != nil {
 		return fmt.Errorf("advertise_stun: %w", err)
 	}
@@ -365,6 +380,12 @@ func (cfg windowsServiceConfig) relayArgs() []string {
 	}
 	if cfg.ReleasePage != "" {
 		args = append(args, "--release-page", cfg.ReleasePage)
+	}
+	if sha := strings.ToLower(strings.TrimSpace(cfg.SHA256)); sha != "" {
+		args = append(args, "--sha256", sha)
+	}
+	if cfg.AutoUpdate {
+		args = append(args, "--auto-update")
 	}
 	if cfg.UpdateInfoFile != "" {
 		args = append(args, "--update-info-file", cfg.UpdateInfoFile)

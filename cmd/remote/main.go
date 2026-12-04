@@ -19,6 +19,7 @@ import (
 	"github.com/remote-assist/tool/internal/crypto"
 	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/relay"
+	"github.com/remote-assist/tool/internal/selfupdate"
 	"github.com/remote-assist/tool/internal/version"
 )
 
@@ -146,9 +147,10 @@ func runShare(args []string) {
 	codeFile := fs.String("code-file", "", "Write assist code + expiry as JSON to this file once registered (for host programs to read instead of parsing stdout)")
 	codeFileMirror := fs.String("code-file-mirror", "", "Internal (make-before-break upgrade): additionally mirror the assist code JSON here, so a prior --code-file path keeps refreshing after an in-channel upgrade")
 	relayHint := fs.String("relay-hint", "", "Internal (in-channel upgrade): the relay the previous share was on; tried first when picking a node from the relay list. Ignored when --server or REMOTE_RELAY_SERVER is set")
-	enableDesktop := fs.Bool("enable-desktop", false, "Allow the helper to view this machine's screen and inject mouse/keyboard input (screen_capture + input tools). Off by default: without it the helper cannot see or control the screen. When on, the console prints a warning the first time each helper session views the screen and the first time it controls the mouse/keyboard. An in-channel upgrade turns it off (the upgraded share runs without a visible console, so the warning could not be seen); restart share with this flag to re-enable. Windows / Linux (X11) / macOS; must run in a logged-in interactive graphical session (not a service); the lock screen and elevated/UAC windows are not controllable.")
+	enableDesktop := fs.Bool("enable-desktop", false, "Allow the helper to view this machine's screen and inject mouse/keyboard input (screen_capture + input tools). Off by default: without it the helper cannot see or control the screen. When on, the console prints a warning the first time each helper session views the screen and the first time it controls the mouse/keyboard. A self-update keeps this flag (the restarted share carries the same command line); an in-channel upgrade from the web UI turns it off because that share runs without a visible console. Windows / Linux (X11) / macOS; must be started in a logged-in interactive graphical session (not a service); the lock screen and elevated/UAC windows are not controllable.")
 	logFile := logFileFlag(fs)
 	minProto := fs.String("min-proto", "", "Minimum acceptable tool protocol version. Default 2 refuses to talk to 0.0.x clients; pass 1 to allow falling back to the legacy v1 channel (disables AAD binding, sealed-args enforcement and anti-replay — trusted networks only). Old clients do not have this flag, so it must be set on this (newer) side.")
+	selfUpdateMode := fs.String("self-update", "off", "Self-update mode: off (default), stage (download and verify a newer relay-announced build, used on next start) or auto (also switch to it when no assist session is active — service mode restarts the service, keeping the assist code when the relay has not restarted; a regular share replaces itself and prints the new code). Requires the relay to announce --auto-update with a sha256.")
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Share mode - allow others to assist you\n\n")
@@ -162,6 +164,7 @@ func runShare(args []string) {
 	// flag.ExitOnError 会因"flag provided but not defined"直接 os.Exit(2)。
 	hasElevatedChild := false
 	isUpgradeSuccessor := false
+	isServiceManaged := false
 	clean := make([]string, 0, len(args))
 	for _, a := range args {
 		switch a {
@@ -169,6 +172,8 @@ func runShare(args []string) {
 			hasElevatedChild = true
 		case upgradeSuccessorFlag:
 			isUpgradeSuccessor = true
+		case serviceManagedFlag:
+			isServiceManaged = true
 		default:
 			clean = append(clean, a)
 		}
@@ -227,11 +232,19 @@ func runShare(args []string) {
 	} else {
 		fmt.Fprintln(stdoutLog(), "Running as: unknown (non-elevated)")
 	}
-	if !*newInstance {
+	// 服务监管的 share 用服务专用锁（与用户手工 share 互不排斥）；它也可能带着
+	// --upgrade-successor（服务模式升级走 stop→start，不经过 make-before-break，
+	// 该组合只会在旧版本留下的参数里出现，按普通服务 share 处理即可）。
+	lockDaemon := isServiceManaged
+	if !*newInstance || lockDaemon {
 		if isUpgradeSuccessor {
 			// make-before-break：new 必须先上线，但 old 此时仍持有标准锁。交接门锁
 			// 会挡住第三个默认 share，直到 new 在 old 退出后取得标准锁。
-			handover, err := client.BeginShareInstanceLockHandover()
+			begin := client.BeginShareInstanceLockHandover
+			if lockDaemon {
+				begin = client.BeginServiceInstanceLockHandover
+			}
+			handover, err := begin()
 			if err != nil {
 				log.Fatalf("Error: %v", err)
 			}
@@ -248,13 +261,18 @@ func runShare(args []string) {
 				if result.Err != nil {
 					log.Fatalf("Error: 接管 share 单实例锁失败: %v", result.Err)
 				}
+				// 先放出交接门锁，再登记主锁：门锁挡住的是「另一个普通启动」，主锁已经
+				// 在自己手上，之后放行不会让别人抢到。
+				if result.Gate != nil {
+					_ = result.Gate.Close()
+				}
 				acquired <- result.Lock
 				// 拿到标准锁 == old 已退出，HOME/USERPROFILE 的升级隔离到此结束，
 				// 还原成真实家目录，否则之后所有 exec 子进程的 ~ 都指向升级暂存目录。
 				announceRestoredUpgradeHome()
 			}()
 		} else {
-			instanceLock, err := client.AcquireShareInstanceLock()
+			instanceLock, err := client.AcquireShareInstanceLockFor(lockDaemon)
 			if err != nil {
 				log.Fatalf("Error: %v", err)
 			}
@@ -371,8 +389,41 @@ func runShare(args []string) {
 		Transport:    *transport,
 	}
 
-	share := client.NewShareMode(cfg, *sshAddr, *newInstance, sbCfg, *codeFile, *codeFileMirror)
+	share := client.NewShareModeWithDaemon(cfg, *sshAddr, *newInstance, isServiceManaged, sbCfg, *codeFile, *codeFileMirror)
 	relayMode.apply(share)
+	// 自升级：默认关闭；开启后由 relay 下发的 UpdateInfo 触发下载。服务 share 换文件后
+	// 直接退出、由服务监管拉起新版；普通 share 换文件后拉起继承原参数的继任者。
+	suMode, suErr := selfupdate.ParseMode(*selfUpdateMode)
+	if suErr != nil {
+		fmt.Fprintf(stderrLog(), "Error: %v\n", suErr)
+		os.Exit(2)
+	}
+	if suMode != selfupdate.ModeOff {
+		// standalone / no-auth / plain 是临时或排障场景，自动重启只会添乱：只提示不下载。
+		switch {
+		case *standalone || *noAuth || *plain:
+			fmt.Fprintln(stderrLog(), "自升级在 --standalone / --no-auth / --plain 下不可用，已忽略 --self-update")
+		default:
+			if target := selfUpdateTarget(); target != "" {
+				var beforeExit func() error
+				if !isServiceManaged {
+					beforeExit = func() error { return spawnShareSuccessor(target) }
+				}
+				fmt.Fprintln(stderrLog(), selfupdate.Describe(suMode, true))
+				apply := switchApply(suMode, target, beforeExit)
+				// auto 换好文件后主动退出：服务 share 交给服务监管拉起新版，普通 share 的继任者
+				// 已由 beforeExit 拉起。stage 不退出（下次启动生效）。
+				var onExit func()
+				if suMode == selfupdate.ModeAuto {
+					onExit = func() { selfUpdateExit(closeLog) }
+				}
+				if r := newSelfUpdateRunner(suMode, isServiceManaged, share.Idle, apply, onExit); r != nil {
+					share.SetSelfUpdate(r)
+					go r.Run(context.Background())
+				}
+			}
+		}
+	}
 	// 远程桌面（看屏 + 键鼠注入）必须由被控端显式 --enable-desktop 开启：默认开启会让被协助方在不知情时被看屏、被操控。
 	share.SetEnableDesktop(*enableDesktop)
 	// 真终端（PTY）默认关闭，需被控端显式 --allow-pty 开启；开放后 shell 会绕过
@@ -406,6 +457,7 @@ func runHelp(args []string) {
 	noAuthHelp := fs.Bool("no-auth", false, "Connect without an assist code (use with --no-auth share/relay). DANGER: any device that can reach the relay can connect. Use ONLY on a fully trusted private LAN.")
 	minProtoHelp := fs.String("min-proto", "", "Minimum acceptable tool protocol version. Default 2 refuses to talk to 0.0.x clients; pass 1 to allow falling back to the legacy v1 channel (disables AAD binding, sealed-args enforcement and anti-replay — trusted networks only). Old clients do not have this flag, so it must be set on this (newer) side.")
 	mcpStdio := fs.Bool("mcp-stdio", false, "Run as an MCP stdio server for any MCP-capable AI agent (Claude Code, Codex, Doubao, ...)")
+	selfUpdateHelp := fs.String("self-update", "off", "Self-update mode: off (default), stage (download and verify a newer relay-announced build, used on next start) or auto (also switch when idle). Under --mcp-stdio auto is downgraded to stage: replacing this process would drop the MCP connection.")
 	logFileHelp := logFileFlag(fs)
 	legacySSH := fs.Bool("legacy-ssh", false, "Force original SSH tunnel mode (default if --mcp-stdio not set)")
 
@@ -465,7 +517,34 @@ func runHelp(args []string) {
 		Transport:    *transport,
 	}
 
-	run := newHelpRunner(cfg, *code, *listenAddr, *mcpStdio, relayMode)
+	suMode, suErr := selfupdate.ParseMode(*selfUpdateHelp)
+	if suErr != nil {
+		fmt.Fprintf(stderrLog(), "Error: %v\n", suErr)
+		os.Exit(2)
+	}
+	if suMode == selfupdate.ModeAuto {
+		if *mcpStdio {
+			fmt.Fprintln(stderrLog(), "注意：--mcp-stdio 下 --self-update=auto 会降级为 stage：替换本进程会断开 MCP 连接；下载的新版在下次启动生效")
+		} else {
+			fmt.Fprintln(stderrLog(), "注意：help 端只下载暂存、不自动切换（替换本进程会断开当前 SSH 会话）；下载的新版在下次启动生效")
+		}
+		suMode = selfupdate.ModeStage
+	}
+	if suMode != selfupdate.ModeOff && (*plain || *noAuthHelp) {
+		fmt.Fprintln(stderrLog(), "自升级在 --plain / --no-auth 下不可用，已忽略 --self-update")
+		suMode = selfupdate.ModeOff
+	}
+
+	var suRunner *selfupdate.Runner
+	if suMode != selfupdate.ModeOff {
+		fmt.Fprintln(stderrLog(), selfupdate.Describe(suMode, true))
+		// help 只暂存、不让位：替换正在运行的协助进程会断掉 SSH/MCP 会话，用户看不到新版，
+		// 收益也有限。auto 在此已降级为 stage（下载暂存，下次启动生效），onExit 恒为 nil。
+		// stage 语义下 Runner 从不查询 IsIdle（只在 auto 的空闲切换里用），给恒 true 兜底。
+		apply := switchApply(selfupdate.ModeStage, selfUpdateTarget(), nil)
+		suRunner = newSelfUpdateRunner(suMode, false, func() bool { return true }, apply, nil)
+	}
+	run := newHelpRunner(cfg, *code, *listenAddr, *mcpStdio, relayMode, suRunner)
 	if err := run(); err != nil {
 		reportHelpFailure(err, *mcpStdio, closeLog)
 		os.Exit(1)
@@ -479,21 +558,30 @@ func runHelp(args []string) {
 
 // newHelpRunner 按参数建 help 并接上自动模式（spec 6.1）：先按 relay 方式补全 cfg 里的 P2P 配置（helpRelay.configure），
 // 再建 help。--mcp-stdio 没给协助码时等 AI agent 用 connect 工具给，给了就直接连；不带 --mcp-stdio 是命令行协助（SSH 隧道）。
-// 返回的函数阻塞跑完整个会话。
-func newHelpRunner(cfg *client.Config, code, listenAddr string, mcpStdio bool, relayMode helpRelay) func() error {
+// suRunner 非 nil 时注入自升级执行器（--self-update）。返回的函数阻塞跑完整个会话。
+func newHelpRunner(cfg *client.Config, code, listenAddr string, mcpStdio bool, relayMode helpRelay, suRunner *selfupdate.Runner) func() error {
 	relayMode.configure(cfg)
 	switch {
 	case mcpStdio && code == "":
 		boot := client.NewHelpMCPBootstrap(cfg)
 		relayMode.apply(boot) // 之后不带 server 的 connect 按协助码找节点
+		if suRunner != nil {
+			boot.SetSelfUpdate(suRunner)
+		}
 		return func() error { return boot.Run(context.Background()) }
 	case mcpStdio:
 		help := client.NewHelpModeMCP(cfg, code)
 		relayMode.apply(help)
+		if suRunner != nil {
+			help.SetSelfUpdate(suRunner)
+		}
 		return help.Run
 	default:
 		help := client.NewHelpMode(cfg, code, listenAddr)
 		relayMode.apply(help)
+		if suRunner != nil {
+			help.SetSelfUpdate(suRunner)
+		}
 		return help.Run
 	}
 }

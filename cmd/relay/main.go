@@ -52,6 +52,8 @@ type relayOptions struct {
 	latestVersion       string
 	downloadURL         string
 	releasePage         string
+	updateSHA256        string
+	autoUpdate          bool
 	updateInfoFile      string
 	minClientVersion    string
 	outdatedRelayLimit  time.Duration
@@ -346,6 +348,8 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	fs.StringVar(&opts.latestVersion, "latest-version", "", "Latest client version announced to clients for upgrade hints (empty: this relay's own version; \"none\": disable)")
 	fs.StringVar(&opts.downloadURL, "download-url", opts.downloadURL, "Client download URL template (https) for upgrade hints; {version}/{os}/{arch}/{ext} are expanded per client platform")
 	fs.StringVar(&opts.releasePage, "release-page", opts.releasePage, "Fallback download page (https; {version} expanded) when a client's platform is unknown or has no released asset")
+	fs.StringVar(&opts.updateSHA256, "sha256", "", "SHA-256 of the published client binary for self-update (hex; required for clients to autoupdate)")
+	fs.BoolVar(&opts.autoUpdate, "auto-update", false, "Announce that clients may self-update: sends sha256 and an autoupdate flag so clients with --self-update enabled can download and switch on their own (default off)")
 	fs.StringVar(&opts.updateInfoFile, "update-info-file", "", "JSON upgrade announcement file to reload without restarting the relay")
 	fs.StringVar(&opts.minClientVersion, "min-client-version", "", "Minimum recommended client version (e.g. v1.3.0; empty: disabled). Older clients get a deprecation notice on startup and are capped on relayed sessions (P2P direct is unrestricted)")
 	fs.DurationVar(&opts.outdatedRelayLimit, "outdated-relay-limit", opts.outdatedRelayLimit, "Max single relayed session duration for clients older than --min-client-version")
@@ -518,11 +522,21 @@ func extHostConfig(opts relayOptions) (extapi.HostConfig, bool) {
 // 只是软提示：客户端版本不低于它就什么都不显示，不会拒绝任何连接。
 func resolveUpdateInfo(opts relayOptions) (proto.UpdateInfo, error) {
 	latest := strings.TrimSpace(opts.latestVersion)
+	// 自升级参数在「已在配置里打开、最终却不会下发」时直接报错：--latest-version none
+	// 或 dev 版 relay 会提前返回空公告，静默吞掉 --auto-update/--sha256 只会让运维
+	// 以为已经开了自升级、实际客户端永远收不到。
+	selfUpdateRequested := opts.autoUpdate || strings.TrimSpace(opts.updateSHA256) != ""
 	switch {
 	case strings.EqualFold(latest, "none"):
+		if selfUpdateRequested {
+			return proto.UpdateInfo{}, fmt.Errorf("--auto-update/--sha256 cannot be combined with --latest-version none (no version is announced, so clients never self-update)")
+		}
 		return proto.UpdateInfo{}, nil
 	case latest == "":
 		if !update.IsRelease(version.Version) {
+			if selfUpdateRequested {
+				return proto.UpdateInfo{}, fmt.Errorf("--auto-update/--sha256 needs a release --latest-version: this relay build (%s) is not a release tag, so no version is announced", version.Version)
+			}
 			return proto.UpdateInfo{}, nil
 		}
 		latest = version.Version
@@ -540,7 +554,35 @@ func resolveUpdateInfo(opts relayOptions) (proto.UpdateInfo, error) {
 			return proto.UpdateInfo{}, fmt.Errorf("%s %q must be an https URL without spaces or control characters", name, u)
 		}
 	}
+	sha := strings.ToLower(strings.TrimSpace(opts.updateSHA256))
+	if sha != "" {
+		if !isHexSHA256(sha) {
+			return proto.UpdateInfo{}, fmt.Errorf("sha256 %q must be 64 hex characters", sha)
+		}
+		info.SHA256 = sha
+	}
+	// 只有同时给出校验和才声明允许自升级：没有校验和的自动下载不可接受（可能是错的包）。
+	// 显式 --auto-update 却没给 sha256 属于配置错误，直接报错而不是静默关闭。
+	if opts.autoUpdate {
+		if sha == "" {
+			return proto.UpdateInfo{}, fmt.Errorf("--auto-update requires --sha256")
+		}
+		info.AutoUpdate = true
+	}
 	return info, nil
+}
+
+// isHexSHA256 校验 64 位十六进制校验和。
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // minBlocklistMaxTracked --blocklist-max-tracked 的下限。

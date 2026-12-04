@@ -114,6 +114,20 @@ type UpdateInfo struct {
 	// DeprecatedNotice 客户端版本低于 relay 设定的最低推荐版本时的醒目提醒（例如即将停止服务、
 	// 中继单次限时与冷却规则）。仅用于提示；旧 relay 不发，旧客户端忽略。
 	DeprecatedNotice string `json:"deprecated_notice,omitempty"`
+	// SHA256 是 DownloadURL 展开后产物的小写十六进制校验和，供客户端自升级下载后校验。
+	// 空值表示 relay 不允许客户端自升级。旧 relay 不发、旧客户端忽略。
+	//
+	// DownloadURL 含 {os}/{arch} 占位时各平台产物不同、校验和也不同，此时用
+	// SHA256ByPlatform 按平台给出；只给这一条单值时，客户端仅在一个平台能校验通过
+	// （其余平台校验失败、不会安装），所以多平台发布要逐平台填。
+	SHA256 string `json:"sha256,omitempty"`
+	// SHA256ByPlatform 是「os/arch → 校验和」，覆盖 SHA256。存在时，本平台没有条目
+	// 就视为不允许自升级（不拿别的平台的校验和去验），避免装错产物。旧 relay 不发、
+	// 旧客户端忽略。
+	SHA256ByPlatform map[string]string `json:"sha256_by_platform,omitempty"`
+	// AutoUpdate 是 relay 声明「允许客户端自升级」的能力位。运维显式打开才下发，默认 false；
+	// 客户端本地还要单独开启 --self-update 才真正下载。旧 relay 不发、旧客户端忽略。
+	AutoUpdate bool `json:"auto_update,omitempty"`
 }
 
 // JoinRequest 协助端加入请求

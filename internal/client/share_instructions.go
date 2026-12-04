@@ -93,3 +93,13 @@ func updateLinks(node *directory.Node, info proto.UpdateInfo) (downloadURL, rele
 	}
 	return info.DownloadURL, info.ReleasePage
 }
+
+// selfUpdateInfo 是交给自升级执行器的公告：与提示路径同样，第三方节点下发的下载链接换成内置官方
+// 地址；但校验和**不能**沿用第三方节点的值——换了地址却用对方的校验和，等于允许对方产物通过校验。
+// 第三方节点下一律清空 SHA256 与 AutoUpdate，客户端只提示不自升级，直到连上官方节点或显式模式。
+func selfUpdateInfo(node *directory.Node, info proto.UpdateInfo) proto.UpdateInfo {
+	if node != nil && !node.Official {
+		return proto.UpdateInfo{} // 不含任何可执行信息：不下发版本、链接、校验和
+	}
+	return info
+}
