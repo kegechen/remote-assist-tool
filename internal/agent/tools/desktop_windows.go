@@ -31,6 +31,7 @@ var (
 	pSendInput                     = user32.NewProc("SendInput")
 	pMapVirtualKeyW                = user32.NewProc("MapVirtualKeyW")
 	pVkKeyScanW                    = user32.NewProc("VkKeyScanW")
+	pLockWorkStation               = user32.NewProc("LockWorkStation")
 
 	pCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
 	pSelectObject       = gdi32.NewProc("SelectObject")
@@ -366,11 +367,18 @@ var namedKeys = map[string]uint16{
 	"arrowleft": 0x25, "arrowup": 0x26, "arrowright": 0x27, "arrowdown": 0x28,
 	"printscreen": 0x2C, "insert": 0x2D, "delete": 0x2E,
 	"meta": 0x5B, "os": 0x5B, "contextmenu": 0x5D,
+	// 左右侧修饰键：软键盘/录制可能区分左右，SendInput 用独立 VK 才能落到正确一侧。
+	"scrolllock": 0x91,
+	"shiftleft":  0xA0, "shiftright": 0xA1, "controlleft": 0xA2, "controlright": 0xA3,
+	"altleft": 0xA4, "altright": 0xA5,
+	"metaleft": 0x5B, "metaright": 0x5C, "winleft": 0x5B, "winright": 0x5C,
+	"super": 0x5B, "superleft": 0x5B, "superright": 0x5C,
 }
 
 var extendedVK = map[uint16]bool{
 	0x21: true, 0x22: true, 0x23: true, 0x24: true, 0x25: true, 0x26: true, 0x27: true, 0x28: true,
-	0x2C: true, 0x2D: true, 0x2E: true, 0x5B: true, 0x5D: true,
+	0x2C: true, 0x2D: true, 0x2E: true, 0x5B: true, 0x5C: true, 0x5D: true,
+	0xA3: true, 0xA5: true, // 右 Ctrl / 右 Alt 是扩展键
 }
 
 func resolveVK(key string) (uint16, bool) {
@@ -504,6 +512,22 @@ func platformDesktopOps() *DesktopOps {
 				err = winText(s)
 			})
 			return err
+		},
+		SAS: func() error {
+			var err error
+			// 与键鼠注入共用一个 lane：避免 SAS 与正在进行的按键序列交错。
+			winInputLane.do(func() {
+				err = winSendSAS()
+			})
+			return err
+		},
+		Lock: func() error {
+			// user32!LockWorkStation 在用户会话内直接生效，不依赖组策略。
+			r, _, e := pLockWorkStation.Call()
+			if r == 0 {
+				return fmt.Errorf("LockWorkStation 失败: %w", e)
+			}
+			return nil
 		},
 	}
 }

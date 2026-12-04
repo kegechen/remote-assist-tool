@@ -434,6 +434,10 @@ func (b *x11Backend) key(name string, up bool) error {
 	if !found && sym >= 'A' && sym <= 'Z' { // 大写字母按键码（Shift 由调用方单独发）
 		kc, _, found = findKeycode(ks, per, b.minKC, sym+('a'-'A'), 0)
 	}
+	if !found && strings.EqualFold(name, "altright") {
+		// 不少发行版把右 Alt 映射成 AltGr（ISO_Level3_Shift）而不是 Alt_R。
+		kc, _, found = findKeycode(ks, per, b.minKC, 0xfe03, 0)
+	}
 	if !found {
 		return fmt.Errorf("当前键盘布局没有键 %q", name)
 	}
@@ -633,6 +637,10 @@ var x11NamedKeys = map[string]xproto.Keysym{
 	"arrowleft": 0xff51, "arrowup": 0xff52, "arrowright": 0xff53, "arrowdown": 0xff54,
 	"shift": 0xffe1, "control": 0xffe3, "alt": 0xffe9, "meta": 0xffeb, "os": 0xffeb, "capslock": 0xffe5,
 	"contextmenu": 0xff67, "pause": 0xff13, "printscreen": 0xff61, "space": 0x20, " ": 0x20,
+	"scrolllock": 0xff14,
+	"shiftleft":  0xffe1, "shiftright": 0xffe2, "controlleft": 0xffe3, "controlright": 0xffe4,
+	"altleft": 0xffe9, "altright": 0xffea, "metaleft": 0xffeb, "superleft": 0xffeb,
+	"metaright": 0xffec, "superright": 0xffec,
 }
 
 // keysymForKey 浏览器 KeyboardEvent.key → X keysym。

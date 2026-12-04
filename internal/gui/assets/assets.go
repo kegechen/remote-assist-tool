@@ -314,6 +314,41 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 .dk-pop .sep{height:1px;background:var(--line);margin:6px 0}
 .dk-pop .v.good{color:var(--ok)}.dk-pop .v.warn{color:var(--warn)}.dk-pop .v.bad{color:var(--err)}
 .dk-sw{display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--muted);user-select:none}
+
+/* 快捷键区：按钮 + 编辑入口。编辑面板内嵌在工具栏下方，样式复用主题变量。 */
+#deskKeys .dk-keys-edit{display:inline-flex;align-items:center;gap:5px}
+#deskKeys .dk-keys-empty{color:var(--dim);font-size:12px;padding:0 4px}
+.dk-keys-panel{position:fixed;z-index:85;left:50%;top:50%;transform:translate(-50%,-50%);width:min(780px,94vw);max-height:min(80vh,760px);overflow:auto;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--pop-solid);box-shadow:var(--shadow);font-size:12px;color:var(--text)}
+.dk-keys-panel[hidden]{display:none}
+.dk-keys-panel .hd{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;font-weight:600;color:var(--muted)}
+.dk-keys-panel .hd .x{border:0;background:transparent;color:var(--dim);font-size:16px;line-height:1;cursor:pointer;padding:2px 6px}
+.dk-keys-panel .hint{color:var(--dim);font-weight:400;margin-bottom:10px;line-height:1.6}
+.dk-kl{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.dk-kl .row{display:inline-flex;align-items:center;gap:4px;padding:3px 4px 3px 9px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--fill)}
+.dk-kl .row .nm{font-weight:600;font-family:var(--mono)}
+.dk-kl .row .lb{color:var(--dim);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dk-kl .row button{border:0;background:transparent;color:var(--dim);cursor:pointer;padding:1px 4px;font-size:12px;border-radius:6px}
+.dk-kl .row button:hover{background:var(--fill-hover);color:var(--text)}
+.dk-kl .row button.del:hover{color:var(--err)}
+.dk-kl .empty{color:var(--dim)}
+.dk-capture{display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:9px 12px;border:1px dashed var(--line-hi);border-radius:var(--r-md);background:var(--field);color:var(--text);cursor:pointer;user-select:none}
+.dk-capture.on{border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent)}
+.dk-capture .kbd{font-family:var(--mono);font-weight:600;padding:1px 7px;border:1px solid var(--line-hi);border-radius:5px;background:var(--fill)}
+.dk-capture .msg{margin-left:auto;color:var(--dim);font-size:11.5px}
+.dk-capture.on .msg{color:var(--accent)}
+/* 软键盘：全尺寸键盘排列，点击按键加入组合键 */
+.dk-kb{display:flex;flex-direction:column;gap:4px;padding:8px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--field);overflow-x:auto}
+/* 74 列网格（1 列 = 1/4 键位）：每行共用同一组列轨道，键与空隙都落在固定列边界上，
+   主键区右缘、导航区、方向键列才能逐行严格对齐；键间缝由键自身 2px 外边距拼出。 */
+.dk-kb .krow{display:grid;grid-template-columns:repeat(74,minmax(0,1fr))}
+.dk-kb .kcell{grid-column:span var(--t,4);min-width:0;display:inline-flex}
+.dk-kb .k{flex:1 1 auto;min-width:0;height:30px;margin:0 2px;padding:0 2px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:5px;background:var(--fill);color:var(--text);font-size:11.5px;font-family:var(--mono);cursor:pointer;white-space:nowrap;overflow:hidden;user-select:none}
+.dk-kb .k:hover{background:var(--fill-hover);border-color:var(--line-hi)}
+.dk-kb .k.mod.pressed{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent)}
+.dk-kb .k.taken{opacity:.72}
+.dk-keys-panel .ft{display:flex;align-items:center;gap:8px;margin-top:10px;justify-content:flex-end}
+.dk-keys-panel .ft .err{color:var(--err);margin-right:auto;min-height:1em}
+.dk-keys-panel .dk-btn{height:28px}
 #deskCtl{appearance:none;-webkit-appearance:none;position:relative;width:30px;height:17px;border-radius:9px;background:var(--fill-hover);border:1px solid var(--line);margin:0;cursor:pointer;transition:background .15s;flex:none}
 #deskCtl::after{content:"";position:absolute;left:2px;top:2px;width:11px;height:11px;border-radius:50%;background:var(--muted);transition:transform .15s,background .15s}
 #deskCtl:checked{background:var(--accent);border-color:transparent}
@@ -354,7 +389,7 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 .dk-ov button{display:none;align-items:center;gap:6px;height:32px;padding:0 16px;font-size:12px;font-weight:500;background:var(--fill);color:var(--text);border:1px solid var(--line);border-radius:var(--r-md)}
 .dk-ov button:hover{background:var(--fill-hover);filter:none}
 #desk-view[data-s=error] .dk-ov button{display:inline-flex}
-#deskToast{position:absolute;left:50%;top:16px;transform:translateX(-50%);max-width:80%;padding:7px 14px;border-radius:var(--r-md);background:var(--toast-bg);border:1px solid rgba(var(--err-rgb),.5);color:var(--err);font-size:12px;display:none;z-index:3;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+#deskToast{position:absolute;left:50%;top:16px;transform:translateX(-50%);max-width:80%;padding:7px 14px;border-radius:var(--r-md);background:var(--toast-bg);border:1px solid rgba(var(--err-rgb),.5);color:var(--err);font-size:12px;white-space:pre-line;display:none;z-index:3;box-shadow:0 8px 24px rgba(0,0,0,.4)}
 @keyframes dkSpin{to{transform:rotate(360deg)}}
 /* ===== 连接中提示（屏幕中央）+ 选项「?」气泡；全部走主题变量 ===== */
 .spin{display:inline-block;width:16px;height:16px;flex:none;border:2px solid var(--line-hi);border-top-color:var(--accent);border-radius:50%;animation:dkSpin .8s linear infinite;vertical-align:-3px}
@@ -437,7 +472,7 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
         <div id="term-box"><div id="pty-keys" role="toolbar" aria-label="终端快捷键"><button type="button" id="ptyK-ctrl-c" data-b="3" title="发送 Ctrl+C（中断）">Ctrl+C</button><button type="button" id="ptyK-ctrl-d" data-b="4" title="发送 Ctrl+D（EOF）">Ctrl+D</button><button type="button" id="ptyK-ctrl-z" data-b="26" title="发送 Ctrl+Z（挂起）">Ctrl+Z</button><button type="button" id="ptyK-esc" data-b="27" title="发送 Esc">Esc</button><button type="button" id="ptyK-tab" data-b="9" title="发送 Tab">Tab</button><span class="pk-msg" id="ptyKeyMsg" role="status" aria-live="polite"></span></div><div id="term-output"><div id="term-log"></div><div class="input-row"><span class="prompt" id="termPrompt">$</span><input id="termInput" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="命令输入"></div></div><div id="term-status"><span id="term-state" class="meta">未连接</span><button id="termStop" class="sec" type="button">中断 (Ctrl+C)</button><span class="spacer"></span><span class="meta" id="termNote"></span></div></div>
         <div id="search-box"><div class="sp"><label>正则:</label><input id="grepPattern" placeholder="TODO"><label>目录:</label><input id="grepRoot" placeholder="C:\\"><button class="sm" id="grepRun">搜索</button></div><div id="search-output"></div></div>
         <div id="proc-box"><div id="proc-bar"><input id="procQ" placeholder="搜索名称 / 命令行 / 用户 / PID" aria-label="搜索进程"><select id="procSize" aria-label="每页条数"><option value="20">每页 20</option><option value="50">每页 50</option><option value="100">每页 100</option></select><button class="sm" id="procRefresh" type="button">刷新</button><span class="meta" id="procMeta"></span></div><div id="proc-wrap"><table id="procTable"><colgroup id="procCols"></colgroup><thead id="procHead"></thead><tbody id="procBody"></tbody></table></div><div id="procPager"><button class="sm" id="procPrev" type="button">‹ 上一页</button><span class="meta" id="procPage"></span><button class="sm" id="procNext" type="button">下一页 ›</button></div></div>
-        <div id="desk-box"><div id="desk-bar"><div class="dk-grp dk-status-grp"><span class="dk-pill" id="deskPill" data-s="idle"><i class="dk-dot"></i><span id="deskPillTxt">未连接</span></span><button type="button" class="dk-sig" id="deskSig" data-s="idle" aria-haspopup="true" aria-expanded="false" aria-controls="deskInfo" title="信号与连接状态"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13v-2.6M5.9 13V8.4M9.3 13V5.6M12.7 13V2.8"/></svg><span id="deskClock">00:00:00</span></button><span id="deskWho" title="远端主机"></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">清晰度</span><select id="deskW" aria-label="清晰度" title="清晰度"><option value="0" selected>自动</option><option value="1280">流畅</option><option value="1920">高清</option><option value="2560">超清</option><option value="3840">原画</option></select><span class="dk-lbl">帧率</span><select id="deskFps" aria-label="帧率" title="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><span class="dk-stat dk-hide" id="deskStat" aria-live="off"></span></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskShot" title="截取当前画面并保存为 PNG">截屏</button><button class="dk-btn" id="deskRec" title="录屏（H.264/H.265 零重编码导出 MP4，JPEG 模式用 WebM）">录屏</button><button class="dk-btn" id="deskUpload" title="上传文件到远端桌面（也可直接把文件拖进画面）">传文件</button><input type="file" id="deskFileIn" multiple hidden><button class="dk-btn" id="deskFull" title="全屏（顶部悬停唤出工具栏，支持拦截系统键）"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label><button type="button" class="dk-btn dk-more-btn" id="deskMore" data-open="false" aria-expanded="false" aria-controls="deskMoreRow" title="展开更多工具"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6"/></svg><span id="deskMoreTxt">更多</span></button></div><div class="dk-grp dk-more" id="deskMoreRow"><span class="dk-lbl dk-hide" id="deskDispLbl">显示器</span><select id="deskDisp" class="dk-hide" aria-label="显示器"><option value="0">显示器 1（主）</option></select><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><span class="dk-sep"></span><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><button class="dk-btn" id="deskK-ctrl-c" title="发送 Ctrl+C（macOS 对端为 Cmd+C）">Ctrl+C</button><button class="dk-btn" id="deskK-ctrl-v" title="发送 Ctrl+V（macOS 对端为 Cmd+V）">Ctrl+V</button><button class="dk-btn" id="deskK-alt-tab" title="发送 Alt+Tab（macOS 对端为 Cmd+Tab）">Alt+Tab</button><button class="dk-btn" id="deskK-win" title="发送 Win 键（macOS 对端为 Cmd）">Win</button><button class="dk-btn" id="deskK-esc" title="发送 Esc">Esc</button><button class="dk-btn" id="deskK-lock" title="锁屏（Win/Super+L，macOS 为 Ctrl+Cmd+Q）">锁屏</button></div></div><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="deskInfo" class="dk-pop" role="dialog" aria-label="连接状态" hidden></div><div id="desk-view" data-s="idle"><canvas id="deskCv" width="640" height="360"></canvas><div id="deskKb" tabindex="0" role="application" aria-label="remote keyboard input"></div><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
+        <div id="desk-box"><div id="desk-bar"><div class="dk-grp dk-status-grp"><span class="dk-pill" id="deskPill" data-s="idle"><i class="dk-dot"></i><span id="deskPillTxt">未连接</span></span><button type="button" class="dk-sig" id="deskSig" data-s="idle" aria-haspopup="true" aria-expanded="false" aria-controls="deskInfo" title="信号与连接状态"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13v-2.6M5.9 13V8.4M9.3 13V5.6M12.7 13V2.8"/></svg><span id="deskClock">00:00:00</span></button><span id="deskWho" title="远端主机"></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">清晰度</span><select id="deskW" aria-label="清晰度" title="清晰度"><option value="0" selected>自动</option><option value="1280">流畅</option><option value="1920">高清</option><option value="2560">超清</option><option value="3840">原画</option></select><span class="dk-lbl">帧率</span><select id="deskFps" aria-label="帧率" title="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><span class="dk-stat dk-hide" id="deskStat" aria-live="off"></span></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskShot" title="截取当前画面并保存为 PNG">截屏</button><button class="dk-btn" id="deskRec" title="录屏（H.264/H.265 零重编码导出 MP4，JPEG 模式用 WebM）">录屏</button><button class="dk-btn" id="deskUpload" title="上传文件到远端桌面（也可直接把文件拖进画面）">传文件</button><input type="file" id="deskFileIn" multiple hidden><button class="dk-btn" id="deskFull" title="全屏（顶部悬停唤出工具栏，支持拦截系统键）"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label><button type="button" class="dk-btn dk-more-btn" id="deskMore" data-open="false" aria-expanded="false" aria-controls="deskMoreRow" title="展开更多工具"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6"/></svg><span id="deskMoreTxt">更多</span></button></div><div class="dk-grp dk-more" id="deskMoreRow"><span class="dk-lbl dk-hide" id="deskDispLbl">显示器</span><select id="deskDisp" class="dk-hide" aria-label="显示器"><option value="0">显示器 1（主）</option></select><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><span class="dk-sep"></span><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><span id="deskKeyBtns" class="dk-keys-edit" role="group" aria-label="快捷键按钮"></span><button type="button" class="dk-btn" id="deskKeysEdit" title="编辑快捷键：增删快捷键，或点软键盘挑选按键" aria-haspopup="dialog" aria-expanded="false" aria-controls="deskKeysPanel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5l8-8 2 2-8 8H2.5z"/><path d="M10 3.5l2 2"/></svg>编辑</button></div></div><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="deskInfo" class="dk-pop" role="dialog" aria-label="连接状态" hidden></div><div id="deskKeysPanel" class="dk-keys-panel" role="dialog" aria-label="编辑快捷键" hidden><div class="hd"><span>编辑快捷键</span><button type="button" class="x" id="deskKeysClose" aria-label="关闭">×</button></div><div class="hint">点「录制」后按下一个组合键，或直接在下方软键盘上点按键（可连续点单键，再点「添加」）。组合键必须至少含一个修饰键（Ctrl / Alt / Shift / Win，含右侧键），单键只允许 Esc、Tab、F1–F24 等系统键；Ctrl+Alt+Del 由系统安全桌面独占、普通注入伪造不了，因此不作为快捷键提供。配置保存在本机浏览器。</div><div class="dk-capture" id="deskKeyCapture" role="button" tabindex="0" aria-label="录制快捷键"><span class="kbd" id="deskKeyCaptureTxt">录制</span><span class="msg" id="deskKeyCaptureMsg">点此并按下组合键</span></div><div class="dk-kl" id="deskKeyList"></div><div class="dk-kb" id="deskKbSoft"></div><div class="ft"><span class="err" id="deskKeysErr"></span><button type="button" class="dk-btn" id="deskKeysClear">清空组合</button><button type="button" class="dk-btn" id="deskKeysAdd">添加</button><button type="button" class="dk-btn" id="deskKeysReset">恢复默认</button></div></div><div id="desk-view" data-s="idle"><canvas id="deskCv" width="640" height="360"></canvas><div id="deskKb" tabindex="0" role="application" aria-label="remote keyboard input"></div><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
         <div id="file-box"><div id="file-hdr"><span class="path" id="fpath"></span><span class="info" id="finfo"></span><button class="sm image-tool" id="fZoomOut" title="缩小" aria-label="缩小">−</button><button class="sm image-tool" id="fZoomFit" title="适合窗口">适配</button><button class="sm image-tool" id="fZoomIn" title="放大" aria-label="放大">+</button><button class="sm image-tool" id="fDownload" title="另存为" aria-label="另存为">⇩</button><button class="sm" id="fEdit" style="display:none">编辑</button><button class="sm" id="fSave" style="display:none">保存</button><button class="sm" id="fCancel" style="display:none">取消</button></div><div id="file-content"></div><div id="file-editor"><textarea id="fEditor"></textarea></div></div>
       </div>
     </div>
@@ -730,7 +765,7 @@ function resetRemoteState(){
   for(const k in treeCache)delete treeCache[k];
   remoteOS='';protoLegacy=false;
   $('#treePath').value='';
-  peerVersion='';helpVersion='';peerHost='';$('#upgrade-notice').style.display='none';$('#upgrade-notice').className='';
+  peerVersion='';helpVersion='';peerHost='';deskLockUnavailable=false;$('#upgrade-notice').style.display='none';$('#upgrade-notice').className='';
   // 进程页缓存一并作废：连到另一台机器后，旧列表/旧 self_pid 都是错的
   // procState 声明在本文件后段，首次 doConnect 前可能还没初始化，判空再动。
   if(window.procState){
@@ -801,6 +836,10 @@ function versionParts(s){
   const m=String(s||'').match(/(?:^|\s)v?(\d+)\.(\d+)\.(\d+)(?:-(\d+)-g[0-9a-f]+)?/i);
   return m?[Number(m[1]),Number(m[2]),Number(m[3]),Number(m[4]||0)]:null;
 }
+// 本次连接内一旦对端报 unknown event type "sas"（旧 share），就不再重复发送。
+// 刻意不按版本号预判：share 的版本号来自 git describe，新功能可能还没升 tag，
+// 按版本卡会把同一分支编出来的 share 也误禁，只在真实失败后禁用最准。
+
 function isVersionOlder(current,latest){
   const a=versionParts(current),b=versionParts(latest);if(!a||!b)return false;
   for(let i=0;i<a.length;i++){if(a[i]!==b[i])return a[i]<b[i]}
@@ -815,6 +854,8 @@ function peerHostIsWindows(h){
 }
 function setUpgradeInfo(meta){
   peerVersion=meta.peer_version||'';helpVersion=meta.help_version||'';peerHost=meta.peer_host||'';
+  // 对端系统影响快捷键显示（macOS 用 Cmd），连上后按新 peerHost 重渲染按钮。
+  if(typeof deskKeysRender==='function')deskKeysRender();
   const n=$('#upgrade-notice');n.className='';
   if(!isVersionOlder(peerVersion,helpVersion)){n.style.display='none';return}
   $('#upgrade-msg').textContent='远端 share '+peerVersion+'，当前 help '+helpVersion;
@@ -2028,7 +2069,7 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
 const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
   sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:''};
-function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false)}
+function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false);if(typeof deskKeysRender==='function')deskKeysRender()}
 $('#btnDesk').onclick=()=>openDesk();
 // 刷新/重连：有画面时保留最后一帧，只在胶囊提示「恢复中」；首帧到达后回到 live
 $('#deskGo').onclick=()=>{desk.loopId++;desk.running=false;deskStart()};
@@ -2047,15 +2088,16 @@ function deskState(st,msg){
   deskMsg(st==='live'?'':msg,st==='error');
 }
 // 有画面时的非致命错误（如输入下发失败）：用顶部短暂提示，不遮挡画面
-function deskToast(s){
+function deskToast(s,ms){
   const t=$('#deskToast');t.textContent=s;t.style.display='block';
-  clearTimeout(desk.toastTimer);desk.toastTimer=setTimeout(()=>{t.style.display='none'},4000);
+  clearTimeout(desk.toastTimer);desk.toastTimer=setTimeout(()=>{t.style.display='none'},ms||4000);
 }
 function deskErrText(e){
   const s=String(e||'');
   if(s.indexOf('desktop_disabled')>=0)return '对端未启用远程桌面：请让对端用 share --enable-desktop 重新启动';
   if(s.indexOf('desktop_unsupported')>=0)return '对端系统暂不支持远程桌面';
   if(s.indexOf('unknown_tool')>=0)return '对端版本过旧，没有远程桌面功能';
+  if(s.indexOf('sas_unsupported')>=0)return '对端不是 Windows，无法发送 Ctrl+Alt+Del';
   const dr=dropFromErr(s);if(dr)return dr;
   return s;
 }
@@ -2713,38 +2755,163 @@ function deskPush(ev){
   if(deskMoveTimer){clearTimeout(deskMoveTimer);deskMoveTimer=0}
   deskFlush();
 }
-// 快捷键按钮：浏览器抓不到的组合键（Ctrl+W、Alt+Tab、Win 等）直接下发，不经键盘捕获。
-// 整套 按下…抬起 放在同一次 input 调用里发出，修饰键不会因中途失败/断线而卡住。
-// 键名取 Windows/Linux/macOS 三端都认的 Control/Alt/Meta/Tab/Escape；macOS 对端把 Control/Alt 换成 Meta（Cmd）。
+// 对端是不是 macOS：只看 peer_host 末尾的系统字段（末字段是架构），与 peerHostIsWindows 同规则。
 function peerHostIsDarwin(h){
   const f=String(h||'').trim().split(/\s+/);if(f.length<2)return false;
   const sys=f.slice(0,-1),d=x=>String(x||'').toLowerCase()==='darwin';
   return d(sys[sys.length-1])||(sys.length>=2&&d(sys[sys.length-2]));
 }
-const DESK_COMBOS={'ctrl-c':['Control','c'],'ctrl-v':['Control','v'],'alt-tab':['Alt','Tab'],'win':['Meta'],'esc':['Escape'],'lock':['Meta','l']};
-function deskComboEvents(id,darwin){
-  if(id==='lock'&&darwin)return[{type:'key_down',key:'Control'},{type:'key_down',key:'Meta'},{type:'key_down',key:'q'},{type:'key_up',key:'q'},{type:'key_up',key:'Meta'},{type:'key_up',key:'Control'}];
-  const keys=(DESK_COMBOS[id]||[]).slice();
-  if(darwin&&keys.length>1&&(keys[0]==='Control'||keys[0]==='Alt'))keys[0]='Meta';
+// 快捷键：浏览器在捕获键盘时（全屏/焦点在画面）抓不到的几类组合键由按钮直接下发，
+// 整套 按下…抬起 放在同一次 input 调用里发出，修饰键不会因为中途失败/断线而卡住。
+// 键名取 Windows/Linux/macOS 三端后端都认的 Control/Alt/Meta/Shift/Tab/Escape 等；
+// macOS 对端把 Control/Alt 换成 Meta（Cmd），与浏览器上的习惯一致。
+const DESK_KEY_DEFAULTS=[
+  {id:'ctrl-c',label:'Ctrl+C',keys:['Control','c']},
+  {id:'ctrl-v',label:'Ctrl+V',keys:['Control','v']},
+  {id:'alt-tab',label:'Alt+Tab',keys:['Alt','Tab']},
+  {id:'win',label:'Win',keys:['Meta']},
+  {id:'esc',label:'Esc',keys:['Escape']},
+  {id:'lock',label:'锁屏',keys:['lock']}
+];
+const DESK_KEYS_STORE='ra-desk-keys';
+const DESK_KEY_MODS=['Control','Alt','Shift','Meta','ControlRight','AltRight','ShiftRight','MetaRight'];
+// 软键盘：一行一个物理键位，keys 为 data-key（下单键时直接追加到组合键），
+// label 为按钮显示名，w 为宽度档位。修饰键标 mod，点一下按下（再点抬起）。
+const DESK_SOFT_KB=[
+  [{k:'Escape',l:'Esc'},{gap:1},{k:'F1'},{k:'F2'},{k:'F3'},{k:'F4'},{gap:.5},{k:'F5'},{k:'F6'},{k:'F7'},{k:'F8'},{gap:.5},{k:'F9'},{k:'F10'},{k:'F11'},{k:'F12'},{gap:.5},{k:'PrintScreen',l:'PrtSc'},{k:'ScrollLock',l:'ScrLk'},{k:'Pause'}],
+  [{k:'\x60',l:'\x60'},{k:'1'},{k:'2'},{k:'3'},{k:'4'},{k:'5'},{k:'6'},{k:'7'},{k:'8'},{k:'9'},{k:'0'},{k:'-'},{k:'='},{k:'Backspace',l:'⌫',t:'Backspace',w:2},{gap:.5},{k:'Insert',l:'Ins'},{k:'Home'},{k:'PageUp',l:'PgUp'}],
+  [{k:'Tab',l:'Tab',w:1.5},{k:'q'},{k:'w'},{k:'e'},{k:'r'},{k:'t'},{k:'y'},{k:'u'},{k:'i'},{k:'o'},{k:'p'},{k:'['},{k:']'},{k:'\\',w:1.5},{gap:.5},{k:'Delete',l:'Del'},{k:'End'},{k:'PageDown',l:'PgDn'}],
+  [{k:'CapsLock',l:'Caps',w:1.75},{k:'a'},{k:'s'},{k:'d'},{k:'f'},{k:'g'},{k:'h'},{k:'j'},{k:'k'},{k:'l'},{k:';'},{k:"'"},{k:'Enter',l:'Enter',w:2.25},{gap:3.5}],
+  [{k:'Shift',l:'Shift',w:2.25,mod:1},{k:'z'},{k:'x'},{k:'c'},{k:'v'},{k:'b'},{k:'n'},{k:'m'},{k:','},{k:'.'},{k:'/'},{k:'Shift',l:'Shift',w:2.75,mod:1},{gap:.5},{gap:1},{k:'ArrowUp',l:'↑'},{gap:1}],
+  [{k:'Control',l:'Ctrl',w:1.25,mod:1},{k:'Meta',l:'Win',w:1.25,mod:1},{k:'Alt',l:'Alt',w:1.25,mod:1},{k:' ',l:'Space',w:6.25},{k:'AltRight',l:'Alt',t:'右 Alt（Right Alt）',w:1.25,mod:1},{k:'MetaRight',l:'Win',t:'右 Win（Right Win）',w:1.25,mod:1},{k:'ContextMenu',l:'Menu',w:1.25},{k:'ControlRight',l:'Ctrl',t:'右 Ctrl（Right Ctrl）',w:1.25,mod:1},{gap:.5},{k:'ArrowLeft',l:'←'},{k:'ArrowDown',l:'↓'},{k:'ArrowRight',l:'→'}]
+];
+const DESK_KEYS_FALLBACK=()=>DESK_KEY_DEFAULTS.map(d=>({id:d.id,label:d.label,keys:d.keys.slice()}));
+// 美化键名：Control→Ctrl、Meta→Win 等，用于按钮与列表面板显示。
+const DESK_KEY_NAMES={Control:'Ctrl',Alt:'Alt',Shift:'Shift',Meta:'Win',ControlRight:'R Ctrl',AltRight:'R Alt',ShiftRight:'R Shift',MetaRight:'R Win',ContextMenu:'Menu',Escape:'Esc',Backspace:'Backspace',Enter:'Enter',Tab:'Tab',CapsLock:'Caps',Delete:'Del',Insert:'Ins',PageUp:'PgUp',PageDown:'PgDn',PrintScreen:'PrtSc',ScrollLock:'ScrLk',Pause:'Pause',ArrowLeft:'←',ArrowUp:'↑',ArrowDown:'↓',ArrowRight:'→',' ':'Space'};
+function deskKeyName(k){return DESK_KEY_NAMES[k]||(k.length===1?k.toUpperCase():k)}
+function deskKeysLabel(keys){return keys.map(k=>k==='sas'?'Ctrl+Alt+Del':(k==='lock'?'锁屏':deskKeyName(k))).join('+')}
+// 组合键合法性：sas 单独成项；否则必须含至少一个修饰键，或为单系统键（Esc/Tab/F1-24/方向键等）。
+const DESK_FN_RE=/^F([1-9]|1[0-9]|2[0-4])$/;
+// 系统保留键：Ctrl+Alt+Del 由安全桌面独占，普通 SendInput 伪造不了，只能走后端 SAS，
+// 而 SAS 又要求 share 以服务方式运行 + 组策略放行，因此不作为快捷键提供。
+// Win 键不在其列：注入 VK_LWIN 能正常弹出开始菜单。
+const DESK_RESERVED={sas:'Ctrl+Alt+Del'};
+function deskReservedReason(keys){
+  for(const k of keys){
+    if(DESK_RESERVED[k])return '「'+DESK_RESERVED[k]+'」是系统保留键，不能添加为快捷键：'+
+      'Ctrl+Alt+Del 由系统安全桌面独占，普通注入伪造不了';
+  }
+  return '';
+}
+function deskKeysValid(keys){
+  if(!keys.length)return '组合键不能为空';
+  const reserved=deskReservedReason(keys);if(reserved)return reserved;
+  if(keys.includes('lock'))return keys.length===1?'':'锁屏必须单独作为一项';
+  const mods=keys.filter(k=>DESK_KEY_MODS.includes(k));
+  const plain=keys.filter(k=>!DESK_KEY_MODS.includes(k));
+  // 单按 Win 弹开始菜单是有效用法；其它修饰键不能单独成项。
+  if(!plain.length&&!(keys.length===1&&(keys[0]==='Meta'||keys[0]==='MetaRight')))return '组合键必须包含一个非修饰键';
+  if(new Set(keys).size!==keys.length)return '组合键里有重复按键';
+  if(mods.length)return '';
+  const k=keys[0];
+  if(k==='Escape'||k==='Tab'||DESK_FN_RE.test(k)||/^Arrow/.test(k)||['Insert','Delete','Home','End','PageUp','PageDown','PrintScreen','ScrollLock','Pause','Backspace','ContextMenu','Meta','MetaRight'].includes(k))return '';
+  return '组合键必须包含 Ctrl / Alt / Shift / Win，或使用 Esc、Tab、F1–F24 等系统键';
+}
+let deskKeySeq=0;
+function deskKeyNewId(){return 'k'+(++deskKeySeq).toString(36)+Date.now().toString(36)}
+function deskKeysLoad(){
+  try{
+    const v=JSON.parse(localStorage.getItem(DESK_KEYS_STORE)||'null');
+    if(Array.isArray(v)){
+      // 旧版本可能存过 SAS 项（已不支持，丢弃）、或用 Win+L 当锁屏（注入不生效，改成后端 lock）。
+      let changed=false;
+      const kept=v.filter(x=>x&&Array.isArray(x.keys)&&x.keys.length&&!deskReservedReason(x.keys))
+        .map(x=>{
+          let keys=x.keys.slice();
+          if(keys.length===2&&(keys[0]==='Meta'||keys[0]==='MetaRight')&&keys[1]==='l'){keys=['lock'];changed=true}
+          return{id:x.id||deskKeyNewId(),label:keys[0]==='lock'?'锁屏':(String(x.label||'')||deskKeysLabel(keys)),keys};
+        });
+      if(changed||kept.length!==v.length)setTimeout(()=>deskKeysSave(kept),0);
+      return kept;
+    }
+  }catch(e){}
+  return DESK_KEYS_FALLBACK();
+}
+function deskKeysSave(list){try{localStorage.setItem(DESK_KEYS_STORE,JSON.stringify(list))}catch(e){}}
+let deskKeyList=deskKeysLoad();
+// 对端不支持锁屏（如 Linux 无可用会话投递方式）时本次连接内禁用锁屏按钮。
+let deskLockUnavailable=false;
+// Ctrl+Alt+Del 走 sas.dll（SendSAS）：它根本不是一组按键，伪造 Ctrl/Alt/Delete 到不了
+// 安全桌面，所以后端单独收到一个 type=sas 事件。其余组合键展开成 按下…抬起。
+function deskComboEvents(id,darwin,keys){
+  const item=deskKeyList.find(x=>x.id===id)||{};
+  let src=(keys||item.keys||[]).slice();
+  if(src.includes('sas'))return[{type:'sas'}];
+  // 锁屏走系统接口（Windows LockWorkStation / macOS Ctrl+Cmd+Q）：Win+L 是安全序列，
+  // 用普通按键注入不会真的锁屏，所以手动存的 Win+L 也一律映射成 lock。
+  if(src.includes('lock')||(src.length===2&&(src[0]==='Meta'||src[0]==='MetaRight')&&src[1]==='l'))return[{type:'lock'}];
+  // macOS 对端把首个修饰键 Control/Alt 换成 Cmd，与浏览器上的习惯一致。
+  if(darwin&&src.length>1&&(src[0]==='Control'||src[0]==='ControlRight'||src[0]==='Alt'||src[0]==='AltRight'))src[0]='Meta';
   const ev=[];
-  keys.forEach(k=>ev.push({type:'key_down',key:k}));
-  keys.slice().reverse().forEach(k=>ev.push({type:'key_up',key:k}));
+  src.forEach(k=>ev.push({type:'key_down',key:k}));
+  src.slice().reverse().forEach(k=>ev.push({type:'key_up',key:k}));
   return ev;
 }
 async function deskCombo(id){
   if(!connected||!$('#deskCtl').checked){deskToast('未连接或已关闭“允许操控”，无法发送快捷键');return false}
-  const evs=deskComboEvents(id,peerHostIsDarwin(peerHost));
-  if(!evs.length)return false;
+  const item=deskKeyList.find(x=>x.id===id);
+  if(!item)return false;
+  const darwin=peerHostIsDarwin(peerHost);
   desk.lastInput=performance.now();
   try{
-    const r=await api('/api/call',{tool:'input',args:{display:+$('#deskDisp').value||0,events:evs}});
-    if(!r.ok){deskToast('快捷键发送失败：'+deskErrText(r.error));return false}
+    const r=await api('/api/call',{tool:'input',args:{display:+$('#deskDisp').value||0,events:deskComboEvents(id,darwin)}});
+    if(!r.ok){
+      if(/lock_unsupported/.test(String(r.error||''))){
+        deskLockUnavailable=true;deskKeysRender();
+        deskToast('对端系统不支持远程锁屏（Windows 走 LockWorkStation，macOS 用 Ctrl+Cmd+Q）',8000);return false;
+      }
+      deskToast('快捷键发送失败：'+deskErrText(r.error));return false;
+    }
     return true;
   }catch(e){deskToast('快捷键发送失败：'+e);return false}
 }
 function deskKeysSync(){
   const on=connected&&$('#deskCtl').checked;
-  Object.keys(DESK_COMBOS).forEach(id=>{$('#deskK-'+id).disabled=!on});
+  const host=$('#deskKeyBtns');
+  if(!host)return;
+  Array.from(host.children).forEach(b=>{b.disabled=!on||b.dataset.unavailable==='1'});
+}
+// 渲染快捷键按钮：配置一变就重建，按钮 id 只用于定位（不依赖固定值）。
+function deskKeysRender(){
+  const host=$('#deskKeyBtns');if(!host)return;
+  host.innerHTML='';
+  if(!deskKeyList.length){const e=document.createElement('span');e.className='dk-keys-empty';e.textContent='未设置快捷键';host.appendChild(e);deskKeysSync();return}
+  let needSave=false;
+  deskKeyList.forEach(item=>{
+    if(!item.id){item.id=deskKeyNewId();needSave=true}
+    const b=document.createElement('button');
+    b.type='button';b.className='dk-btn';b.dataset.keyId=item.id;
+    const darwin=peerHostIsDarwin(peerHost);
+    b.textContent=item.label;
+    const keys=item.keys;
+    let hint='';
+    let unavailable=false;
+    if(keys.includes('lock')){
+      hint=deskLockUnavailable?'（对端系统不支持远程锁屏）':'';
+      unavailable=deskLockUnavailable;
+    }else if(keys.includes('sas')){
+      // 旧配置遗留的 SAS 项：不再提供按钮，提示删除。
+      hint='（Ctrl+Alt+Del 已不再作为快捷键，请删除）';unavailable=true;
+    }else if(darwin&&keys.length>1&&(keys[0]==='Control'||keys[0]==='Alt')){
+      hint='（macOS 对端为 Cmd+'+deskKeysLabel(keys.slice(1))+'）';
+    }
+    b.title='发送 '+deskKeysLabel(keys)+hint;
+    if(unavailable)b.dataset.unavailable='1';
+    b.onclick=()=>{deskCombo(item.id).then(()=>{const k=$('#deskKb');if(k&&k.focus)k.focus()})};
+    host.appendChild(b);
+  });
+  if(needSave)deskKeysSave(deskKeyList);
+  deskKeysSync();
 }
 async function deskFlush(){
   if(desk.sending)return;desk.sending=true;
@@ -2888,7 +3055,137 @@ async function deskFlush(){
   const ctl=$('#deskCtl');
   const syncCtl=()=>{view.classList.toggle('ro',!ctl.checked);const h=$('#deskHint');if(h&&!ctl.checked)h.classList.remove('auto-hide');deskKeysSync()};
   ctl.addEventListener('change',syncCtl);syncCtl();
-  Object.keys(DESK_COMBOS).forEach(id=>{$('#deskK-'+id).onclick=()=>{deskCombo(id).then(()=>{const k=$('#deskKb');if(k&&k.focus)k.focus()})}});
+})();
+
+
+// 快捷键编辑面板：录制（按下组合键）+ 软键盘点选 + 增删，配置存本机 localStorage。
+(function(){
+  const panel=$('#deskKeysPanel'),openBtn=$('#deskKeysEdit'),closeBtn=$('#deskKeysClose');
+  if(!panel||!openBtn)return;
+  let open=false,recording=false,recKeys=[],pending=[];
+  const capEl=$('#deskKeyCapture'),capTxt=$('#deskKeyCaptureTxt'),capMsg=$('#deskKeyCaptureMsg'),
+    listEl=$('#deskKeyList'),kbEl=$('#deskKbSoft'),errEl=$('#deskKeysErr');
+  function setErr(s){if(errEl)errEl.textContent=s||''}
+  // 浏览器 KeyboardEvent → 后端认的键名，修饰键统一成 Control/Alt/Shift/Meta。
+  function toKeyList(e){
+    const c=e.code||'';
+    const special={ControlLeft:'Control',AltLeft:'Alt',ShiftLeft:'Shift',MetaLeft:'Meta',ControlRight:'ControlRight',AltRight:'AltRight',ShiftRight:'ShiftRight',MetaRight:'MetaRight'};
+    if(special[c])return special[c];
+    if(c.startsWith('Key')&&c.length===4)return c[3].toLowerCase();
+    if(c.startsWith('Digit')&&c.length===6)return c[5];
+    if(c.startsWith('Numpad')&&c.length===7&&c[6]>='0'&&c[6]<='9')return c[6];
+    if(c==='Space')return ' ';
+    return e.key||'';
+  }
+  function renderCapture(){
+    if(recording){capEl.classList.add('on');capTxt.textContent='录制中…';capMsg.textContent='按下组合键（Esc 取消录制）';return}
+    capEl.classList.remove('on');
+    capTxt.textContent=recKeys.length?deskKeysLabel(recKeys):'录制';
+    capMsg.textContent=recKeys.length?'点「添加」保存这张组合键':'点此并按下组合键';
+  }
+  function syncModButtons(){
+    if(!kbEl)return;
+    Array.from(kbEl.querySelectorAll('.mod')).forEach(b=>b.classList.toggle('pressed',pending.includes(b.dataset.key)));
+  }
+  function renderList(){
+    if(!listEl)return;
+    listEl.innerHTML='';
+    if(!deskKeyList.length){listEl.innerHTML='<span class="empty">还没有快捷键，用下面的软键盘或录制添加</span>';return}
+    deskKeyList.forEach(item=>{
+      const row=document.createElement('span');row.className='row';
+      const nm=document.createElement('span');nm.className='nm';nm.textContent=item.label;row.appendChild(nm);
+      const sub=deskKeysLabel(item.keys);
+      if(sub!==item.label){const lb=document.createElement('span');lb.className='lb';lb.textContent='('+sub+')';row.appendChild(lb)}
+      const del=document.createElement('button');del.type='button';del.className='del';del.title='删除';del.textContent='×';
+      del.onclick=()=>{deskKeyList=deskKeyList.filter(x=>x!==item);deskKeysSave(deskKeyList);deskKeysRender();renderList();setErr('')};
+      row.appendChild(del);
+      listEl.appendChild(row);
+    });
+  }
+  function renderKb(){
+    if(!kbEl)return;
+    kbEl.innerHTML='';
+    DESK_SOFT_KB.forEach(rowDef=>{
+      const row=document.createElement('div');row.className='krow';
+      rowDef.forEach(def=>{
+        const c=document.createElement('span');c.className='kcell';
+        c.style.setProperty('--t',String(Math.round((def.gap!=null?def.gap:(def.w||1))*4)));
+        if(!def.gap){
+          const b=document.createElement('button');b.type='button';b.className='k'+(def.mod?' mod':'');
+          b.dataset.key=def.k;b.textContent=def.l||def.k;
+          b.title=def.t||(def.k===' '?'Space':def.k);
+          b.onclick=()=>onSoftKey(def.k,!!def.mod);
+          c.appendChild(b);
+        }
+        row.appendChild(c);
+      });
+      kbEl.appendChild(row);
+    });
+  }
+  function onSoftKey(k,isMod){
+    if(DESK_RESERVED[k]){setErr(deskReservedReason([k]));return}
+    if(!isMod){
+      // 非修饰键：替换 pending 里的旧非修饰键，最多一个。
+      pending=pending.filter(x=>DESK_KEY_MODS.includes(x));
+      pending.push(k);
+    }else{
+      const at=pending.indexOf(k);
+      if(at>=0)pending.splice(at,1);else pending.push(k);
+    }
+    recKeys=pending.slice();
+    syncModButtons();renderCapture();setErr('');
+  }
+  function clearPending(){pending=[];recKeys=[];syncModButtons();renderCapture();setErr('')}
+  function toggleRecord(){recording=!recording;if(recording){pending=[];recKeys=[];syncModButtons()}renderCapture();if(recording)capEl.focus()}
+  function onRecordKey(e){
+    if(!recording)return;
+    e.preventDefault();e.stopPropagation();
+    if(e.key==='Escape'&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.shiftKey){recording=false;clearPending();return}
+    const k=toKeyList(e);
+    if(!k)return;
+    if(DESK_RESERVED[k]){setErr(deskReservedReason([k]));return}
+    if(!recKeys.includes(k))recKeys.push(k);
+    pending=recKeys.slice();
+    syncModButtons();
+    if(!DESK_KEY_MODS.includes(k))recording=false; // 按下最后那个非修饰键即完成录制
+    renderCapture();
+  }
+  function addCurrent(){
+    let keys=recKeys.slice();
+    if(keys.length===3&&keys.slice().sort().join(',')==='Alt,Control,Delete'){
+      setErr('「Ctrl+Alt+Del」是系统保留键，不能作为快捷键');return;
+    }
+    // Win+L 的意图就是锁屏：统一存成 lock，实际发送走系统锁屏接口。
+    if(keys.length===2&&(keys[0]==='Meta'||keys[0]==='MetaRight')&&keys[1]==='l')keys=['lock'];
+    const bad=deskKeysValid(keys);
+    if(bad){setErr(bad);return}
+    const label=deskKeysLabel(keys);
+    if(deskKeyList.some(x=>deskKeysLabel(x.keys)===label)){setErr('这个组合键已经存在');return}
+    deskKeyList=deskKeyList.concat([{id:deskKeyNewId(),label,keys}]);
+    deskKeysSave(deskKeyList);deskKeysRender();renderList();clearPending();
+  }
+  const addBtn=$('#deskKeysAdd'),clearBtn=$('#deskKeysClear'),resetBtn=$('#deskKeysReset');
+  if(addBtn)addBtn.onclick=addCurrent;
+  if(clearBtn)clearBtn.onclick=clearPending;
+  if(resetBtn)resetBtn.onclick=()=>{deskKeyList=DESK_KEYS_FALLBACK();deskKeysSave(deskKeyList);deskKeysRender();renderList();clearPending()};
+  if(closeBtn)closeBtn.onclick=()=>close();
+  capEl.addEventListener('click',toggleRecord);
+  capEl.addEventListener('keydown',e=>{
+    if(recording){onRecordKey(e);return}
+    if(e.key==='Enter'||e.key===' '){e.preventDefault();toggleRecord()}
+  });
+  document.addEventListener('keydown',e=>{if(recording)onRecordKey(e)},true);
+  function openPanel(){
+    open=true;panel.hidden=false;openBtn.setAttribute('aria-expanded','true');
+    renderList();renderKb();renderCapture();setErr('');
+  }
+  function close(){open=false;recording=false;panel.hidden=true;openBtn.setAttribute('aria-expanded','false');clearPending()}
+  openBtn.onclick=e=>{e.stopPropagation();open?close():openPanel()};
+  panel.addEventListener('click',e=>e.stopPropagation());
+  document.addEventListener('click',()=>{if(open&&!recording)close()});
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&open&&!recording)close()});
+  document.addEventListener('fullscreenchange',()=>{if(open)close()});
+  deskKeysRender();
 })();
 
 // 工具栏：第二排默认收起，信号胶囊显示连接时长与链路状态，点击展开连接详情
