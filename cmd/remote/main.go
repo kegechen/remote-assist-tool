@@ -601,7 +601,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "Commands:\n")
 	fmt.Fprintf(os.Stderr, "  share     - Share your SSH access with someone\n")
 	fmt.Fprintf(os.Stderr, "  help      - Help someone using their assist code\n")
-	fmt.Fprintf(os.Stderr, "  service   - Manage Windows LocalSystem background service (lock screen & UAC)\n")
+	fmt.Fprintf(os.Stderr, "  service   - Manage background service (Windows LocalSystem SCM / Linux systemd)\n")
 	fmt.Fprintf(os.Stderr, "  --version - Show version information\n")
 	fmt.Fprintf(os.Stderr, "\nUse '%s <command> -h' for more info about a command\n", os.Args[0])
 	fmt.Fprintf(os.Stderr, "\n")
