@@ -17,6 +17,9 @@ type dispatchClient struct {
 	got    chan map[string]any
 	// blockUntilCtx：不主动回调，只在 ctx 收尸时回一次（等价远端迟迟不回）。
 	blockUntilCtx bool
+	// reply/delay：模拟远端在 delay 后回一个明确结果。
+	reply string
+	delay time.Duration
 }
 
 func (d *dispatchClient) CallTool(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
@@ -32,7 +35,16 @@ func (d *dispatchClient) DispatchTool(ctx context.Context, _ string, args map[st
 		d.got <- args
 	}
 	d.onDone <- onDone
-	if d.blockUntilCtx {
+	switch {
+	case d.reply != "":
+		go func() {
+			select {
+			case <-time.After(d.delay):
+				onDone(errorsNew(d.reply))
+			case <-ctx.Done():
+			}
+		}()
+	case d.blockUntilCtx:
 		go func() {
 			<-ctx.Done()
 			onDone(ctx.Err())
@@ -84,12 +96,15 @@ func TestDesktopInputSlowPeerIsNotAnError(t *testing.T) {
 
 // 被控端确实拒绝（比如没开 --enable-desktop）：这是确定的失败，必须报出来。
 func TestDesktopInputRealFailureIsReported(t *testing.T) {
-	dc := &dispatchClient{onDone: make(chan func(error), 4)}
+	old := inputResultWait
+	inputResultWait = 2 * time.Second // 不靠 300ms 内的调度碰运气
+	defer func() { inputResultWait = old }()
+	oldW := desktopInputWait
+	desktopInputWait = 3 * time.Second
+	defer func() { desktopInputWait = oldW }()
+
+	dc := &dispatchClient{onDone: make(chan func(error), 4), reply: "desktop_disabled: remote desktop not enabled"}
 	s := newInputTestServer(dc)
-	go func() {
-		fn := <-dc.onDone
-		fn(errorsNew("desktop_disabled: remote desktop not enabled"))
-	}()
 
 	code, out := postInput(t, s, `{"display":0,"events":[{"type":"key_down","key":"a"}]}`)
 	if code != http.StatusOK || out["ok"] != false {
@@ -98,34 +113,80 @@ func TestDesktopInputRealFailureIsReported(t *testing.T) {
 	if msg, _ := out["error"].(string); !strings.Contains(msg, "desktop_disabled") {
 		t.Fatalf("应带回原始错误，实际 %v", out)
 	}
+	// 结果正常到达的路径也要把在途槽位还掉（由收尸协程统一归还，sync.Once 防双还）。
+	if !waitFor(func() bool { return len(s.inputSem) == 0 }, time.Second) {
+		t.Fatalf("结果到达后应归还槽位，实际仍占用 %d", len(s.inputSem))
+	}
 }
 
-// 上一批被明确拒绝时，本批照发但把原因补报一次：既不能吞掉正在输入的字，
-// 也不能让「没开远程桌面」这种问题无声无息。
-func TestDesktopInputPreviousFailureCarriedForward(t *testing.T) {
-	dc := &dispatchClient{onDone: make(chan func(error), 8), got: make(chan map[string]any, 4)}
+// 迟到的明确拒绝（超过 inputResultWait 才回来）不能贴成下一批的失败：
+// 那一批是另一个操作，贴过去会让前端清掉正在输入的按键。只作提示。
+func TestDesktopInputLateFailureIsNoticeOnly(t *testing.T) {
+	old := inputResultWait
+	inputResultWait = 30 * time.Millisecond
+	defer func() { inputResultWait = old }()
+	oldW := desktopInputWait
+	desktopInputWait = 3 * time.Second
+	defer func() { desktopInputWait = oldW }()
+
+	dc := &dispatchClient{onDone: make(chan func(error), 8), reply: "desktop_disabled: late", delay: 150 * time.Millisecond, got: make(chan map[string]any, 4)}
 	s := newInputTestServer(dc)
 
-	// 远端对每一批都立即拒绝（未开 --enable-desktop 就是这样）。
-	go func() {
-		for fn := range dc.onDone {
-			fn(errorsNew("desktop_disabled: remote desktop not enabled"))
+	// 第一批：结果在本批返回之后才到。
+	if _, out := postInput(t, s, `{"display":0,"events":[{"type":"key_down","key":"a"}]}`); out["ok"] != true {
+		t.Fatalf("迟到结果不应判第一批失败: %v", out)
+	}
+	// 等迟到结果写入提示。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.inputErrMu.Lock()
+		has := s.inputNotice != ""
+		s.inputErrMu.Unlock()
+		if has {
+			break
 		}
-	}()
-	// 补报走的是「上一批」记录，与是否被收尸无关：直接放一条进去。
-	s.setInputErr("desktop_disabled: remote desktop not enabled")
+		time.Sleep(10 * time.Millisecond)
+	}
 
+	// 第二批：不得被判失败（否则前端会清队列丢字），但可以带提示。
 	code, out := postInput(t, s, `{"display":0,"events":[{"type":"key_down","key":"b"}]}`)
-	if code != http.StatusOK || out["ok"] != false {
-		t.Fatalf("上一批的拒绝应在下一批补报: %d %v", code, out)
+	if code != http.StatusOK || out["ok"] != true {
+		t.Fatalf("迟到的拒绝不得贴成下一批的失败: %d %v", code, out)
 	}
-	if msg, _ := out["error"].(string); !strings.Contains(msg, "desktop_disabled") {
-		t.Fatalf("补报的应是上一批原因，实际 %v", out)
+	if _, bad := out["error"]; bad {
+		t.Fatalf("迟到的拒绝不应以 error 形式出现: %v", out)
 	}
-	select {
-	case <-dc.got:
-	default:
-		t.Fatal("带补报的本批也必须照常写进隧道")
+	if msg, _ := out["notice"].(string); !strings.Contains(msg, "desktop_disabled") {
+		t.Fatalf("迟到的拒绝应以 notice 提示一次，实际 %v", out)
+	}
+	// 取走即清，第三批不再重复弹。
+	if _, out := postInput(t, s, `{"display":0,"events":[{"type":"key_down","key":"c"}]}`); out["notice"] != nil {
+		t.Fatalf("提示只报一次: %v", out)
+	}
+}
+
+// 连接级失败（没连、隧道断、MCP 子进程退出）必须让用户看到，不能静默吞成「结果未知」。
+func TestDesktopInputConnLostIsWarned(t *testing.T) {
+	for _, msg := range []string{"not_connected: 隧道已断开", "tunnel_lost: 隧道已断开", "mcp process exited", "context canceled"} {
+		if desktopInputUnknown(errorsNew(msg)) {
+			t.Errorf("%q 是连接级失败，不该算「结果未知」", msg)
+		}
+		if !desktopInputConnLost(errorsNew(msg)) {
+			t.Errorf("%q 应识别为连接级失败", msg)
+		}
+	}
+	if !desktopInputConnLost(context.Canceled) {
+		t.Error("context.Canceled 应识别为连接级失败")
+	}
+	old := inputResultWait
+	inputResultWait = 2 * time.Second
+	defer func() { inputResultWait = old }()
+
+	dc := &dispatchClient{onDone: make(chan func(error), 4), reply: "not_connected: 隧道已断开"}
+	s := newInputTestServer(dc)
+	code, out := postInput(t, s, `{"display":0,"events":[{"type":"key_down","key":"a"}]}`)
+	if code != http.StatusOK || out["ok"] != false || out["conn_lost"] != true {
+		t.Fatalf("连接级失败应报失败并带 conn_lost: %d %v", code, out)
 	}
 }
 
@@ -151,27 +212,34 @@ func TestDesktopInputUnknownNotCarriedForward(t *testing.T) {
 	}
 }
 
-// 结果未知后槽位要按时还回去：每批都等满 15 秒才释放，6 个槽位很快耗尽，
-// 连打字都会被当成积压丢掉。
-func TestDesktopInputTimeoutReleasesSlot(t *testing.T) {
+// 本地等不到结果就返回了，但请求还在隧道里：这段「在途」不能被提前归还，
+// 否则 6 批上限形同虚设（慢链路上正是最需要它的时候）。收尸（15s）才归还。
+func TestDesktopInputSlotHeldWhileInFlight(t *testing.T) {
 	old := inputResultWait
 	inputResultWait = 20 * time.Millisecond
 	defer func() { inputResultWait = old }()
 	oldW := desktopInputWait
-	desktopInputWait = 80 * time.Millisecond
+	// 收尸窗口放得足够长（2s），断言就不会被 CI 卡顿抢在收尸之后跑而误报。
+	desktopInputWait = 2 * time.Second
 	defer func() { desktopInputWait = oldW }()
 
-	dc := &dispatchClient{onDone: make(chan func(error), 4)}
+	dc := &dispatchClient{onDone: make(chan func(error), 4), blockUntilCtx: true}
 	s := newInputTestServer(dc)
-	// 远端迟迟不回，只有 ctx 收尸时会来一次带 deadline 的回调。
 
 	if code, out := postInput(t, s, `{"display":0,"events":[{"type":"key_down","key":"a"}]}`); code != http.StatusOK || out["ok"] != true {
 		t.Fatalf("结果未知应返回 ok: %d %v", code, out)
 	}
-	// 取消后真实 MCPClient 的回调会再来一次；槽位必须仍只归还一次，不能把信号量还穿。
-	time.Sleep(120 * time.Millisecond)
+	// 返回后的一小段时间内槽位必须一直被占着（请求仍在隧道里）。
+	if !waitFor(func() bool { return len(s.inputSem) == 1 }, 300*time.Millisecond) {
+		t.Fatalf("请求仍在隧道里时应继续占用槽位，实际 %d", len(s.inputSem))
+	}
+	if !waitFor(func() bool { return len(s.inputSem) == 0 }, 5*time.Second) {
+		t.Fatalf("收尸后应释放在途槽位，实际仍占用 %d 个", len(s.inputSem))
+	}
+	// 收尸 + 回调都来过之后，槽位不能被还穿。
+	time.Sleep(50 * time.Millisecond)
 	if n := len(s.inputSem); n != 0 {
-		t.Fatalf("收尸后应释放在途槽位且只还一次，实际仍占用 %d 个", n)
+		t.Fatalf("槽位只能归还一次，实际被还穿到 %d", n)
 	}
 }
 
@@ -180,8 +248,11 @@ func TestDesktopInputKeyBatchDeliveredWhenBacklogged(t *testing.T) {
 	old := inputResultWait
 	inputResultWait = 20 * time.Millisecond
 	defer func() { inputResultWait = old }()
+	oldW := desktopInputWait
+	desktopInputWait = 300 * time.Millisecond
+	defer func() { desktopInputWait = oldW }()
 
-	dc := &dispatchClient{onDone: make(chan func(error), 4), got: make(chan map[string]any, 1)}
+	dc := &dispatchClient{onDone: make(chan func(error), 4), got: make(chan map[string]any, 1), blockUntilCtx: true}
 	s := newInputTestServer(dc)
 	for i := 0; i < cap(s.inputSem); i++ {
 		s.inputSem <- struct{}{}
@@ -214,6 +285,18 @@ func TestDesktopInputKeyBatchDeliveredWhenBacklogged(t *testing.T) {
 	}
 }
 
+// waitFor 轮询等待条件成立，避免用固定 sleep 赌调度（CI 慢机上会 flaky）。
+func waitFor(cond func() bool, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return cond()
+}
+
 // 请求根本没写进隧道（子进程已退出等）：这是确定失败，且槽位也要还回来。
 func TestDesktopInputWriteFailureReleasesSlot(t *testing.T) {
 	dc := &dispatchClient{onDone: make(chan func(error), 4)}
@@ -232,6 +315,46 @@ type writeFailClient struct{}
 
 func (writeFailClient) DispatchTool(context.Context, string, map[string]any, func(error)) error {
 	return errorsNew("write to mcp: broken pipe")
+}
+
+// 本批被明确拒绝时，刚取走的迟到提示也要一起带回：取走即清的语义不能让它凭空消失。
+func TestDesktopInputFailureStillCarriesNotice(t *testing.T) {
+	old := inputResultWait
+	inputResultWait = 2 * time.Second
+	defer func() { inputResultWait = old }()
+
+	dc := &dispatchClient{onDone: make(chan func(error), 4), reply: "desktop_disabled: now"}
+	s := newInputTestServer(dc)
+	s.setInputNotice("tunnel_lost: earlier")
+	_, out := postInput(t, s, `{"display":0,"events":[{"type":"key_down","key":"a"}]}`)
+	if out["ok"] != false {
+		t.Fatalf("本批被明确拒绝应按失败返回: %v", out)
+	}
+	if msg, _ := out["notice"].(string); !strings.Contains(msg, "tunnel_lost") {
+		t.Fatalf("本批失败时也应带回迟到提示，实际 %v", out)
+	}
+}
+
+// 纯 move 批次被丢弃时，刚取走的迟到提示不能跟着一起丢：那是另一个操作的结果。
+func TestDesktopInputDroppedBatchStillCarriesNotice(t *testing.T) {
+	dc := &dispatchClient{onDone: make(chan func(error), 4), reply: "desktop_disabled: late"}
+	s := newInputTestServer(dc)
+	s.setInputNotice("desktop_disabled: late")
+	for i := 0; i < cap(s.inputSem); i++ {
+		s.inputSem <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < cap(s.inputSem); i++ {
+			<-s.inputSem
+		}
+	}()
+	_, out := postInput(t, s, `{"display":0,"events":[{"type":"move","x":0.1,"y":0.1}]}`)
+	if out["dropped"] != true {
+		t.Fatalf("积压时纯 move 应被丢弃: %v", out)
+	}
+	if msg, _ := out["notice"].(string); !strings.Contains(msg, "desktop_disabled") {
+		t.Fatalf("被丢弃的批次也应带回迟到提示，实际 %v", out)
+	}
 }
 
 // 纯 move 批次积压满了就直接丢，不排队——鼠标拖动的中间位置丢掉没有副作用。
@@ -259,12 +382,10 @@ func TestDesktopInputMoveBatchDroppedWhenBacklogged(t *testing.T) {
 }
 
 func TestDesktopInputUnknownClassify(t *testing.T) {
+	// 只有「这一批结果未知」算未知；连接级失败必须让用户看到（见 ConnLost 用例）。
 	unknown := []string{
 		"context deadline exceeded",
-		"tunnel_lost: no response within deadline",
 		"deadline_exceeded: tool input: deadline_exceeded",
-		"mcp process exited",
-		"not_connected: 隧道已断开",
 	}
 	for _, m := range unknown {
 		if !desktopInputUnknown(errorsNew(m)) {

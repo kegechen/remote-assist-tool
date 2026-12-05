@@ -34,6 +34,7 @@ globalThis.__desk = typeof desk !== 'undefined' ? desk : null;
 globalThis.__deskErrText = typeof deskErrText !== 'undefined' ? deskErrText : null;
 globalThis.__deskInputUnknown = typeof deskInputUnknown !== 'undefined' ? deskInputUnknown : null;
 globalThis.__deskFlush = typeof deskFlush !== 'undefined' ? deskFlush : null;
+globalThis.__deskLevelNext = typeof deskLevelNext !== 'undefined' ? deskLevelNext : null;
 globalThis.__setPeer = function (h) { peerHost = h; connected = true; };
 `)
 
@@ -73,53 +74,130 @@ let fail = 0;
 const need = (cond, msg) => { if (!cond) { say('FAIL: ' + msg); fail = 1; } };
 globalThis.__setPeer('alice@workstation Windows 11 amd64');
 
-// 1) 分类：超时 / 隧道断开是「结果未知」，对端明确拒绝不是。
-for (const s of ['context deadline exceeded', 'tunnel_lost: no response within deadline', 'deadline_exceeded: tool input', 'mcp process exited', 'not_connected: 隧道已断开']) {
-  need(globalThis.__deskInputUnknown(s) === true, '结果未知应识别: ' + s);
+// 1) 分类：只有超时算「结果未知」；连接级失败必须明确提示，对端明确拒绝也不是。
+for (const s of ['context deadline exceeded', 'deadline_exceeded: tool input', 'TypeError: Failed to fetch', 'AbortError: The user aborted a request.']) {
+  need(globalThis.__deskInputUnknown(s) === true, '超时/本机请求失败应识别为结果未知: ' + s);
 }
-for (const s of ['desktop_disabled: 未开启', 'invalid args: events[0] (move) failed after 0 applied']) {
-  need(globalThis.__deskInputUnknown(s) === false, '确定失败不应识别为结果未知: ' + s);
+for (const s of ['tunnel_lost: no response within deadline', 'mcp process exited', 'not_connected: 隧道已断开', 'context canceled', 'desktop_disabled: 未开启', 'invalid args: events[0] (move) failed after 0 applied']) {
+  need(globalThis.__deskInputUnknown(s) === false, '不应识别为结果未知: ' + s);
 }
 
 // 2) 文案：不得把英文 context deadline exceeded 原样甩给用户。
 const t1 = globalThis.__deskErrText('context deadline exceeded');
 need(t1.indexOf('准时') < 0 && t1.indexOf('响应较慢') >= 0, '超时应给中文提示，实际: ' + t1);
 need(globalThis.__deskErrText('desktop_disabled: x').indexOf('enable-desktop') >= 0, '未启用桌面提示被破坏');
+const t2 = globalThis.__deskErrText('tunnel_lost: 隧道已断开');
+need(t2.indexOf('tunnel_lost') < 0 && t2.indexOf('连接已断开') >= 0, '连接级失败应给中文提示，实际: ' + t2);
+
+// 2b) 推流档位：连续两窗同向才调；极慢一步降到 2；恢复要两窗达标才升回一档。
+const LN = globalThis.__deskLevelNext;
+const step = (lv, fps, down, up) => LN(lv, fps, 30, down, up);
+let r = step(0, 10, 0, 0);
+need(r.level === 0 && r.downStreak === 1, '单窗偏慢不应立即降档: ' + JSON.stringify(r));
+r = step(0, 10, r.downStreak, r.upStreak);
+need(r.level === 1, '连续两窗偏慢应降一档: ' + JSON.stringify(r));
+r = step(0, 3, 0, 0);
+r = step(0, 3, r.downStreak, r.upStreak);
+need(r.level === 2, '极慢（低于目标三成）应一步降到最低档: ' + JSON.stringify(r));
+r = step(2, 28, 0, 0);
+need(r.level === 2 && r.upStreak === 1, '单窗达标不应立即升档: ' + JSON.stringify(r));
+r = step(2, 28, r.downStreak, r.upStreak);
+need(r.level === 1, '连续两窗达标应从很慢档升回一档: ' + JSON.stringify(r));
+r = step(1, 28, 0, 0);
+r = step(1, 28, r.downStreak, r.upStreak);
+need(r.level === 0, '一档连续两窗达标应升回好档: ' + JSON.stringify(r));
+r = step(0, 5, 0, 0);
+r = step(0, 5, r.downStreak, r.upStreak);
+need(r.level === 2, '从好档遇极慢应一次降到 2: ' + JSON.stringify(r));
+r = step(2, 5, 0, 0);
+r = step(2, 5, r.downStreak, r.upStreak);
+need(r.level === 2, '已是最低档不会再降: ' + JSON.stringify(r));
+
+const desk = globalThis.__desk;
+const resetToast = () => { q('#deskToast').style.display = 'none'; q('#deskToast').textContent = ''; };
+const toastShown = () => q('#deskToast').style.display === 'block';
 
 // 3) deskFlush：结果未知时不清空排队按键。
-const calls = [];
+let calls = [];
 globalThis.fetch = async (p, opts) => {
   let body = {};
   try { body = JSON.parse(opts.body); } catch {}
   if (p === '/api/desktop/input') { calls.push(body); return { ok: true, json: async () => ({ ok: false, error: 'context deadline exceeded' }) }; }
   return { ok: true, json: async () => ({ ok: true }) };
 };
-const desk = globalThis.__desk;
+resetToast();
 desk.queue.length = 0;
 desk.queue.push({ type: 'move', x: 0.1, y: 0.1 }, { type: 'key_down', key: 'b' }, { type: 'key_up', key: 'b' }, { type: 'key_down', key: 'c' }, { type: 'key_up', key: 'c' });
 await globalThis.__deskFlush();
 const sent = calls.length ? calls[0].events : [];
 const keyDowns = sent.filter(e => e.type === 'key_down').length;
 need(keyDowns === 2, '结果未知不得丢掉排队中的按键，首批应含 2 个 key_down，实际: ' + keyDowns + ' / ' + JSON.stringify(sent));
-// 首批里没拿到确认的按键，要补一个抬起，避免远端卡键（b、c 各一个）；
-// 抬起必须排在队首、先于之后新按下的键，否则迟到的 up 会把用户新按的键放掉。
+// 批内已成对的 b、c 不要再补抬起（多余的 up 在修饰键/拖拽场景会误放），队列里只该有挪到队首的那批。
+need(desk.queue.length === 0, '批内已配对完毕时不应补抬起，实际队列: ' + JSON.stringify(desk.queue));
+
+// 3b) 只补「按下了却没能抬起」的键，且排在之后新按下的键之前。
+calls = [];
+desk.queue.length = 0;
+desk.queue.push({ type: 'key_down', key: 'a' }, { type: 'key_down', key: 'Shift' });
+await globalThis.__deskFlush();
 const ups = desk.queue.filter(e => e.type === 'key_up').map(e => e.key);
-need(ups.length >= 2 && desk.queue[0].type === 'key_up', '结果未知时应把抬起插在队首，实际队列: ' + JSON.stringify(desk.queue));
+need(ups.length === 2 && desk.queue.length === 2, '应只给仍按住的 a/Shift 补抬起，实际队列: ' + JSON.stringify(desk.queue));
 desk.queue.push({ type: 'key_down', key: 'd' });
 await globalThis.__deskFlush();
 const second = calls.length > 1 ? calls[1].events : [];
 need(second.findIndex(e => e.type === 'key_down' && e.key === 'd') > second.findIndex(e => e.type === 'key_up'), '新按键必须排在补的抬起之后');
-need(q('#deskToast').style.display !== 'block', '结果未知不应弹错误 toast');
+need(!toastShown(), '结果未知不应弹错误 toast');
 
-// 4) 确定失败：仍要弹提示并清掉未发的按键（与旧行为一致）。
+// 4) 确定失败：弹提示并清掉未发的按键（已发批次不在队列里，无需保留）。
 globalThis.fetch = async (p, opts) => {
   if (p === '/api/desktop/input') return { ok: true, json: async () => ({ ok: false, error: 'desktop_disabled: 未开启' }) };
   return { ok: true, json: async () => ({ ok: true }) };
 };
+resetToast();
 desk.queue.length = 0;
-desk.queue.push({ type: 'key_down', key: 'x' }, { type: 'key_up', key: 'x' });
+desk.queue.push({ type: 'key_down', key: 'x' }, { type: 'key_up', key: 'x' }, { type: 'key_down', key: 'y' });
 await globalThis.__deskFlush();
-need(q('#deskToast').style.display === 'block', '确定失败应弹提示');
+need(toastShown() && q('#deskToast').textContent.indexOf('enable-desktop') >= 0, '确定失败应弹中文提示');
+need(desk.queue.length === 0, '确定失败应停发并清掉未发的按键，实际: ' + JSON.stringify(desk.queue));
+
+// 5) ok 响应里的 notice：只提示，不影响继续发送后续批次。
+let n = 0;
+globalThis.fetch = async (p, opts) => {
+  n++;
+  if (p === '/api/desktop/input') return { ok: true, json: async () => (n === 1 ? { ok: true, notice: 'desktop_disabled: late' } : { ok: true }) };
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+resetToast();
+desk.queue.length = 0;
+for (let i = 0; i < 150; i++) desk.queue.push(i % 2 ? { type: 'key_up', key: 'm' } : { type: 'key_down', key: 'm' });
+await globalThis.__deskFlush();
+need(toastShown(), 'notice 应弹提示');
+need(n === 2, 'notice 不影响继续发送后续批次，实际发送 ' + n + ' 批');
+need(desk.queue.length === 0, 'notice 不应改动队列，实际: ' + JSON.stringify(desk.queue));
+
+// 6) 连接级失败（ok:false + conn_lost）：提示中文并停发，未发按键不再发。
+globalThis.fetch = async (p, opts) => {
+  if (p === '/api/desktop/input') return { ok: true, json: async () => ({ ok: false, error: 'not_connected: 隧道已断开', conn_lost: true }) };
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+resetToast();
+desk.queue.length = 0;
+desk.queue.push({ type: 'key_down', key: 'z' }, { type: 'key_up', key: 'z' }, { type: 'key_down', key: 'w' });
+await globalThis.__deskFlush();
+need(toastShown() && q('#deskToast').textContent.indexOf('连接已断开') >= 0, 'conn_lost 应弹连接已断开提示');
+need(desk.queue.length === 0, '连接已断时应停发后续按键，实际: ' + JSON.stringify(desk.queue));
+
+// 6b) conn_lost 优先于文案匹配：后端把失败文案改成不带关键字时，也不能当成「结果未知」继续发。
+globalThis.fetch = async (p, opts) => {
+  if (p === '/api/desktop/input') return { ok: true, json: async () => ({ ok: false, error: 'some new wording', conn_lost: true }) };
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+resetToast();
+desk.queue.length = 0;
+desk.queue.push({ type: 'key_down', key: 'q' }, { type: 'key_up', key: 'q' }, { type: 'key_down', key: 'r' });
+await globalThis.__deskFlush();
+need(toastShown(), '带 conn_lost 的失败应弹提示');
+need(desk.queue.length === 0, '带 conn_lost 时应停发，不依赖文案匹配，实际: ' + JSON.stringify(desk.queue));
 
 if (fail) process.exit(1);
 say('DESK INPUT OK');

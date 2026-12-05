@@ -100,6 +100,9 @@ var inputResultWait = 300 * time.Millisecond
 // 字丢掉，少带几批小包远好过让用户对着「输入积压过多」干瞪眼。
 const inputSemWait = 1 * time.Second
 
+// inputNoticeTTL 是迟到失败提示的有效期：过期就不再打扰用户。
+const inputNoticeTTL = 5 * time.Second
+
 // POST /api/desktop/input：远程桌面低延迟输入管线。
 // 按请求到达顺序同步写入 MCP stdin（严格保序），不必等远端 RTT 返回就立刻响应浏览器，
 // 消除鼠标拖动和连续打字时逐批等待 RTT 的顿挫。最多允许 6 批在途；积压满时若本批
@@ -130,42 +133,73 @@ func (s *Server) handleDesktopInput(w http.ResponseWriter, r *http.Request) {
 	if s.inputClient != nil {
 		target = s.inputClient // 测试注入点；生产恒为 nil
 	}
-	dropped, ok, errMsg := s.dispatchDesktopInput(target, args)
-	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": errMsg})
+	res := s.dispatchDesktopInput(target, args)
+	if !res.ok {
+		out := map[string]any{"ok": false, "error": res.errMsg}
+		if res.connLost {
+			// 连接级失败：必须让用户看到「键鼠没反应」的原因，而不是静默吞掉。
+			out["conn_lost"] = true
+		}
+		if res.notice != "" {
+			// 迟到提示已从登记表取走，丢在这里就再也不会提示了；一并带回去。
+			out["notice"] = res.notice
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	if dropped {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dropped": true})
+	if res.dropped {
+		out := map[string]any{"ok": true, "dropped": true}
+		if res.notice != "" {
+			// 丢弃的是鼠标移动，不影响这条迟到提示照常送到前端。
+			out["notice"] = res.notice
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	resp := map[string]any{"ok": true}
+	if res.notice != "" {
+		// 早先批次迟到的失败：只提示，不影响本批结论（前端不会因此清队列）。
+		resp["notice"] = res.notice
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// desktopInputResult 是一批输入的处理结论。
+type desktopInputResult struct {
+	dropped  bool   // 积压已满、纯 move 批次，安全丢弃
+	ok       bool   // 是否按成功回包
+	errMsg   string // ok=false 时的原因
+	notice   string // 只提示不判失败的迟到失败（可为空）
+	connLost bool   // 连接已断（前端要提示重连，而不是静默）
 }
 
 // dispatchDesktopInput 写入一批键鼠事件，并给出结论：
 //   - dropped=true：积压已满、本批只含 move，安全丢弃。
 //   - ok=true：已写入隧道；远端在 inputResultWait 内没回话就按「结果未知」算成功。
-//   - ok=false：请求根本没写进去（子进程已退出等），或本批 / 上一批被远端明确拒绝。
+//   - ok=false：请求根本没写进去（子进程已退出等），或本批被远端明确拒绝。
 //     明确拒绝不会拦下任何一批：照常发出，只把原因报一次。
+//   - connLost=true：失败属于连接级（没连、隧道断、子进程退出），前端要提示重连。
+//   - notice：早先批次迟到的明确失败，只用于提示，不会让本批判失败。
 //
 // 写入 stdin 用 inputMu 串行，保证并发到达的两批事件按顺序落到隧道上；等待结果不进锁。
-func (s *Server) dispatchDesktopInput(c any, args map[string]any) (dropped, ok bool, errMsg string) {
-	// 上一批被远端明确拒绝（如未开启 --enable-desktop）：补报一次，但不拦本批——
-	// 拦下只会让用户输入的字消失，而对端一旦启用就该立刻恢复。
-	// 取走即清空（takeInputErr），不会无限期带同一条旧错误；本批自己也有明确拒绝时以本批为准。
-	prevErr := s.takeInputErr()
-	var callErr error // 本批的明确结论；defer 里统一合成返回值
-	ok = true
+func (s *Server) dispatchDesktopInput(c any, args map[string]any) (res desktopInputResult) {
+	// 早先批次迟到的明确失败只作提示（notice），绝不让本批判失败：本批是另一个操作，
+	// 把它贴成本批的失败会让前端误判并丢掉正在输入的按键。
+	res.notice = s.takeInputNotice()
+	var callErr error // 本批的明确结论
 	defer func() {
 		switch {
-		case dropped:
-			ok = true
+		case res.dropped:
+			res.ok = true
 		case callErr != nil && !desktopInputUnknown(callErr):
-			ok, errMsg = false, callErr.Error()
-		case prevErr != "":
-			ok, errMsg = false, prevErr
+			res.ok, res.errMsg = false, callErr.Error()
+			if desktopInputConnLost(callErr) {
+				// 连接级失败：本批按失败返回，并让前端提示「连接已断开」。
+				res.connLost = true
+			}
 		}
 	}()
+	res.ok = true
 
 	onlyMove := desktopEventsOnlyMove(args["events"])
 	sem := s.inputSem
@@ -176,7 +210,8 @@ func (s *Server) dispatchDesktopInput(c any, args map[string]any) (dropped, ok b
 			case sem <- struct{}{}:
 				slotHeld = true
 			default:
-				return true, true, ""
+				res.dropped = true
+				return
 			}
 		} else {
 			// 按键类批次必须送达：槽位满了等一小会儿，仍然没有就照发（见 inputSemWait）。
@@ -193,7 +228,7 @@ func (s *Server) dispatchDesktopInput(c any, args map[string]any) (dropped, ok b
 	// slotHeld 只在启动收尸 goroutine 之前写，之后只读，无需再加锁。
 	var semOnce sync.Once
 	releaseSem := func() {
-		if slotHeld && sem != nil {
+		if slotHeld {
 			semOnce.Do(func() { <-sem })
 		}
 	}
@@ -208,8 +243,10 @@ func (s *Server) dispatchDesktopInput(c any, args map[string]any) (dropped, ok b
 	// 也保证槽位按时归还。到期拿到的是 ctx 错误 = 结果未知，不是失败。
 	// 收尸协程在写 stdin 之前就挂上，保证下面任何提前返回都能把槽位还掉。
 	// 它读的 slotHeld 在此之后不再被改写，无竞态。
+	// 注意：这里**不在函数返回时 cancel**——返回只代表浏览器拿到答复，请求仍在隧道上，
+	// ctx 要活到结果回来或 15 秒收尸，否则迟到结果会变成 context.Canceled，真正的
+	// 「明确拒绝」就永远看不到了。
 	dispatchCtx, dispatchCancel := context.WithTimeout(context.Background(), desktopInputWait)
-	defer dispatchCancel()
 	go func() {
 		<-dispatchCtx.Done()
 		releaseSem()
@@ -230,7 +267,8 @@ func (s *Server) dispatchDesktopInput(c any, args map[string]any) (dropped, ok b
 	}
 	s.inputMu.Unlock()
 	if err != nil {
-		// 连请求都没写进去（子进程已退出等）：这才是确定的失败，立刻还槽位。
+		// 连请求都没写进去（子进程已退出等）：这才是确定的失败，立刻收尾还槽位。
+		dispatchCancel()
 		releaseSem()
 		callErr = err
 		return
@@ -240,22 +278,25 @@ func (s *Server) dispatchDesktopInput(c any, args map[string]any) (dropped, ok b
 	// 来源；前端 deskFlush 是串行的，在这里等满 15 秒等于让慢链路把整条输入拖住）。
 	// 只再等 inputResultWait：远端明确拒绝通常很快就会回来，已到就当场报；等不到就按
 	// 「结果未知」回 ok，让用户继续操作。
-	// 结果先到就当场还；没等到则由 dispatchCtx 到期收尸时还（releaseSem 幂等）。
+	// 槽位不随本地等待结束归还：请求还在隧道里就仍算「在途」，否则 6 批上限形同虚设。
 	timer := time.NewTimer(inputResultWait)
 	defer timer.Stop()
 	select {
 	case callErr = <-doneCh:
-		releaseSem()
+		dispatchCancel() // 结果已到：本地登记可以收了，收尸协程顺带还槽位
 	case <-timer.C:
-		// 结果迟到：明确拒绝本来该报给用户的，只能记下来由下一批补报一次。
+		// 结果迟到：这一批早已按「结果未知」返回，不能再把它的失败贴到下一批上——
+		// 那是另一个操作（可能是别的按键、甚至对端已恢复），贴过去会让前端误判并
+		// 丢弃正在输入的按键。留一次提示给前端，但不拦发。
 		go func() {
 			select {
 			case lateErr := <-doneCh:
 				if lateErr != nil && !desktopInputUnknown(lateErr) {
-					s.setInputErr(lateErr.Error())
+					s.setInputNotice(lateErr.Error())
 				}
 			case <-dispatchCtx.Done():
 			}
+			dispatchCancel() // 结果迟到但已到：收尸协程还槽位
 		}()
 	}
 	return
@@ -263,38 +304,65 @@ func (s *Server) dispatchDesktopInput(c any, args map[string]any) (dropped, ok b
 
 var errNoInputPipeline = errors.New("客户端不支持输入管线")
 
-// setInputErr 记下最近一次被远端明确拒绝的输入，等下一批补报一次。
-func (s *Server) setInputErr(msg string) {
+// setInputNotice 记下一条只用于提示的迟到失败。它不会让任何一批输入被判失败，
+// 前端在下一批的响应里看到它时会弹一次提示。
+func (s *Server) setInputNotice(msg string) {
 	s.inputErrMu.Lock()
-	s.inputLastErr = msg
+	s.inputNotice, s.inputNoticeAt = msg, time.Now()
 	s.inputErrMu.Unlock()
 }
 
-// takeInputErr 取走最近一次确定失败（如未开 --enable-desktop），只补报一次。
-func (s *Server) takeInputErr() string {
+// takeInputNotice 取走最近一条迟到失败的提示，取走即清。
+// 超过 inputNoticeTTL 的旧提示直接丢弃：几秒前的失败现在再弹只会让人困惑。
+func (s *Server) takeInputNotice() string {
 	s.inputErrMu.Lock()
 	defer s.inputErrMu.Unlock()
-	msg := s.inputLastErr
-	s.inputLastErr = ""
+	msg, at := s.inputNotice, s.inputNoticeAt
+	s.inputNotice, s.inputNoticeAt = "", time.Time{}
+	if time.Since(at) > inputNoticeTTL {
+		return ""
+	}
 	return msg
 }
 
-// desktopInputUnknown 判断这条错误是不是「结果未知」而非「确定失败」。
-// 超时与隧道断开都归入这一类：请求已经发出，可能已经生效；把它当成失败只会
-// 让前端白刷一条错误、并清掉还没发完的按键。
+// desktopInputUnknown 判断这条错误是不是「这一批结果未知」而非「确定失败」。
+// 只有超时算这一类：请求已经写进隧道，远端可能已经照做，当成失败只会让前端白刷
+// 一条错误、并丢掉还没发完的按键。
+// 连接级失败（连接已断开、隧道丢失、MCP 子进程退出）**不算**「未知」：那正是用户
+// 最需要看到提示的时候——静默吞掉会出现「键鼠毫无反应、界面一声不吭」。
 func desktopInputUnknown(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	// 注意：不把 context.Canceled 算进来——它多数来自连接拆除，属于连接级失败。
+	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	s := err.Error()
-	return strings.Contains(s, "context deadline exceeded") ||
-		strings.Contains(s, "tunnel_lost") ||
-		strings.Contains(s, "deadline_exceeded") ||
+	if strings.Contains(s, "tunnel_lost") || strings.Contains(s, "not_connected") ||
 		strings.Contains(s, "mcp process exited") ||
-		strings.Contains(s, "not_connected")
+		strings.Contains(s, context.Canceled.Error()) {
+		return false
+	}
+	return strings.Contains(s, "context deadline exceeded") ||
+		strings.Contains(s, "deadline_exceeded")
+}
+
+// desktopInputConnLost 判断这条错误是不是连接级失败（连接已断、隧道丢失、MCP 子进程退出）。
+// 这类失败必须让用户看到提示，不能静默吞掉——否则会出现「键鼠完全没反应、界面一声不吭」。
+// 口径与 desktopInputUnknown 保持一致：Canceled 来自连接拆除，也归这一类。
+func desktopInputConnLost(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "not_connected") ||
+		strings.Contains(s, "tunnel_lost") ||
+		strings.Contains(s, "mcp process exited") ||
+		strings.Contains(s, context.Canceled.Error())
 }
 
 func desktopEventsOnlyMove(v any) bool {

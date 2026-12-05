@@ -71,11 +71,12 @@ type Server struct {
 	previewLoads map[string]*previewLoad
 
 	// 远程桌面低延迟输入管线（严格保序 + 最多 6 路在途）
-	inputMu      sync.Mutex
-	inputSem     chan struct{}
-	inputErrMu   sync.Mutex
-	inputLastErr string            // 最近一次被远端明确拒绝的输入，补报一次后清空
-	inputClient  any               // 测试注入用的 DispatchTool 实现；生产恒为 nil
+	inputMu       sync.Mutex
+	inputSem      chan struct{}
+	inputErrMu    sync.Mutex
+	inputNotice   string    // 迟到失败的提示，只提示不判失败，取走即清
+	inputNoticeAt time.Time // 提示产生的时刻，超过 TTL 丢弃
+	inputClient   any       // 测试注入用的 DispatchTool 实现；生产恒为 nil
 
 	// SSE 广播
 	sseMu   sync.Mutex
