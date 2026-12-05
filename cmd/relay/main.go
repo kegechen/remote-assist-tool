@@ -527,6 +527,12 @@ func extHostConfig(opts relayOptions) (extapi.HostConfig, bool) {
 // 只是软提示：客户端版本不低于它就什么都不显示，不会拒绝任何连接。
 func resolveUpdateInfo(opts relayOptions) (proto.UpdateInfo, error) {
 	latest := strings.TrimSpace(opts.latestVersion)
+	sha := strings.ToLower(strings.TrimSpace(opts.updateSHA256))
+	// 校验和格式先验：写错了就是写错了，与这轮是否公告版本无关。它不像「不公告」那样
+	// 只是自升级不生效——一个非法校验和留在配置里，等哪天公告版本时才会突然暴露。
+	if sha != "" && !isHexSHA256(sha) {
+		return proto.UpdateInfo{}, fmt.Errorf("sha256 %q must be 64 hex characters", sha)
+	}
 	switch {
 	case strings.EqualFold(latest, "none"):
 		return proto.UpdateInfo{}, nil
@@ -549,11 +555,7 @@ func resolveUpdateInfo(opts relayOptions) (proto.UpdateInfo, error) {
 			return proto.UpdateInfo{}, fmt.Errorf("%s %q must be an https URL without spaces or control characters", name, u)
 		}
 	}
-	sha := strings.ToLower(strings.TrimSpace(opts.updateSHA256))
 	if sha != "" {
-		if !isHexSHA256(sha) {
-			return proto.UpdateInfo{}, fmt.Errorf("sha256 %q must be 64 hex characters", sha)
-		}
 		info.SHA256 = sha
 	}
 	// 只有同时给出校验和才声明允许自升级：没有校验和的自动下载不可接受（可能是错的包）。

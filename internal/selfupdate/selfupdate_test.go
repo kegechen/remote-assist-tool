@@ -241,6 +241,28 @@ func TestDownloadVerifiesSHA(t *testing.T) {
 	}
 }
 
+// TestDownloadTreatsMarkupAsTransient：代理/门户/杀软拦截页常回 200 + 小段 HTML。
+// 这类响应必须按普通失败处理（runner 会重试，而不是一次判永久），否则一次瞬时拦截
+// 就让该版本在本进程内再也升不上去。
+func TestDownloadTreatsMarkupAsTransient(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, "<html><body>Access denied by proxy</body></html>")
+	}))
+	defer srv.Close()
+	oldClient := downloadClient
+	defer func() { downloadClient = oldClient }()
+	downloadClient = srv.Client()
+
+	_, err := Download(context.Background(), srv.URL, strings.Repeat("aa", 32), t.TempDir(), "v9.9.9", nil)
+	if err == nil {
+		t.Fatal("markup response should fail")
+	}
+	if errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("markup response must be a transient failure, not ErrChecksumMismatch: %v", err)
+	}
+}
+
 func TestDownloadRejectsOversize(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "9999999999")

@@ -183,4 +183,19 @@ func TestResolveUpdateInfoAutoUpdate(t *testing.T) {
 	if len(devWarns) != 1 || !strings.Contains(devWarns[0], "不是正式发布 tag") {
 		t.Errorf("开发版应告警说明构建版本不是正式 tag: %q", devWarns)
 	}
+
+	// 写错的校验和与「这轮不公告」无关：先判格式，不因为 --latest-version none
+	// 提前返回就把非法值留在配置里。
+	for _, args := range [][]string{
+		{"--latest-version", "none", "--sha256", "abc"},
+		{"--sha256", strings.Repeat("g", 64)},
+	} {
+		opts, err := parseRelayOptions(args, &bytes.Buffer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveUpdateInfo(opts); err == nil {
+			t.Errorf("%v 的非法 sha256 应始终报错", args)
+		}
+	}
 }

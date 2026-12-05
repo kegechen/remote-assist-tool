@@ -116,6 +116,11 @@ func Download(ctx context.Context, url, sha string, dir, version string, onProgr
 	}
 	got := hex.EncodeToString(hasher.Sum(nil))
 	if !strings.EqualFold(got, want) {
+		// 下载到的是网页（企业代理 / 门户认证页 / 杀软拦截页常回 200 + HTML）属于瞬时
+		// 错误：按普通失败重试，不能按校验和不符一次打死。
+		if looksLikeMarkup(resp.Header.Get("Content-Type"), received) {
+			return "", fmt.Errorf("下载地址返回的像是网页而不是安装包（Content-Type: %s，%d 字节），请检查代理或门户认证后重试", resp.Header.Get("Content-Type"), received)
+		}
 		return "", fmt.Errorf("%w: 期望 %s，实际 %s", ErrChecksumMismatch, want, got)
 	}
 	if err := os.Chmod(part, execMode()); err != nil {
@@ -132,4 +137,23 @@ func Download(ctx context.Context, url, sha string, dir, version string, onProgr
 		return "", fmt.Errorf("写候选元数据失败: %w", err)
 	}
 	return final, nil
+}
+
+// markupSniffLimit 是「小到不可能是安装包」的阈值。
+const markupSniffLimit = 64 << 10
+
+// looksLikeMarkup 判断响应明显是网页/文档而不是二进制产物。只在两条线索同时成立时
+// 下结论：Content-Type 是 HTML/XML/JSON 这类文档类型，且长度很小（真实安装包动辄几十
+// MiB）。刻意不认 text/plain——二进制托管误标成它的情况不少，宁可走「校验和不符」。
+// 认不出来的仍按校验和不符处理，与旧行为一致。
+func looksLikeMarkup(contentType string, size int64) bool {
+	if size <= 0 || size > markupSniffLimit {
+		return false
+	}
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "text/html", "application/xhtml+xml", "application/json", "text/xml", "application/xml":
+		return true
+	}
+	return false
 }

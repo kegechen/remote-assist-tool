@@ -290,7 +290,7 @@ MCP server 名建议用 `remote-debug`。
 | `--release-page` | GitHub 该版本 Release 页 | 平台未知或该平台无发布产物时的兜底链接 |
 | `--update-info-file` | 空 | 独立加载升级公告 JSON 文件；relay 每 5 秒检查元数据，文件变更后重新解析，删除文件时恢复启动时配置。 |
 | `--sha256` | 空 | 客户端产物的 sha256（64 位十六进制）。配合 `--auto-update` 下发，供客户端自升级下载后校验；多平台发布用 update-info 文件的 `sha256_by_platform`。与 `--latest-version none`（或非正式构建又没显式给 `--latest-version`）同用时不会下发任何版本：relay 照常启动，只在日志里打一条说明原因的告警 |
-| `--auto-update` | `false` | 声明允许客户端自升级（同时下发 `sha256` 与能力位）。客户端还要本地开 `--self-update` 才会下载，二者都满足才生效。缺 `--sha256` 时启动失败；只有「最终不会下发任何版本」这种组合降级为告警——让整台 relay 起不来会让所有客户端都连不上 |
+| `--auto-update` | `false` | 声明允许客户端自升级（同时下发 `sha256` 与能力位）。客户端还要本地开 `--self-update` 才会下载，二者都满足才生效。缺 `--sha256` 时启动失败；只有「最终不会下发任何版本」的两种组合降级为告警——让整台 relay 起不来会让所有客户端都连不上。`sha256` 本身格式非法时始终启动失败 |
 | `--directory-url` | 空 | 节点模式：签名节点列表的 https 地址（官方列表是 `https://relay-list.ifly.qzz.io/v1/directory`）。relay 按自己 TLS 证书的指纹在列表里认出自己，发以本节点前缀开头的协助码、执行管理员设的节点状态，并把列表转发给新客户端。要求 TLS 和 `--state-dir`，不能与 `--no-auth` 同用。入网流程见[部署说明](docs/DEPLOYMENT.md#节点模式加入节点列表) |
 | `--directory-refresh` | `5m` | 节点模式拉取列表的间隔（不小于 `1m`）；拉不到时继续用手里那份，直到它过期 |
 | `--no-auth` | `false` | 固定码无鉴权模式，仅限完全可信私网 |

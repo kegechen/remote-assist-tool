@@ -106,20 +106,21 @@ func detectServiceUser(flagVal string) (string, error) {
 	return "", errors.New("找不到活跃的图形会话用户；请用 --user <用户名> 显式指定运行服务的用户")
 }
 
-// detectUserEnv 探测服务用户 uid/gid/主目录，以及桌面会话需要注入的环境变量。
-func detectUserEnv(userName string) (uid, gid int, home string, env [][2]string, err error) {
+// detectUserEnv 探测服务用户 uid/gid/附加组/主目录，以及桌面会话需要注入的环境变量。
+func detectUserEnv(userName string) (uid, gid int, gids []int, home string, env [][2]string, err error) {
 	u, err := user.Lookup(userName)
 	if err != nil {
-		return 0, 0, "", nil, fmt.Errorf("lookup user %s: %w", userName, err)
+		return 0, 0, nil, "", nil, fmt.Errorf("lookup user %s: %w", userName, err)
 	}
 	uid, err = strconv.Atoi(u.Uid)
 	if err != nil {
-		return 0, 0, "", nil, fmt.Errorf("uid of %s: %w", userName, err)
+		return 0, 0, nil, "", nil, fmt.Errorf("uid of %s: %w", userName, err)
 	}
 	gid, err = strconv.Atoi(u.Gid)
 	if err != nil {
-		return 0, 0, "", nil, fmt.Errorf("gid of %s: %w", userName, err)
+		return 0, 0, nil, "", nil, fmt.Errorf("gid of %s: %w", userName, err)
 	}
+	gids = groupIDsOf(u, gid)
 	home = u.HomeDir
 
 	runDir := filepath.Join("/run/user", u.Uid)
@@ -130,7 +131,26 @@ func detectUserEnv(userName string) (uid, gid int, home string, env [][2]string,
 		// X11 会话兜底：share 端 DISPLAY 为空时会自己尝试 :0。
 		env = append(env, [2]string{"XAUTHORITY", auth})
 	}
-	return uid, gid, home, env, nil
+	return uid, gid, gids, home, env, nil
+}
+
+// groupIDsOf 返回用户的附加组 gid（含主组）：systemd 设置 User= 时默认 initgroups()，
+// 判断目录权限必须带上附加组，否则会把「靠附加组拿到的写权限」误判成没有。
+// 取不到附加组时退回只有主组——最坏结果是保守关闭自升级并打印原因，不会留下坏开关。
+func groupIDsOf(u *user.User, primaryGID int) []int {
+	gids := []int{primaryGID}
+	ids, err := u.GroupIds()
+	if err != nil {
+		return gids
+	}
+	for _, id := range ids {
+		g, err := strconv.Atoi(id)
+		if err != nil || g == primaryGID {
+			continue
+		}
+		gids = append(gids, g)
+	}
+	return gids
 }
 
 // detectWaylandSocket 在 /run/user/<uid> 下挑 Wayland socket（root 可读该目录），
@@ -176,25 +196,24 @@ func prepareDataDirs(codeFile, logFile string, uid, gid int) error {
 }
 
 // serviceUserCanReplaceExe 判断服务用户能否替换 exe：自升级要先把旧 exe 改名成备份，
-// 再往原路径写候选、最后删备份——三步都只改目录项，所以**只看所在目录**（写位 + 搜索位），
-// 不看文件本身的权限位。exe 归 root 但目录归用户可写时，replace 照样成功。
+// 再往原路径写候选、最后删备份——三步都只改目录项，所以**只看所在目录**（写位 + 搜索位，
+// 搜索位缺了连路径都解析不了），不看文件本身的权限位。exe 归 root 但目录归用户可写时，
+// replace 照样成功。
 //
 // 用服务用户的真实身份去探，而不是当前安装者：install 通常以 root 运行，root 永远
 // 可写，按安装者判断会得出错误的「可以」。
-func serviceUserCanReplaceExe(exe string, uid, gid int) (bool, string) {
+func serviceUserCanReplaceExe(exe string, uid int, gids []int) (bool, string) {
 	dir := filepath.Dir(exe)
-	// 改名/建临时文件/删备份都要在目录里解析路径，写位与搜索位缺一不可。
-	for _, want := range []uint32{0o2, 0o1} {
-		if err := permissionForUID(dir, uid, gid, want); err != nil {
-			return false, fmt.Sprintf("服务用户对可执行文件所在目录没有%s权限：%v", permName(want), err)
-		}
+	if err := permissionForUID(dir, uid, gids, 0o2|0o1); err != nil {
+		return false, fmt.Sprintf("服务用户对可执行文件所在目录没有%s权限：%v", permName(0o2|0o1), err)
 	}
-	// 目录带粘滞位（如 1777）时，非属主既不能改名也不能删除别人的文件：目录「可写」
-	// 在这里并不代表能替换 root 装的 exe，按可替换判断会让 auto 永远失败。root 不受
-	// 粘滞位约束（uid==0 在内核里直接放行），所以只有普通服务用户才需要再判一次。
+	// 目录带粘滞位（如 1777）时，只有文件属主和目录属主能改名/删除目录项：目录「可写」
+	// 在这里并不代表能替换 root 装的 exe。root 不受粘滞位约束（uid==0 由内核直接放行），
+	// 所以只有普通服务用户才需要再判一次。
 	if uid != 0 && dirHasStickyBit(dir) {
-		if owner, ok := fileOwnerUID(exe); ok && owner != uint32(uid) {
-			return false, fmt.Sprintf("%s 带粘滞位且 %s 不属于服务用户 %d（非属主无法改名/删除目录里的文件）", dir, filepath.Base(exe), uid)
+		owner, ok := entryOwnerUID(exe)
+		if ok && owner != uint32(uid) && !dirOwnedBy(dir, uid, gids) {
+			return false, fmt.Sprintf("%s 带粘滞位且 %s 与目录都不属于服务用户 %d（非属主无法改名/删除目录里的文件）", dir, filepath.Base(exe), uid)
 		}
 	}
 	return true, ""
@@ -248,7 +267,7 @@ func runServiceInstall(args []string) error {
 	if err := validServiceUserName(userGuess); err != nil {
 		return err
 	}
-	uid, gid, home, env, err := detectUserEnv(userGuess)
+	uid, gid, gids, home, env, err := detectUserEnv(userGuess)
 	if err != nil {
 		return err
 	}
@@ -291,13 +310,14 @@ func runServiceInstall(args []string) error {
 	}
 
 	// 自升级要能替换 exe：服务以普通用户运行，而 exe 常由 root 装在 /usr/local/bin。
-	// 装完再发现没权限，只会变成「备份改名失败」的日志噪音。这里先以服务用户的身份
-	// 判一次，不可写就降级为 stage 并明确告知，而不是留一个永远不会成功的 auto。
-	selfUpdateDowngraded := ""
-	if suMode == selfupdate.ModeAuto {
-		if ok, why := serviceUserCanReplaceExe(exePath, uid, gid); !ok {
-			selfUpdateDowngraded = why
-			suMode = selfupdate.ModeStage
+	// 换不动就**关掉**自升级并说明原因——stage 档同样要先改名旧 exe 再往原路径写候选，
+	// 对目录权限的要求与 auto 完全一样，降级到 stage 只是把「永远失败的 auto」换成
+	// 「永远失败的 stage」，没有任何好处。
+	selfUpdateDisabled := ""
+	if suMode != selfupdate.ModeOff {
+		if ok, why := serviceUserCanReplaceExe(exePath, uid, gids); !ok {
+			selfUpdateDisabled = why
+			suMode = selfupdate.ModeOff
 		}
 	}
 	if suMode != selfupdate.ModeOff {
@@ -331,9 +351,9 @@ func runServiceInstall(args []string) error {
 	fmt.Printf("服务 %s 已安装（以用户 %s 运行，开机自启）\n", name, userGuess)
 	fmt.Printf("可执行文件: %s\n", exePath)
 	fmt.Printf("协助码文件: %s\n", codeFilePath)
-	if selfUpdateDowngraded != "" {
-		fmt.Printf("注意：自升级已降级为 stage（只下载暂存，下次服务重启才生效）：%s\n", selfUpdateDowngraded)
-		fmt.Printf("      想让服务自动切换版本，请让 %s 对 %s 可写，或把可执行文件装到该用户可写的位置后重装服务\n", userGuess, filepath.Dir(exePath))
+	if selfUpdateDisabled != "" {
+		fmt.Printf("注意：自升级已关闭：%s\n", selfUpdateDisabled)
+		fmt.Printf("      服务升级版本要靠自己重装；想开启自升级，请让 %s 对 %s 可写（含写与搜索权限），或把可执行文件装到该用户可写的位置后重装服务\n", userGuess, filepath.Dir(exePath))
 	}
 
 	if *noStart {
