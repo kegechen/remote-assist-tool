@@ -111,14 +111,15 @@ func TestPermissionForUIDUsesSupplementaryGroups(t *testing.T) {
 		t.Skip("root 一律放行")
 	}
 	dir := t.TempDir()
-	// 目录归某个与当前用户无关的 gid 所有，group 位可写可搜索。
-	if err := os.Chmod(dir, 0o770); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chown(dir, 0, os.Getgid()); err != nil {
+	uid := os.Getuid()
+	foreign := uid + 1 // 属主换成「别人」，这样能否访问就只取决于 group/other 位
+	if err := os.Chown(dir, foreign, os.Getgid()); err != nil {
 		t.Skipf("无法 chown 目录，跳过附加组用例: %v", err)
 	}
-	uid := os.Getuid()
+	// group 位可写可搜索、other 位全无：只有组命中才放行。
+	if err := os.Chmod(dir, 0o070); err != nil {
+		t.Fatal(err)
+	}
 	if err := permissionForUID(dir, uid, []int{os.Getgid()}, 0o2|0o1); err != nil {
 		t.Fatalf("附加组命中的写/搜索权限应放行: %v", err)
 	}
