@@ -175,6 +175,31 @@ func prepareDataDirs(codeFile, logFile string, uid, gid int) error {
 	return nil
 }
 
+// serviceUserCanReplaceExe 判断服务用户能否替换 exe：自升级要先把旧 exe 改名成备份，
+// 再往原路径写候选、最后删备份——三步都只改目录项，所以**只看所在目录**（写位 + 搜索位），
+// 不看文件本身的权限位。exe 归 root 但目录归用户可写时，replace 照样成功。
+//
+// 用服务用户的真实身份去探，而不是当前安装者：install 通常以 root 运行，root 永远
+// 可写，按安装者判断会得出错误的「可以」。
+func serviceUserCanReplaceExe(exe string, uid, gid int) (bool, string) {
+	dir := filepath.Dir(exe)
+	// 改名/建临时文件/删备份都要在目录里解析路径，写位与搜索位缺一不可。
+	for _, want := range []uint32{0o2, 0o1} {
+		if err := permissionForUID(dir, uid, gid, want); err != nil {
+			return false, fmt.Sprintf("服务用户对可执行文件所在目录没有%s权限：%v", permName(want), err)
+		}
+	}
+	// 目录带粘滞位（如 1777）时，非属主既不能改名也不能删除别人的文件：目录「可写」
+	// 在这里并不代表能替换 root 装的 exe，按可替换判断会让 auto 永远失败。root 不受
+	// 粘滞位约束（uid==0 在内核里直接放行），所以只有普通服务用户才需要再判一次。
+	if uid != 0 && dirHasStickyBit(dir) {
+		if owner, ok := fileOwnerUID(exe); ok && owner != uint32(uid) {
+			return false, fmt.Sprintf("%s 带粘滞位且 %s 不属于服务用户 %d（非属主无法改名/删除目录里的文件）", dir, filepath.Base(exe), uid)
+		}
+	}
+	return true, ""
+}
+
 // reinstallService 移除已存在的同名 unit（stop + disable + 删文件），确保参数最新。
 func reinstallService(name string) {
 	unit := unitFilePath(name)
@@ -265,6 +290,16 @@ func runServiceInstall(args []string) error {
 		return err
 	}
 
+	// 自升级要能替换 exe：服务以普通用户运行，而 exe 常由 root 装在 /usr/local/bin。
+	// 装完再发现没权限，只会变成「备份改名失败」的日志噪音。这里先以服务用户的身份
+	// 判一次，不可写就降级为 stage 并明确告知，而不是留一个永远不会成功的 auto。
+	selfUpdateDowngraded := ""
+	if suMode == selfupdate.ModeAuto {
+		if ok, why := serviceUserCanReplaceExe(exePath, uid, gid); !ok {
+			selfUpdateDowngraded = why
+			suMode = selfupdate.ModeStage
+		}
+	}
 	if suMode != selfupdate.ModeOff {
 		extra = append(extra, "--self-update", string(suMode))
 	}
@@ -296,6 +331,10 @@ func runServiceInstall(args []string) error {
 	fmt.Printf("服务 %s 已安装（以用户 %s 运行，开机自启）\n", name, userGuess)
 	fmt.Printf("可执行文件: %s\n", exePath)
 	fmt.Printf("协助码文件: %s\n", codeFilePath)
+	if selfUpdateDowngraded != "" {
+		fmt.Printf("注意：自升级已降级为 stage（只下载暂存，下次服务重启才生效）：%s\n", selfUpdateDowngraded)
+		fmt.Printf("      想让服务自动切换版本，请让 %s 对 %s 可写，或把可执行文件装到该用户可写的位置后重装服务\n", userGuess, filepath.Dir(exePath))
+	}
 
 	if *noStart {
 		return nil

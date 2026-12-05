@@ -189,6 +189,11 @@ func runRelayWithHooks(ctx context.Context, args []string, stdout, stderr io.Wri
 	if err != nil {
 		return err
 	}
+	// 自升级字段写了却不会下发：只告警不拒启。这类配置错误最坏的结果是「客户端收不到
+	// 自升级」，为它让整台 relay 起不来、所有客户端都连不上，代价完全不成比例。
+	for _, warn := range updateAnnouncementWarnings(opts) {
+		log.Printf("WARNING: %s", warn)
+	}
 
 	bl, devBl, blRecords := openBlocklist(opts)
 	if blRecords != nil {
@@ -522,21 +527,11 @@ func extHostConfig(opts relayOptions) (extapi.HostConfig, bool) {
 // 只是软提示：客户端版本不低于它就什么都不显示，不会拒绝任何连接。
 func resolveUpdateInfo(opts relayOptions) (proto.UpdateInfo, error) {
 	latest := strings.TrimSpace(opts.latestVersion)
-	// 自升级参数在「已在配置里打开、最终却不会下发」时直接报错：--latest-version none
-	// 或 dev 版 relay 会提前返回空公告，静默吞掉 --auto-update/--sha256 只会让运维
-	// 以为已经开了自升级、实际客户端永远收不到。
-	selfUpdateRequested := opts.autoUpdate || strings.TrimSpace(opts.updateSHA256) != ""
 	switch {
 	case strings.EqualFold(latest, "none"):
-		if selfUpdateRequested {
-			return proto.UpdateInfo{}, fmt.Errorf("--auto-update/--sha256 cannot be combined with --latest-version none (no version is announced, so clients never self-update)")
-		}
 		return proto.UpdateInfo{}, nil
 	case latest == "":
 		if !update.IsRelease(version.Version) {
-			if selfUpdateRequested {
-				return proto.UpdateInfo{}, fmt.Errorf("--auto-update/--sha256 needs a release --latest-version: this relay build (%s) is not a release tag, so no version is announced", version.Version)
-			}
 			return proto.UpdateInfo{}, nil
 		}
 		latest = version.Version
@@ -570,6 +565,38 @@ func resolveUpdateInfo(opts relayOptions) (proto.UpdateInfo, error) {
 		info.AutoUpdate = true
 	}
 	return info, nil
+}
+
+// updateAnnouncementWarnings 报告「自升级字段写了却不会下发」的配置组合。这些情况不拒启：
+// relay 起不来等于所有客户端都连不上，而这类配置错误最坏只影响自升级，告警一条就够。
+// 每一项都写清楚「为什么不生效」和「怎么改」，运维看启动日志即可定位。
+func updateAnnouncementWarnings(opts relayOptions) []string {
+	sha := strings.TrimSpace(opts.updateSHA256)
+	if !opts.autoUpdate && sha == "" {
+		return nil
+	}
+	var fields []string
+	if opts.autoUpdate {
+		fields = append(fields, "--auto-update")
+	}
+	if sha != "" {
+		fields = append(fields, "--sha256")
+	}
+	what := strings.Join(fields, " / ")
+	latest := strings.TrimSpace(opts.latestVersion)
+	// 热更新文件能整份改写公告：启动参数这里不公告，不代表文件也不公告。
+	fileNote := ""
+	if strings.TrimSpace(opts.updateInfoFile) != "" {
+		fileNote = "（若 --update-info-file 里给了完整公告，以文件为准，本条可忽略）"
+	}
+
+	if strings.EqualFold(latest, "none") {
+		return []string{what + " 不会随启动参数下发：--latest-version none 表示不公告任何版本，客户端也就不会自升级。要开启自升级，请去掉 --latest-version none 或改成正式版本号（如 v1.6.0）" + fileNote}
+	}
+	if latest == "" && !update.IsRelease(version.Version) {
+		return []string{fmt.Sprintf("%s 不会随启动参数下发：本 relay 构建版本 %q 不是正式发布 tag，未指定 --latest-version 时不公告任何版本。要开启自升级，请显式给 --latest-version vX.Y.Z%s", what, version.Version, fileNote)}
+	}
+	return nil
 }
 
 // isHexSHA256 校验 64 位十六进制校验和。

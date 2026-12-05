@@ -270,6 +270,17 @@ func (r *Runner) downloadPending(ctx context.Context) bool {
 	r.logf("正在下载 %s（%s）", val.Latest, val.URL)
 	path, err := Download(ctx, val.URL, val.SHA256, r.dir, val.Latest, nil)
 	if err != nil {
+		// 校验和不符是永久失败：重试只会把同一个（多半是别的平台的）安装包再下几遍。
+		// 常见原因是 relay 只给了一个平台的 --sha256、下载模板却按平台分发，本机拿到的
+		// 产物天然对不上。直接放弃这个版本，不再每小时重下上百 MiB。
+		if errors.Is(err, ErrChecksumMismatch) {
+			r.logf("放弃自动升级到 %s：%v（校验和是永久不符，不再重试；请检查 relay 的 --sha256 / sha256_by_platform 是否覆盖本机平台）", val.Latest, err)
+			r.mu.Lock()
+			r.abandoned[val.Latest] = true
+			r.clearTargetIfDone(val)
+			r.mu.Unlock()
+			return true
+		}
 		r.logf("下载 %s 失败（第 %d 次）: %v", val.Latest, attempts+1, err)
 		if attempts+1 >= 3 {
 			r.logf("放弃自动升级到 %s：多次下载失败，%s 后自动重试", val.Latest, r.retryCooldown)

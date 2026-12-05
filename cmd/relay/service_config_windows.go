@@ -234,11 +234,9 @@ func (cfg windowsServiceConfig) validate() error {
 	if cfg.AutoUpdate && sha == "" {
 		return errors.New("auto_update requires sha256")
 	}
-	// 自升级配置必须能随公告一起下发：none / 空 latest_version 时 relay 不下发任何版本，
-	// 静默吞掉这两个字段只会让运维以为已经打开。
-	if (cfg.AutoUpdate || sha != "") && (cfg.LatestVersion == "" || strings.EqualFold(cfg.LatestVersion, "none")) {
-		return errors.New("latest_version must name a release version when auto_update or sha256 is set")
-	}
+	// latest_version 为 none / 空时自升级字段不会随公告下发：与命令行同一个口径，
+	// 只告警不拒启（validate 失败会让服务起不来，代价远大于自升级不生效）。
+	// 告警在 relay 启动日志里打印，见 updateAnnouncementWarnings。
 	if err := relay.ValidateAdvertiseSTUN(splitList(cfg.AdvertiseSTUN)); err != nil {
 		return fmt.Errorf("advertise_stun: %w", err)
 	}

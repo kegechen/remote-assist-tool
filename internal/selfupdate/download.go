@@ -17,6 +17,12 @@ import (
 // 与 GUI 通道内升级的上限保持一致，避免两端对「合理包大小」给出不同判据。
 const MaxBinarySize = 256 << 20
 
+// ErrChecksumMismatch 表示下载内容与公告的 sha256 不符。这类失败是**永久性**的：
+// 网络重试不会改变校验和，最可能的原因是这台机器的平台与该产物不匹配（relay 只给了
+// 一个平台的 --sha256，下载模板却按 {os}/{arch} 分发）。runner 据此直接放弃该版本，
+// 而不是每小时重新下载整个安装包再失败一遍。
+var ErrChecksumMismatch = errors.New("下载产物与公告的 sha256 不符")
+
 // downloadClient 是下载专用 HTTP 客户端：只走 https（URL 已由 Plan 校验），跟随最多 5 次跳转。
 // 不设超时在 Client 上、而是每个请求带 ctx 超时——弱网下大文件可能超过单次请求的 30 分钟。
 var downloadClient = &http.Client{
@@ -110,7 +116,7 @@ func Download(ctx context.Context, url, sha string, dir, version string, onProgr
 	}
 	got := hex.EncodeToString(hasher.Sum(nil))
 	if !strings.EqualFold(got, want) {
-		return "", fmt.Errorf("sha256 校验失败：期望 %s，实际 %s", want, got)
+		return "", fmt.Errorf("%w: 期望 %s，实际 %s", ErrChecksumMismatch, want, got)
 	}
 	if err := os.Chmod(part, execMode()); err != nil {
 		return "", fmt.Errorf("设置执行权限失败: %w", err)

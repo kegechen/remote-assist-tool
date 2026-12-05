@@ -1088,3 +1088,72 @@ func TestPlanSHAByPlatformAliasKeys(t *testing.T) {
 		t.Fatalf("规范键应优先于别名: %+v, %v", v, ok)
 	}
 }
+
+// TestRunnerAbandonsChecksumMismatchImmediately：下载内容与公告 sha256 不符是永久失败
+// （最常见原因是 relay 只给了一个平台的 --sha256、下载模板却按平台分发），必须一次就
+// 放弃，不能进「三次失败 + 一小时冷却」的循环——那会让每台不匹配的机器每小时重下整个
+// 安装包。校验和变了（relay 换产物）才重新开始。
+func TestRunnerAbandonsChecksumMismatchImmediately(t *testing.T) {
+	payload := []byte("some other platform's build")
+	var hits int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	oldClient := downloadClient
+	defer func() { downloadClient = oldClient }()
+	downloadClient = srv.Client()
+
+	dir := t.TempDir()
+	r := New(Options{
+		Mode:    ModeStage,
+		Current: "1.5.0",
+		Dir:     dir,
+		IsIdle:  func() bool { return true },
+		Apply:   func(context.Context, Staged) error { return nil },
+	})
+	r.tick = 10 * time.Millisecond
+	info := proto.UpdateInfo{
+		LatestVersion: "v1.6.0",
+		DownloadURL:   srv.URL,
+		SHA256:        strings.Repeat("cd", 32), // 必然不符
+		AutoUpdate:    true,
+	}
+	r.Offered(info)
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	r.Run(ctx)
+
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("checksum mismatch should be tried exactly once, got %d downloads", got)
+	}
+	r.mu.Lock()
+	abandoned := r.abandoned["v1.6.0"]
+	gaveUp := !r.gaveUp["v1.6.0"].IsZero()
+	target := r.target
+	r.mu.Unlock()
+	if !abandoned {
+		t.Fatal("version with mismatched checksum should be abandoned")
+	}
+	if gaveUp {
+		t.Fatal("checksum mismatch must not use the network-retry cooldown")
+	}
+	if target != nil {
+		t.Fatal("target should be cleared after permanent failure")
+	}
+
+	// relay 换了产物（新校验和）：视为新公告，重新尝试。
+	changed := info
+	changed.SHA256 = strings.Repeat("ef", 32)
+	r.Offered(changed)
+	if got := atomic.LoadInt32(&hits); got < 2 {
+		// Offered 只登记目标，下一次 tick 才会下载；这里只断言目标已恢复。
+		r.mu.Lock()
+		restored := r.target != nil && !r.abandoned["v1.6.0"]
+		r.mu.Unlock()
+		if !restored {
+			t.Fatal("changed checksum should reset the abandoned version")
+		}
+	}
+}

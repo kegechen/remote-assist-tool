@@ -53,18 +53,24 @@ func TestWindowsServiceConfigSelfUpdateArgs(t *testing.T) {
 		t.Fatal("auto_update 缺 sha256 应校验失败")
 	}
 
-	// 不会下发任何版本（none / 空）时，自升级字段必须报错而不是被静默吞掉。
+	// 不会下发任何版本（none / 空）时，自升级字段只告警、不拒启：validate 失败会让
+	// 服务根本起不来，而这里的错误最坏只是自升级不生效。
 	for _, latest := range []string{"", "none"} {
 		cfg = base
 		cfg.LatestVersion, cfg.SHA256 = latest, sha
-		if cfg.validate() == nil {
-			t.Fatalf("latest_version=%q 时 sha256 应校验失败", latest)
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("latest_version=%q 时 sha256 不应让服务起不来: %v", latest, err)
 		}
 		cfg = base
 		cfg.LatestVersion, cfg.AutoUpdate = latest, true
 		cfg.SHA256 = sha
-		if cfg.validate() == nil {
-			t.Fatalf("latest_version=%q 时 auto_update 应校验失败", latest)
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("latest_version=%q 时 auto_update 不应让服务起不来: %v", latest, err)
+		}
+		// 参数仍照常传给 relay，由 relay 在启动日志里打印告警。
+		args := strings.Join(cfg.relayArgs(), " ")
+		if !strings.Contains(args, "--auto-update") || !strings.Contains(args, "--sha256") {
+			t.Fatalf("latest_version=%q 时自升级参数仍应透传: %s", latest, args)
 		}
 	}
 }
