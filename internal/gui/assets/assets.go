@@ -2092,12 +2092,20 @@ function deskToast(s,ms){
   const t=$('#deskToast');t.textContent=s;t.style.display='block';
   clearTimeout(desk.toastTimer);desk.toastTimer=setTimeout(()=>{t.style.display='none'},ms||4000);
 }
+// deskInputUnknown：这次输入的结果未知（后端等不到远端回应），不代表被拒。
+// 鼠标/按键请求已经发出去了，远端可能已经照做；此时既不该弹错误，也不该丢掉
+// 排队里还没发的按键（否则正在输入的字母会被吞掉）。
+function deskInputUnknown(s){
+  s=String(s||'');
+  return /deadline_exceeded|context deadline exceeded|tunnel_lost|mcp process exited|not_connected/.test(s);
+}
 function deskErrText(e){
   const s=String(e||'');
   if(s.indexOf('desktop_disabled')>=0)return '对端未启用远程桌面：请让对端用 share --enable-desktop 重新启动';
   if(s.indexOf('desktop_unsupported')>=0)return '对端系统暂不支持远程桌面';
   if(s.indexOf('unknown_tool')>=0)return '对端版本过旧，没有远程桌面功能';
   if(s.indexOf('sas_unsupported')>=0)return '对端不是 Windows，无法发送 Ctrl+Alt+Del';
+  if(deskInputUnknown(s))return '远端响应较慢，操作可能已送达，画面恢复后请确认';
   const dr=dropFromErr(s);if(dr)return dr;
   return s;
 }
@@ -2399,6 +2407,13 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   const badCodecs=new Set();
   const closeVdec=()=>{if(vdec){try{vdec.close()}catch{}vdec=null;vdecConfigured=false;vdecCodec=0}};
   const onChange=()=>{restart=true;if(curCtl)curCtl.abort()};
+  // 链路档位：0 好 / 1 慢 / 2 很慢。推流是服务端持续发包，慢链上不降质就会把上行
+  // 打满——屏幕数据占满发送缓冲，键鼠回包被排在后面，表现就是「鼠标拖不动、打字没反应」。
+  // 手动选了画质就不再自动调档；好档保持原有的 85，只在跑不满帧率时逐级降。
+  // 恢复要求连续两个窗口都达标才降档、升级要求连续两个窗口都差才升档：只用单窗口
+  // 又恰好卡在阈值上时，会在两档之间反复重开流（每重开一次都要等新画面）。
+  let level=0,statT0=0,upStreak=0,downStreak=0,lastFrameAt=0;
+  desk.drawnWin=0; // 帧率窗口计数（与候选档位判定配套）
   function deskTargetProfile(){
     const v=+$('#deskW').value;
     if(v===1280)return{w:1280,q:55};
@@ -2409,7 +2424,10 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     const view=$('#desk-view');
     const cssW=document.fullscreenElement?(window.screen&&window.screen.width||window.innerWidth||1920):Math.max(view&&view.clientWidth||0,1280);
     const phys=Math.round(cssW*dpr);
-    return{w:Math.min(3840,Math.max(1280,Math.ceil(phys/16)*16)),q:85};
+    let w=Math.min(3840,Math.max(1280,Math.ceil(phys/16)*16));
+    const lv=+$('#deskQ').value?0:level; // 手动选了画质就不自动调档
+    if(lv>=2)w=Math.min(w,1280); // 很慢：先把像素量砍半，比单纯降画质省得多
+    return{w:w,q:[85,55,35][lv]};
   }
   const onFs=()=>{if(!+$('#deskW').value)onChange()};
   document.addEventListener('fullscreenchange',onFs);
@@ -2419,6 +2437,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
       closeVdec();
       desk.lastSeq=0;desk.seqGot=0;desk.seqGap=0;
+      // 新一次开流改用新档位，帧率窗口重新起算（重启本身不算一次「仍然差/仍然好」）
+      // lastFrameAt 置 0：等新流真的画出第一帧才开始计帧率（否则重连的编码协商期会被算成「慢」）。
+      statT0=performance.now();desk.drawnWin=0;upStreak=0;downStreak=0;lastFrameAt=0;
       const prof=deskTargetProfile(),wSel=prof.w,qSel=+$('#deskQ').value||prof.q,fpsSel=+$('#deskFps').value||30;
       const codecs=await deskDetectVideoCodecs(badCodecs,wSel);
       if(ac.signal.aborted||my!==desk.loopId)break;
@@ -2499,7 +2520,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                           if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;deskLayout()}
                           ctx.drawImage(vf,0,0,cw,ch);
                           desk.hasFrame=true;
-                          desk.drawn++;
+                          desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
                           if($('#desk-view').dataset.s!=='live')deskState('live','已连接（'+curMode+'）');
                         }
                         vf.close();
@@ -2528,7 +2549,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 bmp.close();
                 desk.hasFrame=true;
                 deskRecFeedJPEG(cv);
-                desk.drawn++;
+                desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
                 if($('#desk-view').dataset.s!=='live')deskState('live','已连接（JPEG）');
               }
             }
@@ -2541,6 +2562,29 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
               desk.bps=bps;desk.fps=fpsT;desk.res=resT;
               const spT=bps>=1048576?(bps/1048576).toFixed(1):(bps/1024).toFixed(0),spU=bps>=1048576?'MB/s':'KB/s';
               $('#deskStat').textContent=fpsT+' fps · '+spT+' '+spU+' · '+resT+' · '+curMode;
+              // 按实测帧率决定档位：推流跑不满设定帧率，说明上行吃紧或远端来不及编码。
+              // 只在「自动」时调档；服务端画质在开流时固定，所以调档要重开流——用独立的时间窗
+              // （statT0）算帧率，不依赖主统计窗口，并且做了滞回，避免阈值附近反复重连。
+              // 画面静止（或推流断了）时帧率本来就低，那不是链路慢，不能据此降档：
+              // 只有最近一个统计窗口内确实收到过新画面才参与判断。
+              const qAuto=!+$('#deskQ').value;
+              if(qAuto){
+                const winSec=(now-statT0)/1000;
+                if(winSec>=3){
+                  if(now-lastFrameAt<1500){
+                    const target=Math.min(30,+$('#deskFps').value||30),fpsNow=desk.drawnWin/winSec,prev=level;
+                    if(fpsNow<target*0.55)downStreak++;else downStreak=0;
+                    if(fpsNow>=target*0.85)upStreak++;else upStreak=0;
+                    if(downStreak>=2){
+                      level=fpsNow<target*0.3?2:Math.max(level,1);downStreak=0;upStreak=0;
+                    }else if(upStreak>=2){
+                      level=Math.max(0,level-1);upStreak=0;
+                    }
+                    if(level!==prev)onChange(); // 下一轮循环用新档位重新开流
+                  }else{upStreak=0;downStreak=0} // 静止/断流：这窗口不算数
+                  statT0=now;desk.drawnWin=0;
+                }
+              }
               if(sec>=5){desk.frames=0;desk.drawn=0;desk.bytes=0;desk.seqGot=0;desk.seqGap=0;desk.t0=now}
             }
           }
@@ -2913,14 +2957,31 @@ function deskKeysRender(){
   if(needSave)deskKeysSave(deskKeyList);
   deskKeysSync();
 }
+// 同一时刻只跑一轮 flush：先 push 后 return —— 若在发送过程中又有事件进来，
+// 这一轮会在发送完后接着把新排进队列的事件发掉，不会永远卡在「翻页」上。
 async function deskFlush(){
-  if(desk.sending)return;desk.sending=true;
+  if(desk.sending)return;
+  desk.sending=true;
   try{
     while(desk.queue.length){
       const evs=desk.queue.splice(0,100);
       const args={display:+$('#deskDisp').value||0,events:evs};
       const r=await api('/api/desktop/input',args);
-      if(!r.ok){deskToast(deskErrText(r.error));desk.queue=desk.queue.filter(x=>x.type==='up'||x.type==='key_up');break}
+      if(!r.ok){
+        const unk=deskInputUnknown(r.error);
+        if(unk){
+          // 结果未知：这一批可能已生效，不能丢掉后面还没发的按键，也不弹错误。
+          // 只把这次没拿到确认的键抬起来（与其留着卡住，不如放掉，最坏是补按一次）；
+          // 抬起事件插在队首、排在后续新按键之前，避免迟到的 up 把用户重新按下的键又放掉。
+          const rel=[];
+          evs.forEach(x=>{if(x.type==='down'&&x.button)rel.push({type:'up',x:x.x,y:x.y,button:x.button});if(x.type==='key_down'&&x.key)rel.push({type:'key_up',key:x.key})});
+          if(rel.length)desk.queue.unshift(...rel);
+          break;
+        }
+        deskToast(deskErrText(r.error));
+        desk.queue=desk.queue.filter(x=>x.type==='up'||x.type==='key_up');
+        break;
+      }
     }
   }finally{desk.sending=false}
 }

@@ -74,7 +74,8 @@ type Server struct {
 	inputMu      sync.Mutex
 	inputSem     chan struct{}
 	inputErrMu   sync.Mutex
-	inputLastErr string
+	inputLastErr string            // 最近一次被远端明确拒绝的输入，补报一次后清空
+	inputClient  any               // 测试注入用的 DispatchTool 实现；生产恒为 nil
 
 	// SSE 广播
 	sseMu   sync.Mutex
