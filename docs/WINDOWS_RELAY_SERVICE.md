@@ -11,7 +11,7 @@ Windows 版本的 relay 同时支持前台模式和原生 Windows 服务模式�
 
 ## 安装和管理
 
-安装、启动、停止和卸载需要管理员权限。非管理员运行这些命令时，程序会通过 UAC 重新启动相同操作。状态查询不需要管理员权限。
+安装、启动、停止和卸载需要管理员权限。非管理员运行这些命令时，程序会通过 UAC 重新启动相同操作。状态查询不需要管理员权限。普通账户可以从任意目录、任意路径执行 `service status`，结果与安装时的 exe 路径无关。同样适用于协助端（share）的 `remote service status`：普通用户能看到服务状态与协助码是否已生成，协助码内容在该命令里只对已提权的管理员显示。注意这只是该命令的输出策略，不是访问控制：协助码文件（默认 `C:\ProgramData\RemoteAssist\assist_code.json`）当前对本地 Users 可读，服务以 LocalSystem 运行、协助码等同该机的远程控制权，需要更强的隔离时请自行收紧该目录的 ACL。
 
 ```powershell
 .\remote-assist-relay-windows-amd64.exe service install

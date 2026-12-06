@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -14,10 +15,12 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/remote-assist/tool/internal/selfupdate"
+	"github.com/remote-assist/tool/internal/upgradeflags"
 )
 
 const (
@@ -38,6 +41,193 @@ func defaultServiceDataDir() string {
 		pd = `C:\ProgramData`
 	}
 	return filepath.Join(pd, "RemoteAssist")
+}
+
+// 服务句柄访问权限按子命令区分，申请最小权限。x/sys 的 mgr.Connect 请求
+// SC_MANAGER_ALL_ACCESS、mgr.Mgr.OpenService 请求 SERVICE_ALL_ACCESS，普通用户
+// 在连接 SCM 这一步就被拒绝——连只读的 status 都跑不了。这与 exe 从哪个目录
+// 运行无关，换个路径、换个账户一样被拒；按需申请后，status 不开管理员终端也能查，
+// start/stop/uninstall 则只在真正需要写的位置报「权限不足」。
+const (
+	scmAccessManage = windows.SC_MANAGER_CONNECT        // 查询、启停、卸载
+	scmAccessCreate = windows.SC_MANAGER_CREATE_SERVICE // 只有 install 需要建服务
+
+	// Windows 给 Interactive Users 的默认服务 DACL 就带 CC（QUERY_CONFIG），
+	// 所以 status 先按「状态 + 配置」打开，能直接拿到 BinaryPathName；加固镜像
+	// 收回 QUERY_CONFIG 时再降级为只查状态（见 openServiceForStatus）。
+	svcAccessStatus    = windows.SERVICE_QUERY_STATUS | windows.SERVICE_QUERY_CONFIG
+	svcAccessStateOnly = windows.SERVICE_QUERY_STATUS
+	svcAccessStart     = windows.SERVICE_START | windows.SERVICE_QUERY_STATUS
+	svcAccessStop      = windows.SERVICE_STOP | windows.SERVICE_QUERY_STATUS
+	svcAccessDelete    = windows.DELETE | windows.SERVICE_STOP | windows.SERVICE_QUERY_STATUS
+)
+
+// adminHint 把 ERROR_ACCESS_DENIED 翻译成可操作的提示；其它错误原样包装。
+func adminHint(op string, err error) error {
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return fmt.Errorf("权限不足：%s 需要管理员权限，请以「管理员身份」打开终端后重试: %w", op, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+func connectSCM(access uint32) (*mgr.Mgr, error) {
+	h, err := windows.OpenSCManager(nil, nil, access)
+	if err != nil {
+		return nil, adminHint("连接 Windows 服务管理器", err)
+	}
+	return &mgr.Mgr{Handle: h}, nil
+}
+
+func closeSCM(m *mgr.Mgr) {
+	if m != nil && m.Handle != 0 {
+		_ = windows.CloseServiceHandle(m.Handle)
+	}
+}
+
+// openServiceMinimal 以指定权限打开服务；服务不存在时返回 (nil, nil)，
+// 由调用方决定是当作「未安装」还是「无需清理」。
+func openServiceMinimal(m *mgr.Mgr, name string, access uint32) (*mgr.Service, error) {
+	ptr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, fmt.Errorf("service name %q: %w", name, err)
+	}
+	h, err := windows.OpenService(m.Handle, ptr, access)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, adminHint("打开服务 "+name, err)
+	}
+	return &mgr.Service{Name: name, Handle: h}, nil
+}
+
+// openServiceForStatus 以「状态 + 配置」打开服务；DACL 收回了 QUERY_CONFIG 时
+// 自动降级为只查状态。降级后 Config() 会失败，调用方再走注册表 ImagePath。
+func openServiceForStatus(m *mgr.Mgr, name string) (*mgr.Service, error) {
+	s, err := openServiceMinimal(m, name, svcAccessStatus)
+	if err != nil && errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		s, err = openServiceMinimal(m, name, svcAccessStateOnly)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s == nil {
+		return nil, fmt.Errorf("服务 %s 未安装（确认 --name 是否正确；安装用 remote service install）", name)
+	}
+	return s, nil
+}
+
+func requireService(m *mgr.Mgr, name string, access uint32) (*mgr.Service, error) {
+	s, err := openServiceMinimal(m, name, access)
+	if err != nil {
+		return nil, err
+	}
+	if s == nil {
+		return nil, fmt.Errorf("服务 %s 未安装（确认 --name 是否正确；安装用 remote service install）", name)
+	}
+	return s, nil
+}
+
+// statusCodeFile 决定 status 该读哪个协助码文件：显式 --code-file 优先；
+// 否则取服务命令行自己的 --code-file（含升级链上的 --code-file-mirror）。
+// argv 为空表示服务配置没读到（或读到了但解析不出命令），此时返回空串，
+// 由调用方回落到安装默认路径。
+func statusCodeFile(override string, argv []string) string {
+	if strings.TrimSpace(override) != "" {
+		return strings.TrimSpace(override)
+	}
+	return upgradeflags.HostCodeFile(argv)
+}
+
+// isMarkedForDelete 报告 open 失败是否因为服务还在删除流程里（服务名已被占用，
+// 但条目尚未从 SCM 清掉）。这时既不能当作「已安装」去停/删，也不能马上建同名服务。
+func isMarkedForDelete(err error) bool {
+	return errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE)
+}
+
+// waitServiceGone 等 SCM 彻底清掉服务条目；删除中的服务（MARKED_FOR_DELETE）
+// 继续等，只有真正查不到才算完成。
+func waitServiceGone(m *mgr.Mgr, name string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		s, err := openServiceMinimal(m, name, svcAccessStatus)
+		if err != nil && !isMarkedForDelete(err) {
+			return err
+		}
+		if err == nil && s == nil {
+			return nil
+		}
+		if s != nil {
+			s.Close()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("服务 %s 仍处于删除中，请稍后重试（或重启机器后再试）", name)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// serviceCommandLine 把服务命令行拆成 argv，让 status 还原服务真正的可执行文件与
+// --code-file，而不是猜默认路径。解析失败返回 nil，调用方回退。
+//
+// 不对结果做环境变量展开：SCM 返回的 BinaryPathName 已由系统展开过，注册表回退也
+// 只在 ImagePath 是 REG_EXPAND_SZ 时才展开（见 serviceImagePathFromRegistry）。
+// share 参数里的 % 必须保持字面量（例如 --code-file C:\100%data%\a.json），
+// 对整行展开会把参数值改掉，status 就会去读一个 share 从未写过的路径。
+func serviceCommandLine(binaryPath string) []string {
+	binaryPath = strings.TrimSpace(binaryPath)
+	if binaryPath == "" {
+		return nil
+	}
+	argv, err := windows.DecomposeCommandLine(binaryPath)
+	if err != nil {
+		return nil
+	}
+	return argv
+}
+
+// serviceImagePathFromRegistry 从注册表读服务的 ImagePath（即 SCM 的
+// BinaryPathName）。服务 DACL 或 SCM 查询被拒时，HKLM\\SYSTEM\\CurrentControlSet\\
+// Services 下的条目通常仍对 Users 可读——status 因此仍能还原服务自己的可执行文件
+// 与 --code-file，而不是退回猜默认路径。
+//
+// 只在值类型为 REG_EXPAND_SZ 时展开：REG_SZ 里的 % 是字面量，展开会改掉路径。
+func serviceImagePathFromRegistry(name string) (string, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`SYSTEM\CurrentControlSet\Services\`+name, registry.QUERY_VALUE)
+	if err != nil {
+		return "", fmt.Errorf("打开注册表键: %w", err)
+	}
+	defer k.Close()
+	v, typ, err := k.GetStringValue("ImagePath")
+	if err != nil {
+		return "", fmt.Errorf("读取注册表 ImagePath: %w", err)
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", errors.New("注册表 ImagePath 为空")
+	}
+	if typ == registry.EXPAND_SZ {
+		v = expandEnvStrings(v)
+	}
+	return v, nil
+}
+
+// expandEnvStrings 展开 %VAR%；没有占位符或调用失败时原样返回。
+func expandEnvStrings(s string) string {
+	src, err := windows.UTF16PtrFromString(s)
+	if err != nil {
+		return s
+	}
+	n, _ := windows.ExpandEnvironmentStrings(src, nil, 0)
+	if n == 0 {
+		return s
+	}
+	buf := make([]uint16, n)
+	if n, _ = windows.ExpandEnvironmentStrings(src, &buf[0], uint32(len(buf))); n == 0 {
+		return s
+	}
+	return windows.UTF16ToString(buf)
 }
 
 func runServiceCommand(args []string) error {
@@ -84,7 +274,9 @@ func printServiceUsage() {
       停止并卸载服务（需以管理员身份运行）
 
   remote service start | stop | status [--name RemoteAssistShare]
-      启动、停止或查看服务与当前协助码`)
+      启动、停止或查看服务与当前协助码
+      （status 不需要管理员权限，从任何路径执行都可以；普通用户能看到状态与
+       协助码是否已生成，码内容需管理员身份才显示；start/stop 需要管理员权限）`)
 }
 
 // buildServiceRunArgs 构造写入 SCM 的命令行参数（不含 exe 自身）。
@@ -175,32 +367,35 @@ func runServiceInstall(args []string) error {
 	shareArgs = append(shareArgs, extra...)
 	runArgs := buildServiceRunArgs(*svcName, shareArgs)
 
-	m, err := mgr.Connect()
+	m, err := connectSCM(scmAccessCreate)
 	if err != nil {
-		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return errors.New("权限不足：请以「管理员身份」打开终端后再执行 remote service install")
-		}
-		return fmt.Errorf("connect SCM: %w", err)
+		return err
 	}
-	defer m.Disconnect()
+	defer closeSCM(m)
 
 	// 若服务已存在，先停止并删除旧配置再重建，确保路径与参数最新。
-	if existing, err := m.OpenService(*svcName); err == nil {
-		_ = stopServiceAndWait(existing, 10*time.Second)
+	if existing, oerr := openServiceMinimal(m, *svcName, svcAccessDelete); oerr != nil {
+		if !isMarkedForDelete(oerr) {
+			return oerr
+		}
+		// 上一次卸载还没被 SCM 清完：没有可停/可删的条目，等它消失即可。
+		if werr := waitServiceGone(m, *svcName, 15*time.Second); werr != nil {
+			return werr
+		}
+	} else if existing != nil {
+		// 停止失败仍继续重建（Delete 只会标记删除），但要说出来：旧 share 可能还在跑。
+		if stopErr := stopServiceAndWait(existing, 10*time.Second); stopErr != nil {
+			fmt.Fprintf(os.Stderr, "警告：旧服务未在 10 秒内停止（%v），重建后旧进程可能仍在运行\n", stopErr)
+		}
 		if delErr := existing.Delete(); delErr != nil {
 			existing.Close()
 			return fmt.Errorf("delete existing service %s: %w", *svcName, delErr)
 		}
 		existing.Close()
-		// 等待 SCM 完成标记删除。
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			s, oerr := m.OpenService(*svcName)
-			if oerr != nil {
-				break
-			}
-			s.Close()
-			time.Sleep(200 * time.Millisecond)
+		// 等 SCM 真正清掉条目：删除中的服务仍能打开，但 OpenService 返回
+		// ERROR_SERVICE_MARKED_FOR_DELETE，直接 CreateService 会失败。
+		if werr := waitServiceGone(m, *svcName, 15*time.Second); werr != nil {
+			return werr
 		}
 	}
 
@@ -255,24 +450,29 @@ func runServiceUninstall(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	m, err := mgr.Connect()
+	m, err := connectSCM(scmAccessManage)
 	if err != nil {
-		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return errors.New("权限不足：请以「管理员身份」执行 remote service uninstall")
-		}
-		return fmt.Errorf("connect SCM: %w", err)
+		return err
 	}
-	defer m.Disconnect()
+	defer closeSCM(m)
 
-	s, err := m.OpenService(*svcName)
+	s, err := requireService(m, *svcName, svcAccessDelete)
 	if err != nil {
-		return fmt.Errorf("open service %s: %w", *svcName, err)
+		return err
 	}
 	defer s.Close()
 
-	_ = stopServiceAndWait(s, 10*time.Second)
+	// 停止超时仍会调用 Delete（SCM 只是标记删除）。Delete 成功后卸载已经生效，
+	// 所以超时只作警告、不返回错误——否则脚本里的 `uninstall && install` 会中断，
+	// 而服务其实已经卸载。进程可能在重启前继续以 LocalSystem 运行。
+	stopErr := stopServiceAndWait(s, 10*time.Second)
 	if err := s.Delete(); err != nil {
-		return fmt.Errorf("delete service %s: %w", *svcName, err)
+		return adminHint("卸载服务 "+*svcName, err)
+	}
+	if stopErr != nil {
+		fmt.Fprintf(os.Stderr, "警告：服务 %s 的停止未确认（%v）；进程可能在重启前继续运行\n", *svcName, stopErr)
+		fmt.Printf("服务 %s 已卸载（停止未确认，进程可能仍在运行）\n", *svcName)
+		return nil
 	}
 	fmt.Printf("服务 %s 已停止并卸载\n", *svcName)
 	return nil
@@ -284,18 +484,22 @@ func runServiceStart(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	m, err := mgr.Connect()
+	m, err := connectSCM(scmAccessManage)
 	if err != nil {
-		return fmt.Errorf("connect SCM: %w", err)
+		return err
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(*svcName)
+	defer closeSCM(m)
+	s, err := requireService(m, *svcName, svcAccessStart)
 	if err != nil {
-		return fmt.Errorf("open service %s: %w", *svcName, err)
+		return err
 	}
 	defer s.Close()
 	if err := s.Start(); err != nil {
-		return fmt.Errorf("start service %s: %w", *svcName, err)
+		if errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			fmt.Printf("服务 %s 已在运行\n", *svcName)
+			return nil
+		}
+		return adminHint("启动服务 "+*svcName, err)
 	}
 	fmt.Printf("服务 %s 已启动\n", *svcName)
 	return nil
@@ -307,39 +511,39 @@ func runServiceStop(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	m, err := mgr.Connect()
+	m, err := connectSCM(scmAccessManage)
 	if err != nil {
-		return fmt.Errorf("connect SCM: %w", err)
+		return err
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(*svcName)
+	defer closeSCM(m)
+	s, err := requireService(m, *svcName, svcAccessStop)
 	if err != nil {
-		return fmt.Errorf("open service %s: %w", *svcName, err)
+		return err
 	}
 	defer s.Close()
 	if err := stopServiceAndWait(s, 10*time.Second); err != nil {
-		return fmt.Errorf("stop service %s: %w", *svcName, err)
+		return adminHint("停止服务 "+*svcName, err)
 	}
 	fmt.Printf("服务 %s 已停止\n", *svcName)
 	return nil
 }
 
 func runServiceStatus(args []string) error {
-	dataDir := defaultServiceDataDir()
 	fs := flag.NewFlagSet("service status", flag.ContinueOnError)
 	svcName := fs.String("name", defaultWinServiceName, "Windows service name")
-	codeFile := fs.String("code-file", filepath.Join(dataDir, "assist_code.json"), "Assist code file path")
+	codeFileFlag := fs.String("code-file", "", "Override the assist code file (default: read from the service's own command line)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	m, err := mgr.Connect()
+	// status 只要查询权限：普通用户、任意目录、任意账户都能查，不依赖安装时的 exe 路径。
+	m, err := connectSCM(scmAccessManage)
 	if err != nil {
-		return fmt.Errorf("connect SCM: %w", err)
+		return err
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(*svcName)
+	defer closeSCM(m)
+	s, err := openServiceForStatus(m, *svcName)
 	if err != nil {
-		return fmt.Errorf("open service %s: %w", *svcName, err)
+		return err
 	}
 	defer s.Close()
 	st, err := s.Query()
@@ -347,10 +551,109 @@ func runServiceStatus(args []string) error {
 		return fmt.Errorf("query service %s: %w", *svcName, err)
 	}
 	fmt.Printf("服务: %s\n状态: %s\n", *svcName, serviceStateString(st.State))
-	if data, rerr := os.ReadFile(*codeFile); rerr == nil && len(strings.TrimSpace(string(data))) > 0 {
-		fmt.Printf("协助码文件 (%s): %s\n", *codeFile, strings.TrimSpace(string(data)))
+
+	// 协助码与可执行文件都取自服务自己的命令行（含 --code-file），而不是本进程所在
+	// 目录：install 可能用了自定义 --code-file，查询者也可能在完全不同的路径下运行。
+	// 优先 SCM 的 Config；被拒（加固镜像收回了 QUERY_CONFIG）时退回注册表 ImagePath，
+	// 两者是同一个值，不必要求管理员或特定目录。
+	cfg, cfgErr := s.Config()
+	binaryPath := cfg.BinaryPathName
+	configUnreadable := cfgErr != nil
+	if configUnreadable {
+		regPath, regErr := serviceImagePathFromRegistry(*svcName)
+		if regErr != nil {
+			// 两条路都读不到（极少见）：只剩安装默认路径，且必须让用户知道。
+			fmt.Fprintf(os.Stderr, "读取服务配置失败，协助码路径回落到安装默认值（可能不是服务实际写入的位置）：\n")
+			fmt.Fprintf(os.Stderr, "  服务配置: %v\n  注册表: %v\n", cfgErr, regErr)
+		}
+		binaryPath = regPath
 	}
+	// 解析不出命令行有两种原因：配置读不到（上面已说明），或者服务本身没有配
+	// 可执行路径（驱动类或异常条目）。后者不是「读不到」，措辞必须分开，
+	// 否则会把排查方向引到权限上。
+	argv := serviceCommandLine(binaryPath)
+	configRead := len(argv) > 0
+	switch {
+	case configRead:
+		fmt.Printf("可执行文件: %s\n", argv[0])
+	case !configUnreadable && strings.TrimSpace(binaryPath) == "":
+		fmt.Fprintf(os.Stderr, "服务未配置可执行路径，协助码路径回落到安装默认值（可能不是服务实际写入的位置）\n")
+	case !configUnreadable:
+		fmt.Fprintf(os.Stderr, "服务命令行无法解析，协助码路径回落到安装默认值（可能不是服务实际写入的位置）: %q\n", binaryPath)
+	}
+	// codeFile 为空有两种含义：服务命令行里确实没有 --code-file（无从显示），
+	// 或者配置读不到（回落到安装默认路径，并在上面的 stderr 说明原因）。
+	codeFile := statusCodeFile(*codeFileFlag, argv)
+	if codeFile == "" && configRead {
+		return nil
+	}
+	// 协助码等于这台机器的远程控制权（服务以 LocalSystem 运行，可操控锁屏与 UAC）。
+	// 服务状态本身对普通用户可见，码只给已提权的调用者看；未提权时仍报「已生成/
+	// 未生成」，只是不打印内容。注意这是本命令的输出策略，不是文件访问控制——
+	// 协助码文件本身的 ACL 未加固（见文档）。
+	reveal := windows.GetCurrentProcessToken().IsElevated()
+	writeServiceCodeFile(os.Stdout, codeFile, reveal)
 	return nil
+}
+
+// defaultServiceCodeFile 返回 status 在「配置读不到」时使用的协助码默认路径。
+func defaultServiceCodeFile() string {
+	return filepath.Join(defaultServiceDataDir(), "assist_code.json")
+}
+
+// writeServiceCodeFile 输出服务写入的协助码；codeFile 为空表示没能从服务配置里
+// 取到路径，回落到安装默认路径，并在 stdout 明确标注——否则可能打印出旧安装残留的
+// 过期协助码。具体原因（配置读不到 / 没配可执行路径 / 命令行解析失败）由调用方在
+// stderr 说明，这里只用中性措辞，避免把权限问题写进每一种情况。
+// reveal=false 时只报「已生成/未生成/内容为空/读取失败」，不打印内容。
+//
+// 「不打印」只是本命令的输出策略，不是访问控制：协助码文件当前对本地 Users 可读，
+// 所以措辞不能说成「仅管理员可见」。
+func writeServiceCodeFile(w io.Writer, codeFile string, reveal bool) {
+	if codeFile == "" {
+		codeFile = defaultServiceCodeFile()
+		fmt.Fprintf(w, "（以下为安装默认路径，可能不是服务实际写入的位置；原因见上方提示）\n")
+	}
+	code, state, readErr := readServiceCodeFile(codeFile)
+	if reveal && state == codeStatePresent {
+		fmt.Fprintf(w, "协助码文件 (%s): %s\n", codeFile, code)
+		return
+	}
+	switch state {
+	case codeStatePresent:
+		fmt.Fprintf(w, "协助码文件 (%s): 已生成（内容需管理员身份查看）\n", codeFile)
+		fmt.Fprintln(w, "（以「管理员身份」运行 remote service status 可显示内容）")
+	case codeStateEmpty:
+		fmt.Fprintf(w, "协助码文件 (%s): 内容为空\n", codeFile)
+	case codeStateMissing:
+		fmt.Fprintf(w, "协助码文件 (%s): 未生成\n", codeFile)
+	default:
+		fmt.Fprintf(w, "协助码文件 (%s): 读取失败: %v\n", codeFile, readErr)
+	}
+}
+
+const (
+	codeStateMissing = iota
+	codeStateEmpty
+	codeStatePresent
+	codeStateUnreadable
+)
+
+// readServiceCodeFile 读协助码并归类；内容本身只用于确认是否为空。
+// unreadable 保留原始错误：读取失败往往是权限问题，直接吞掉会让用户无法判断
+// 是「没生成」还是「没权限」。
+func readServiceCodeFile(path string) (string, int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", codeStateMissing, nil
+		}
+		return "", codeStateUnreadable, err
+	}
+	if code := strings.TrimSpace(string(data)); code != "" {
+		return code, codeStatePresent, nil
+	}
+	return "", codeStateEmpty, nil
 }
 
 func serviceStateString(state svc.State) string {
@@ -380,17 +683,17 @@ func stopServiceAndWait(s *mgr.Service, timeout time.Duration) error {
 		if errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("请求停止失败: %w", err)
 	}
 	deadline := time.Now().Add(timeout)
 	for st.State != svc.Stopped {
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timeout waiting for service stop (state=%s)", serviceStateString(st.State))
+			return fmt.Errorf("超过 %s 仍未停止（当前状态 %s）", timeout, serviceStateString(st.State))
 		}
 		time.Sleep(250 * time.Millisecond)
 		st, err = s.Query()
 		if err != nil {
-			return err
+			return fmt.Errorf("查询停止进度失败: %w", err)
 		}
 	}
 	return nil

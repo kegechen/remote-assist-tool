@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -76,6 +77,56 @@ func systemctl(subcommand string, args ...string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// systemctlWithStderr 执行 systemctl：stdout 直接透传，stderr 同时留一份，
+// 失败提示要判断 systemctl 究竟报了什么。
+func systemctlWithStderr(subcommand string, args ...string) (string, error) {
+	var buf strings.Builder
+	cmd := exec.Command("systemctl", append([]string{subcommand}, args...)...)
+	// 固定 C locale：只有这样才能可靠识别 "Access denied"。systemctl 的错误文本
+	// 经 gettext 本地化，中文环境下是「权限不够」之类，按英文匹配会漏报。
+	// 先剔除继承来的 LC_ALL/LANG：go 的 dedupEnv 在 Linux 上保留**最后**一次出现的
+	// 键，但 glibc getenv 取第一个，重复项会让强设不生效。
+	cmd.Env = withCLocale(os.Environ())
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, &buf)
+	err := cmd.Run()
+	return buf.String(), err
+}
+
+// withCLocale 返回把 LC_ALL/LANG 固定为 C 的环境变量列表，其余变量保持不变。
+func withCLocale(env []string) []string {
+	out := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LANG=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LC_ALL=C", "LANG=C")
+}
+
+// permissionHint 只在 systemctl 明确报权限问题时补一句 sudo 提示。unit 不存在、
+// 名字打错、服务自身启动失败都不是 sudo 能解决的，给了反而误导。
+func permissionHint(sub, stderrText string) string {
+	if os.Geteuid() == 0 {
+		return ""
+	}
+	lower := strings.ToLower(stderrText)
+	// systemctl 已按 LC_ALL=C 运行，命中英文即可；中文 marker 兼容 polkit 自己
+	// 本地化的提示（polkit 不在 systemctl 进程里，不受 LC_ALL 影响）。
+	// 不匹配裸 "polkit"：任何提到它的失败都会被引向 sudo，而多数与权限无关。
+	for _, marker := range []string{
+		"access denied", "permission denied", "not authorized",
+		"interactive authentication required", "authentication is required",
+		"权限不足", "权限不够", "需要认证", "需要授权", "需要 root",
+	} {
+		if strings.Contains(lower, marker) {
+			return fmt.Sprintf("（系统级服务需要 root 权限，请用 sudo remote service %s 重试）", sub)
+		}
+	}
+	return ""
 }
 
 func unitFilePath(name string) string {
@@ -415,8 +466,8 @@ func runServiceStart(args []string) error {
 	if err := validServiceName(name); err != nil {
 		return err
 	}
-	if err := systemctl("start", name+".service"); err != nil {
-		return fmt.Errorf("start service %s: %w", name, err)
+	if stderrText, err := systemctlWithStderr("start", name+".service"); err != nil {
+		return fmt.Errorf("start service %s: %w%s", name, err, permissionHint("start", stderrText))
 	}
 	fmt.Printf("服务 %s 已启动\n", name)
 	return nil
@@ -432,8 +483,8 @@ func runServiceStop(args []string) error {
 	if err := validServiceName(name); err != nil {
 		return err
 	}
-	if err := systemctl("stop", name+".service"); err != nil {
-		return fmt.Errorf("stop service %s: %w", name, err)
+	if stderrText, err := systemctlWithStderr("stop", name+".service"); err != nil {
+		return fmt.Errorf("stop service %s: %w%s", name, err, permissionHint("stop", stderrText))
 	}
 	fmt.Printf("服务 %s 已停止\n", name)
 	return nil
