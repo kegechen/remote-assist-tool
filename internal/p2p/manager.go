@@ -7,6 +7,7 @@ import (
 	"log"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -242,15 +243,33 @@ func (p *P2PManager) Start(sessionID string, isShare bool) (<-chan P2PResult, er
 	// standalone/loopback relay：保持不做 STUN（下发列表非空时除外）。
 	if p.stunServer != "" || len(p.stunCandidates) > 0 {
 		candidates := MergeSTUNCandidates(p.stunServer, p.stunCandidates, p.fallbackSTUN)
-		probes, err := p.discoverAcrossNICs(candidates, altIPs)
+		outcome, err := p.discoverAcrossNICs(candidates, altIPs)
 		if err != nil {
 			log.Printf("STUN discovery failed (%v), will try without public address", err)
 		} else {
+			probes := outcome.probes
 			p.publicAddr = probes[0].Mapped
 			p.stunUsed = probes[0].Server
 			p.stunElapsed = probes[0].Elapsed
-			log.Printf("Discovered public address %v via %s in %v (%d answers from %d STUN candidates)",
-				p.publicAddr, p.stunUsed, p.stunElapsed.Round(time.Millisecond), len(probes), len(candidates))
+			// 候选里包含 relay:3478；relay 没开 --stun（默认不开）或安全组没放行 UDP 时它
+			// 必然不通，但竞速是并行的，别的候选先答就不影响结果。成功时也点名没答的候选，
+			// 现场一看就知道是不是 relay 的 3478。措辞只说「在用网卡上没答」，不冒充拒绝：
+			// 跨境公共 STUN 常在竞速收尾的宽限期之后才回。
+			var notes []string
+			if len(outcome.unanswered) > 0 {
+				notes = append(notes, "no answer on the NIC in use: "+strings.Join(outcome.unanswered, ", "))
+			}
+			if len(outcome.unresolved) > 0 {
+				notes = append(notes, "unresolved: "+strings.Join(outcome.unresolved, ", "))
+			}
+			if len(notes) > 0 {
+				log.Printf("Discovered public address %v via %s in %v (%d answers from %d STUN candidates; %s)",
+					p.publicAddr, p.stunUsed, p.stunElapsed.Round(time.Millisecond), len(probes), len(candidates),
+					strings.Join(notes, "; "))
+			} else {
+				log.Printf("Discovered public address %v via %s in %v (%d answers from %d STUN candidates)",
+					p.publicAddr, p.stunUsed, p.stunElapsed.Round(time.Millisecond), len(probes), len(candidates))
+			}
 
 			// NAT 类型：用竞速里两台不同 IP、映射 IP 相同的服务器看到的映射端口判定（同一个主
 			// socket，比旧的临时 socket 探测更准，也省一轮查询）。凑不够两台可比的应答时按
@@ -288,9 +307,19 @@ const maxProbeNICs = 3
 const defaultPreferredNICGrace = 1500 * time.Millisecond
 
 type nicRace struct {
-	conn   *net.UDPConn
-	probes []STUNProbe
-	err    error
+	conn    *net.UDPConn
+	outcome raceOutcome
+	err     error
+}
+
+// nicFailureLine 格式化一块网卡上 STUN 竞速整体失败的日志。首选之外的网卡只是候选，
+// 它失败（典型是 host-only 网卡没默认路由，sendto 直接 ENETUNREACH）不影响结果，
+// 不能写得像 STUN 整体失败。
+func nicFailureLine(primary bool, addr net.Addr, err error) string {
+	if primary {
+		return fmt.Sprintf("STUN: preferred NIC %v: %v", addr, err)
+	}
+	return fmt.Sprintf("STUN: alternate NIC %v: %v (ignored unless the NIC in use fails)", addr, err)
 }
 
 // discoverAcrossNICs 在 p.localConn（首选网卡）和 altIPs 各自的新 socket 上并行做 STUN 竞速，
@@ -302,7 +331,7 @@ type nicRace struct {
 //
 // 改绑在 tunnelMu 下替换 p.localConn / p.localAddr：Close 可能与 Start 并发（help 在 Start
 // 之前就把 manager 登记给了 teardown），它在同一把锁下回收 localConn。
-func (p *P2PManager) discoverAcrossNICs(servers []string, altIPs []net.IP) ([]STUNProbe, error) {
+func (p *P2PManager) discoverAcrossNICs(servers []string, altIPs []net.IP) (raceOutcome, error) {
 	if len(altIPs) > maxProbeNICs {
 		altIPs = altIPs[:maxProbeNICs]
 	}
@@ -317,14 +346,14 @@ func (p *P2PManager) discoverAcrossNICs(servers []string, altIPs []net.IP) ([]ST
 		conns = append(conns, c)
 	}
 	if len(conns) == 1 {
-		return RaceDiscover(primary, servers, p.raceOpts)
+		return raceDiscover(primary, servers, p.raceOpts)
 	}
 
 	results := make(chan nicRace, len(conns))
 	for _, c := range conns {
 		go func(c *net.UDPConn) {
-			probes, err := RaceDiscover(c, servers, p.raceOpts)
-			results <- nicRace{conn: c, probes: probes, err: err}
+			outcome, err := raceDiscover(c, servers, p.raceOpts)
+			results <- nicRace{conn: c, outcome: outcome, err: err}
 		}(c)
 	}
 
@@ -340,10 +369,14 @@ func (p *P2PManager) discoverAcrossNICs(servers []string, altIPs []net.IP) ([]ST
 		case r := <-results:
 			pending--
 			if r.err != nil {
-				log.Printf("STUN: NIC %v: %v", r.conn.LocalAddr(), r.err)
+				// 首选之外的网卡都只是候选：它的失败（典型是 host-only 网卡没默认路由，
+				// sendto 直接 ENETUNREACH）不影响结果，写成 info 级别的提示，别让人当成
+				// STUN 整体失败。首选网卡失败也不在这里下结论——下面看有没有备选能顶上。
+				// 全部失败时由下面的汇总/返回错误给出结论。
+				log.Print(nicFailureLine(r.conn == primary, r.conn.LocalAddr(), r.err))
 			} else {
-				log.Printf("STUN: NIC %v answered via %s in %v", r.conn.LocalAddr(), r.probes[0].Server,
-					r.probes[0].Elapsed.Round(time.Millisecond))
+				log.Printf("STUN: NIC %v answered via %s in %v", r.conn.LocalAddr(), r.outcome.probes[0].Server,
+					r.outcome.probes[0].Elapsed.Round(time.Millisecond))
 			}
 			if r.conn == primary {
 				primaryDone = true
@@ -394,13 +427,13 @@ func (p *P2PManager) discoverAcrossNICs(servers []string, altIPs []net.IP) ([]ST
 		}
 	}
 	if chosen == nil {
-		return nil, primaryErr
+		return raceOutcome{}, primaryErr
 	}
 	if keep != primary {
 		log.Printf("STUN: no answer on preferred NIC %v (%v); switching to %v where STUN answered",
 			primary.LocalAddr(), primaryErr, p.localAddr)
 	}
-	return chosen.probes, nil
+	return chosen.outcome, nil
 }
 
 func (p *P2PManager) advertiseAddr() error {

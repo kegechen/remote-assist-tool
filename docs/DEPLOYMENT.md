@@ -38,6 +38,14 @@ echo $! > /opt/remote-assist/relay.pid
 
 如果本机 UDP 3478 对外不可达（例如云厂商安全组未放行 UDP、又改不了），用 `--advertise-stun host:port[,host:port...]`（Windows 服务配置为 `advertise_stun`；单播 IPv4 或域名，最多 4 个，客户端会丢弃的值启动时直接报错）让新版客户端改用别处可达的 STUN 发现公网地址，例如 `--advertise-stun 23.95.78.14:3478,stun.chat.bilibili.com:3478,stun.cloudflare.com:3478`。客户端会把它们与 relay:3478、内置公共 STUN 一起竞速，谁先应答用谁；UDP 中继兜底仍只走本机的 `--stun`。
 
+**排障：确认 3478 到底通不通。** STUN 监听默认是关的（`DefaultSTUNAddr = ""`，帮助里的 `:3478` 只是示例），没加 `--stun :3478` 时 3478 上根本没有进程（UDP 无人监听时内核回 ICMP 端口不可达，Windows 上底层即 `WinError 10054`；Go 客户端日志里通常只表现为该候选 no-reply/超时）。加了 `--stun :3478` 后仍不通，按顺序查：
+
+1. 进程是否真在听：`ss -ulpn | grep 3478`，日志里有没有 `STUN server listening on 0.0.0.0:3478`；
+2. 云安全组/主机防火墙是否放行了 **3478/udp**。安全组通常按端口放行，临时监听一个没放行的随机 UDP 端口收不到包属预期，不能据此推断「UDP 整体被拦」；
+3. 从外部发 STUN Binding Request（32 字节即可）看有没有应答，应答来自 3478 即通。
+
+客户端日志里 `STUN: alternate NIC <网卡>: ... send-failed` 是**备选网卡**发不出去（例如 VirtualBox host-only 网卡没有默认路由），首选网卡照常 `answered via ...` 时属正常、可忽略；首选网卡先应答时这一行可能根本不会打印。首选网卡自己失败是 `STUN: preferred NIC ...`。`send-failed` 后面的 errno 文本可区分「没路由」与「被防火墙拦」。公网地址发现成功时若个别候选在竞速收尾前没应答，日志会以 `no answer on the NIC in use: ...` 点名；跨境公共 STUN 常在宽限期之后才回，不等于它挂了。
+
 ## 节点模式加入节点列表
 
 节点模式让 relay 在官方签名的节点列表里登记自己，客户端不写 `--server` 时就能选到它，协助码首位也会变成该节点的前缀。开启前先准备好 TLS 证书（公网域名、有效期）、稳定地址和持久化目录；运营者把证书公钥和节点信息提交给管理员，不要把私钥发给任何人。

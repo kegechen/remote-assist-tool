@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -146,7 +148,8 @@ type raceTarget struct {
 	sentAt   time.Time // 首包时刻，重传以它为基准
 	resends  int
 	answered bool
-	dead     bool // 首包就发不出去（如本机无路由），不会有应答；不区分瞬时错误，属已知取舍
+	dead     bool  // 首包就发不出去（如本机无路由），不会有应答；不区分瞬时错误，属已知取舍
+	sendErr  error // 首包 sendto 的错误（dead 为真时有效），只用于失败诊断
 }
 
 type resolvedTarget struct {
@@ -155,13 +158,28 @@ type resolvedTarget struct {
 	addr   *net.UDPAddr
 }
 
-// RaceDiscover 在主 socket 上同时向所有候选发 Binding Request，按到达顺序返回应答
+// raceOutcome 是一块网卡上一次竞速的完整结果：应答，以及没应答的候选（含因解析到同一
+// 地址被合并成别名的名字）和解析不了的候选。后两项只用于成功路径的诊断日志；全部失败
+// 时错误信息由 raceSummary 给出，两者不重复。
+type raceOutcome struct {
+	probes     []STUNProbe
+	unanswered []string
+	unresolved []string
+}
+
+// RaceDiscover 在给定 socket 上竞速发现公网地址，只返回应答。
+func RaceDiscover(conn *net.UDPConn, servers []string, opts RaceOptions) ([]STUNProbe, error) {
+	out, err := raceDiscover(conn, servers, opts)
+	return out.probes, err
+}
+
+// raceDiscover 在主 socket 上同时向所有候选发 Binding Request，按到达顺序返回应答
 // （第一个就是采用的公网地址）。必须用打洞的那个 socket：映射是按 socket 建立的。
 //
 // 应答按 96 位随机 TID 认领（与旧实现一致，旧实现不校验来源）。来源地址不是请求目标
 // 时仍接受并记一行日志：多 IP 的 STUN 主机可能从另一个地址回包，严格比对会让它
 // 静默「不通」。调用方须保证此时没有别的 goroutine 在读这个 socket。
-func RaceDiscover(conn *net.UDPConn, servers []string, opts RaceOptions) ([]STUNProbe, error) {
+func raceDiscover(conn *net.UDPConn, servers []string, opts RaceOptions) (raceOutcome, error) {
 	start := time.Now()
 	deadline := start.Add(opts.Deadline)
 
@@ -229,6 +247,7 @@ func RaceDiscover(conn *net.UDPConn, servers []string, opts RaceOptions) ([]STUN
 				targets = append(targets, t)
 				if _, err := conn.WriteToUDP(t.req, t.addr); err != nil {
 					t.dead = true
+					t.sendErr = err
 				}
 			default:
 				break drain
@@ -278,7 +297,7 @@ func RaceDiscover(conn *net.UDPConn, servers []string, opts RaceOptions) ([]STUN
 				continue
 			}
 			if errors.Is(err, net.ErrClosed) {
-				return nil, err
+				return raceOutcome{}, err
 			}
 			// 其它瞬时错误（如 Windows 上的 ICMP 端口不可达）：稍等再读，避免空转。
 			time.Sleep(5 * time.Millisecond)
@@ -298,10 +317,11 @@ func RaceDiscover(conn *net.UDPConn, servers []string, opts RaceOptions) ([]STUN
 		probes = append(probes, STUNProbe{Server: t.server, ServerIP: t.addr.IP.String(), Mapped: mapped, Elapsed: time.Since(start)})
 	}
 
+	out := raceOutcome{probes: probes, unanswered: unansweredTargets(targets), unresolved: unresolved}
 	if len(probes) == 0 {
-		return nil, fmt.Errorf("%w: %s", ErrSTUNTimeout, raceSummary(targets, unresolved))
+		return out, fmt.Errorf("%w: %s", ErrSTUNTimeout, raceSummary(targets, unresolved))
 	}
-	return probes, nil
+	return out, nil
 }
 
 // claimResponse 按 TID 把应答认领给尚未应答的目标，返回目标与映射地址；不是 Binding
@@ -324,6 +344,28 @@ func claimResponse(targets []*raceTarget, data []byte) (*raceTarget, *net.UDPAdd
 	return nil, nil
 }
 
+// raceTargetState 描述一个目标的结局：发不出去（带 errno 文本）、没有应答，以及被合并
+// 成别名的其它名字。
+func raceTargetState(t *raceTarget) string {
+	state := "no-reply"
+	var notes []string
+	if t.dead {
+		state = "send-failed"
+		// sendto 的真实 errno 决定现场怎么修：ENETUNREACH/EHOSTUNREACH 是这块网卡没有出路，
+		// EACCES 多半是防火墙/VPN 拦了。只有文本、不带平台专有的数字码。
+		if e := sendErrText(t.sendErr); e != "" {
+			notes = append(notes, e)
+		}
+	}
+	if len(t.aliases) > 0 {
+		notes = append(notes, "also "+strings.Join(t.aliases, ", "))
+	}
+	if len(notes) > 0 {
+		state += "(" + strings.Join(notes, "; ") + ")"
+	}
+	return t.server + "=" + state
+}
+
 // raceSummary 列出每个候选的结局，供「全部失败」时定位：解析不了、发不出去、没有应答。
 func raceSummary(targets []*raceTarget, unresolved []string) string {
 	var parts []string
@@ -331,19 +373,41 @@ func raceSummary(targets []*raceTarget, unresolved []string) string {
 		parts = append(parts, s+"=unresolved")
 	}
 	for _, t := range targets {
-		state := "no-reply"
-		if t.dead {
-			state = "send-failed"
-		}
-		if len(t.aliases) > 0 {
-			state += "(also " + strings.Join(t.aliases, ", ") + ")"
-		}
-		parts = append(parts, t.server+"="+state)
+		parts = append(parts, raceTargetState(t))
 	}
 	if len(parts) == 0 {
 		return "no STUN candidates"
 	}
 	return "no STUN server answered (" + strings.Join(parts, ", ") + ")"
+}
+
+// unansweredTargets 汇总没有应答的候选（按候选列表顺序），格式与 raceSummary 相同。
+// 与按名字比对不同，被合并成别名而其实已经应答的目标不会出现在这里：典型误报是 relay
+// 的域名与 IP 字面量解析到同一地址，同一份请求只发了一次、也只答了一次。
+func unansweredTargets(targets []*raceTarget) []string {
+	sorted := append([]*raceTarget(nil), targets...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].index < sorted[j].index })
+	var out []string
+	for _, t := range sorted {
+		if t.answered {
+			continue
+		}
+		out = append(out, raceTargetState(t))
+	}
+	return out
+}
+
+// sendErrText 取首包错误的简短文本：优先内层 errno（如 "network is unreachable"），
+// 取不到时退回整条错误。只用在失败诊断里，不怕长。
+func sendErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	return err.Error()
 }
 
 func minTime(a, b time.Time) time.Time {

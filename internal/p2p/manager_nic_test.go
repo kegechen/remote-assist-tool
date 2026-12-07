@@ -1,7 +1,10 @@
 package p2p
 
 import (
+	"fmt"
+	"log"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,6 +51,30 @@ func startNICManager(t *testing.T, stun string, ips []string) (*P2PManager, *cap
 	return mgr, relay, time.Since(start)
 }
 
+// captureLog 收集测试期间的 log 输出，返回「停止收集并取回输出」的函数。先还原输出
+// （SetOutput 会等手上的写完成）、再读缓冲，避免和后台 goroutine 的日志竞争；t.Cleanup
+// 兜底，用例提前返回也不会把输出留在测试缓冲里。
+func captureLog(t *testing.T) func() string {
+	t.Helper()
+	var buf strings.Builder
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	stopped := false
+	var out string
+	stop := func() string {
+		if !stopped {
+			stopped = true
+			log.SetOutput(prevOut)
+			log.SetFlags(prevFlags)
+			out = buf.String()
+		}
+		return out
+	}
+	t.Cleanup(func() { stop() })
+	return stop
+}
+
 // 默认首选网卡（全隧道 VPN 接管了默认路由时就是 VPN 网卡）上 STUN 全部无应答、另一块
 // 网卡能通：应改绑到能通的那块并上报它拿到的公网地址，而不是带着空公网地址退回中转。
 func TestManagerSwitchesToNICWhereSTUNAnswers(t *testing.T) {
@@ -73,10 +100,25 @@ func TestManagerSwitchesToNICWhereSTUNAnswers(t *testing.T) {
 }
 
 // 首选网卡能通时保持原行为：用首选，且不等其它网卡的竞速跑满时限。
+// 首选拿到应答后，备选网卡上的失败只是噪音（现场里很常见：VirtualBox host-only 网卡
+// 没默认路由，sendto 直接 ENETUNREACH）：日志里不能出现看起来像 STUN 整体失败的
+// "STUN timeout"，要说明是「不在用的备选网卡」。
 func TestManagerKeepsPreferredNICWhenItAnswers(t *testing.T) {
 	good := nonLoopbackIPv4(t)
 	live := fakeSTUN(t, good, replyOnlyFrom(good), nil)
 
+	logs := captureLog(t)
+	defer func() {
+		out := logs()
+		// alternate 行只在首选应答前恰好收到备选的失败结果时才打印：首选一应答就直接
+		// 选中退出，不再收备选结果。所以只查反向条件——出现 "STUN timeout" 的行必须
+		// 同时说明是「不在用的网卡」，不能读成 STUN 整体失败。
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "STUN timeout") && !strings.Contains(line, "ignored unless the NIC in use fails") {
+				t.Errorf("alternate NIC failure must not read as a STUN-wide timeout: %s", line)
+			}
+		}
+	}()
 	mgr, relay, elapsed := startNICManager(t, live, []string{good, "127.0.0.1"})
 
 	if elapsed > time.Second {
@@ -88,6 +130,21 @@ func TestManagerKeepsPreferredNICWhenItAnswers(t *testing.T) {
 	}
 	if got := mgr.localConn.LocalAddr().(*net.UDPAddr).IP.String(); got != good {
 		t.Fatalf("socket bound to %s, want %s", got, good)
+	}
+}
+
+// 备选网卡的失败要写明「不在用的网卡、可忽略」；首选网卡失败则按首选说，不加这句。
+func TestNICFailureLineWording(t *testing.T) {
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	err := fmt.Errorf("%w: no STUN server answered", ErrSTUNTimeout)
+
+	alt := nicFailureLine(false, addr, err)
+	if !strings.Contains(alt, "alternate NIC") || !strings.Contains(alt, "ignored unless the NIC in use fails") {
+		t.Fatalf("alternate line = %q, want it marked as the NIC not in use", alt)
+	}
+	pref := nicFailureLine(true, addr, err)
+	if !strings.Contains(pref, "preferred NIC") || strings.Contains(pref, "ignored unless") {
+		t.Fatalf("preferred line = %q, want a plain preferred-NIC failure", pref)
 	}
 }
 

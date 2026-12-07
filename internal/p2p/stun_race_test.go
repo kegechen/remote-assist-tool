@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -304,6 +305,51 @@ func TestRaceDiscoverAllSendFailedReturnsImmediately(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("returned after %v; nothing can answer, must not wait for the deadline", elapsed)
+	}
+}
+
+// send-failed 后面带上首包的 errno 文本：现场日志一眼能分清「网卡没路由」和「被防火墙拦了」。
+func TestRaceSummaryCarriesSendErrno(t *testing.T) {
+	// 不依赖本机真能造出 sendto 失败：直接把目标标成 dead 并挂上首包错误。
+	unreachable := &net.OpError{Op: "write", Net: "udp", Err: syscall.ENETUNREACH}
+	targets := []*raceTarget{
+		{server: "192.0.2.10:3478", dead: true, sendErr: unreachable},
+		{server: "dead.example:3478"},
+	}
+	got := raceSummary(targets, nil)
+	if !strings.Contains(got, "192.0.2.10:3478=send-failed(no route to host)") &&
+		!strings.Contains(got, "192.0.2.10:3478=send-failed(network is unreachable)") {
+		t.Fatalf("summary %q lacks the errno text after send-failed", got)
+	}
+	if !strings.Contains(got, "dead.example:3478=no-reply") {
+		t.Fatalf("summary %q changed the silent-target label", got)
+	}
+}
+
+// 成功路径的「没应答」清单按目标（含别名）算：解析到同一地址、只答了一次的名字不能
+// 误报；没应答的按候选顺序列出。
+func TestUnansweredTargetsSkipsAnsweredAliases(t *testing.T) {
+	unreachable := &net.OpError{Op: "write", Net: "udp", Err: syscall.ENETUNREACH}
+	targets := []*raceTarget{
+		{server: "slow.example:3478", index: 2},
+		{server: "relay.example:3478", index: 0, answered: true,
+			aliases: []string{"198.51.100.7:3478"}},
+		{server: "dead.example:3478", index: 1, dead: true, sendErr: unreachable},
+	}
+	got := unansweredTargets(targets)
+	if len(got) != 2 {
+		t.Fatalf("unanswered = %v, want the two silent targets only", got)
+	}
+	if !strings.HasPrefix(got[0], "dead.example:3478=send-failed(") {
+		t.Fatalf("first = %q, want the dead target (candidate order)", got[0])
+	}
+	if got[1] != "slow.example:3478=no-reply" {
+		t.Fatalf("second = %q, want the silent target", got[1])
+	}
+	for _, s := range got {
+		if strings.Contains(s, "relay.example") || strings.Contains(s, "198.51.100.7") {
+			t.Fatalf("answered target (with alias) reported as unanswered: %v", got)
+		}
 	}
 }
 
