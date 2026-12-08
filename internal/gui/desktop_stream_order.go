@@ -101,7 +101,10 @@ func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
 		// 静止时它可能是唯一的流量。顺带推动一次缓冲：画面停住时若有一帧正等着缺口
 		// 补齐，全靠下一次到达来触发就太晚了。
 		out := r.drainLocked(now)
-		if !r.degraded {
+		// 保活帧来自两条路、顺序不定：只允许把 lastSeq 单调往前推，且降级期间不动它
+		// ——降级用的是「按到达顺序」的那套状态，lastSeq 是恢复重排时的起点，被一个
+		// 迟到的心跳拉回去会导致起点落在已交付帧之前。
+		if !r.degraded && seq > r.lastSeq {
 			r.lastSeq = seq
 		}
 		return append(out, pkt)
