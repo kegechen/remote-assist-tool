@@ -167,6 +167,52 @@ func TestHEVCAnnexBNALUtils(t *testing.T) {
 	}
 }
 
+func TestMdatToAnnexBHandlesAnnexBNativeMdat(t *testing.T) {
+	// 部分硬件编码器（远端实测 ffmpeg 4.1.9 + hevc_vaapi/h264_vaapi，movflags=
+	// frag_every_frame）写出的 mdat 直接就是 Annex-B 起始码，而不是 AVCC 长度前缀。
+	// 若一律按 AVCC 拆，会被 00 00 00 01 解释成「长度 1」，只剩一个 AUD 字节，
+	// 关键帧与参数集全部丢失 → 前端拿不到 keyframe → 画面永远不出现。
+	hevcAnnexB := []byte{
+		0, 0, 0, 1, 0x46, 0x01, 0x10, // AUD_NUT
+		0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, // VPS (32)
+		0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, // SPS (33)
+		0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72, // PPS (34)
+		0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x08, 0x11, 0x22, // IDR_W_RADL (19)
+	}
+	got := mdatToAnnexB(hevcAnnexB)
+	if !hevcHasIDR(got) {
+		t.Fatalf("Annex-B mdat 应保留 IDR，实际输出 %d 字节: %x", len(got), got)
+	}
+	vps, sps, pps := extractHEVCParamSets(got)
+	if len(vps) == 0 || len(sps) == 0 || len(pps) == 0 {
+		t.Fatalf("Annex-B mdat 应保留 VPS/SPS/PPS: %x", got)
+	}
+
+	// h264_vaapi 同理：起始码 mdat 里的 SPS/PPS/IDR 必须保留
+	avcAnnexB := []byte{
+		0, 0, 0, 1, 0x67, 0x64, 0x40, 0x1F, // SPS
+		0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80, // PPS
+		0, 0, 0, 1, 0x65, 0x88, 0x84, 0x01, // IDR
+	}
+	got264 := mdatToAnnexB(avcAnnexB)
+	if !annexBHasIDR(got264) {
+		t.Fatalf("Annex-B mdat 应保留 H.264 IDR，实际输出 %d 字节: %x", len(got264), got264)
+	}
+	if sps, pps := extractSPSPPS(got264); len(sps) == 0 || len(pps) == 0 {
+		t.Fatalf("Annex-B mdat 应保留 SPS/PPS: %x", got264)
+	}
+
+	// AVCC 长度前缀格式必须照旧正确处理
+	avcc := []byte{
+		0, 0, 0, 4, 0x42, 0x01, 0x01, 0x01, // 4 字节 NAL
+		0, 0, 0, 6, 0x26, 0x01, 0xAF, 0x08, 0x11, 0x22, // 6 字节 NAL
+	}
+	gotAvcc := mdatToAnnexB(avcc)
+	if !hevcHasIDR(gotAvcc) || len(gotAvcc) != 4+4+4+6 {
+		t.Fatalf("AVCC mdat 解析回归: %x", gotAvcc)
+	}
+}
+
 func TestSelectVideoCodecNameH265AndH264(t *testing.T) {
 	avail := map[string]bool{"hevc_mf": true, "libx265": true, "h264_mf": true, "libx264": true}
 	if got := selectVideoCodecName("h265", "libx265", avail, alwaysUsable); got != "libx265" {

@@ -472,9 +472,13 @@ func (e *ffmpegVideoEncoder) readMP4Boxes(r io.Reader) {
 		case "moov":
 			e.parseMoovParamSets(body)
 		case "mdat":
-			annexB := avccToAnnexB(body)
+			annexB := mdatToAnnexB(body)
 			if len(annexB) == 0 {
-				continue
+				// 两种格式都解析不出 NAL：绝不能静默丢帧继续，否则会出现「编码器看似正常、
+				// 实际每帧都被吞掉」的黑屏。令 Encode 收到错误，交给熔断器切下一个候选/回落 JPEG。
+				e.errCh <- fmt.Errorf("unrecognized mdat format (%d bytes)", len(body))
+				close(e.frameCh)
+				return
 			}
 			select {
 			case e.frameCh <- annexB:
@@ -616,20 +620,54 @@ func parseHVCC(b []byte) (vps, sps, pps []byte) {
 	return vps, sps, pps
 }
 
-func avccToAnnexB(mdat []byte) []byte {
+// mdatToAnnexB 把 mdat 内容统一转成 Annex-B。
+// fMP4 的 mdat 通常是 AVCC/HVCC 长度前缀，但部分硬件编码器（远端实测 ffmpeg 4.1.9 +
+// hevc_vaapi/h264_vaapi，movflags=frag_every_frame）直接写 Annex-B 起始码。此时按长度
+// 前缀解析会把 00 00 00 01 当成「长度 1」，只留一个 AUD 字节，参数集与 IDR 全丢，
+// 表现为每帧 5 字节、永不关键帧、前端黑屏。
+//
+// 判定顺序：
+//  1. 以 4 字节起始码 (00 00 00 01) 开头 → 一定是 Annex-B。AVCC 长度 1 不是合法 NAL
+//     （HEVC 头就有 2 字节），不可能是真实长度前缀。
+//  2. 否则按 AVCC 严格解析：必须**恰好消费完整个 mdat** 且每个 NAL ≥2 字节。
+//  3. 仍失败但含起始码 → 按 Annex-B 原样返回（覆盖 3 字节起始码开头的帧）。
+func mdatToAnnexB(mdat []byte) []byte {
+	if mdatStartsAnnexB(mdat) {
+		return mdat
+	}
+	if out, ok := avccToAnnexBStrict(mdat); ok {
+		return out
+	}
+	if bytes.Contains(mdat, []byte{0, 0, 1}) {
+		return mdat
+	}
+	return nil
+}
+
+// mdatStartsAnnexB 判断 mdat 是否以 4 字节 Annex-B 起始码开头。
+func mdatStartsAnnexB(mdat []byte) bool {
+	return len(mdat) >= 4 && mdat[0] == 0 && mdat[1] == 0 && mdat[2] == 0 && mdat[3] == 1
+}
+
+// avccToAnnexBStrict 按 AVCC 长度前缀解析，只有整段恰好消费完且每个 NAL 长度合法
+// （HEVC 头 2 字节，H.264 至少 1 字节，这里统一取 ≥2 以排除误读）才算成功。
+func avccToAnnexBStrict(mdat []byte) ([]byte, bool) {
 	out := make([]byte, 0, len(mdat)+16)
 	pos := 0
 	for pos+4 <= len(mdat) {
 		n := int(binary.BigEndian.Uint32(mdat[pos : pos+4]))
 		pos += 4
-		if n <= 0 || pos+n > len(mdat) {
-			break
+		if n < 2 || pos+n > len(mdat) {
+			return nil, false
 		}
 		out = append(out, 0, 0, 0, 1)
 		out = append(out, mdat[pos:pos+n]...)
 		pos += n
 	}
-	return out
+	if pos != len(mdat) {
+		return nil, false
+	}
+	return out, true
 }
 
 func (e *ffmpegVideoEncoder) Name() string { return e.name }
