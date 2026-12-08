@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -43,12 +44,20 @@ func (s *Server) serveDesktopStream(w http.ResponseWriter, r *http.Request, c pt
 	args["stream"] = true
 	flusher, _ := w.(http.Flusher)
 
-	started := false
-	var lenBuf [4]byte
-	_, err := c.CallToolStream(r.Context(), "desktop_stream", args, func(stream string, data []byte) {
-		if stream != "desktop" || len(data) == 0 {
-			return
-		}
+	// 多 lane 会话下，同一个调用相邻的帧会交替从 P2P 与 relay 两条路到达，于是这个回调
+	// 会被两个读循环并发调用（help 侧的 relayLoop 与 P2P 读循环都调 HandleInbound）。
+	// ResponseWriter 不是并发安全的，必须在这里串行化。这把锁还保证重排后的写出顺序：
+	// 按帧头 Seq 还原发送顺序是必须的——H.264/H.265 的 P 帧与 JPEG delta 帧都对先后
+	// 有依赖，交错到达后直接写给浏览器就是花屏。
+	var (
+		mu        sync.Mutex
+		started   bool
+		startedAt = time.Now()
+		reorder   = newDesktopFrameReorder()
+		lenBuf    [4]byte
+	)
+	nowMs := func() int64 { return time.Since(startedAt).Milliseconds() }
+	writeFrame := func(data []byte) {
 		if !started {
 			started = true
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -62,7 +71,47 @@ func (s *Server) serveDesktopStream(w http.ResponseWriter, r *http.Request, c pt
 		if flusher != nil {
 			flusher.Flush()
 		}
+	}
+	// 重排缓冲里等着的帧不能只靠「下一帧到达」来推动：对端画面停住时可能很久不来
+	// 新帧，那些帧就会一直卡在缓冲里。定时器每 30ms 推进一次，等够时限的就放出去。
+	stopTick := make(chan struct{})
+	var tickWG sync.WaitGroup
+	tickWG.Add(1)
+	go func() {
+		defer tickWG.Done()
+		t := time.NewTicker(30 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopTick:
+				return
+			case <-t.C:
+				mu.Lock()
+				for _, f := range reorder.tick(nowMs()) {
+					writeFrame(f)
+				}
+				mu.Unlock()
+			}
+		}
+	}()
+	_, err := c.CallToolStream(r.Context(), "desktop_stream", args, func(stream string, data []byte) {
+		if stream != "desktop" || len(data) == 0 {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, f := range reorder.push(data, nowMs()) {
+			writeFrame(f)
+		}
 	})
+	// 调用收尾：停掉定时器，把重排缓冲里还留着的帧按序交付，别让画面停在半途。
+	close(stopTick)
+	tickWG.Wait()
+	mu.Lock()
+	for _, f := range reorder.flush() {
+		writeFrame(f)
+	}
+	mu.Unlock()
 	if err != nil && !started {
 		msg := err.Error()
 		if strings.Contains(strings.ToLower(msg), "unknown tool") {
@@ -74,6 +123,13 @@ func (s *Server) serveDesktopStream(w http.ResponseWriter, r *http.Request, c pt
 			return
 		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	if err != nil {
+		// 已经写出帧（HTTP 200 已定）之后才收到的错误，比如 stream_incomplete：
+		// 响应体是二进制流，塞不进 JSON 错误，只能在关闭前打一行日志，别让排障时
+		// 只看到浏览器那端「画面卡住」而这里干干净净。
+		log.Printf("desktop stream ended with error after %v: %v", time.Since(startedAt).Round(time.Millisecond), err)
 	}
 }
 

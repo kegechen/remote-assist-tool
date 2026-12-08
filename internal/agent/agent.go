@@ -106,9 +106,14 @@ type MsgConn interface {
 
 // Daemon share 端工具消息分发器；持有 Registry + outbound conn
 type Daemon struct {
-	reg    *Registry
-	conn   MsgConn
-	connMu sync.RWMutex // protects conn/sess for SwapConn
+	reg  *Registry
+	conn MsgConn
+	// lane1 可选的第二出站通道，仅当 P2P 隧道与 relay 同时可用且会话协商了多 lane 时
+	// 才非 nil。桌面推流的帧会按帧序号在两条通道间交替分发，其余消息一律走 conn。
+	// 它不参与 SwapConn 的语义：conn 始终是「主出口」，lane1 只是一条附加支路，
+	// 随时可以置空退回单路。
+	lane1  MsgConn
+	connMu sync.RWMutex // protects conn/lane1/sess for SwapConn
 	// sess 会话密钥 + 协商出的协议版本。二者必须一起替换，理由见 proto.Session。
 	sess       proto.Session
 	inbound    chan *proto.Message
@@ -184,6 +189,52 @@ func (d *Daemon) sendMsg(t proto.MessageType, payload interface{}) error {
 	c := d.conn
 	d.connMu.RUnlock()
 	return c.SendMessage(t, payload)
+}
+
+// SetLane1 设置（或清空，传 nil）第二出站通道。调用方保证：仅在 P2P 与 relay 同时
+// 可用、且当前会话是 StreamLanes 时设置；任一条路失效都要立刻清空，否则帧会写进
+// 死通道。与 SwapConn 一样受 connMu 保护。
+func (d *Daemon) SetLane1(c MsgConn) {
+	d.connMu.Lock()
+	d.lane1 = c
+	d.connMu.Unlock()
+}
+
+// hasLane1 报告第二通道是否可用。lane1 与主出口是同一条连接时按「不可用」算：
+// P2P 隧道刚建好、出口还没切过去的那几秒就是这个状态，此时分成两路没有收益。
+func (d *Daemon) hasLane1() bool {
+	d.connMu.RLock()
+	defer d.connMu.RUnlock()
+	return d.lane1 != nil && d.lane1 != d.conn
+}
+
+// sendLane 按 lane 选择出口。lane 0 走主出口 conn；lane 1 只有在 lane1 已设置时
+// 才走它，否则退回 conn——多 lane 是纯优化，任何时刻都允许退化成单路。
+// 加封在调用方按会话完成，这里只负责选路，换路不影响密文（AAD 只绑定 Lane，
+// 不绑定通道本身）。
+//
+// lane 1 写失败时改走主出口重试一次：第二通道可能在两次检查之间刚好死掉（P2P 隧道
+// 断开、relay 被重置），而这一帧本身是完整的，丢掉的代价是接收侧一个空洞、整次
+// 调用被判 stream_incomplete。失败的那条连接是死连接，重发不会造成重复。
+func (d *Daemon) sendLane(lane uint8, t proto.MessageType, payload interface{}) error {
+	d.connMu.RLock()
+	c := d.conn
+	secondary := false
+	if lane == 1 && d.lane1 != nil {
+		// lane1 与主出口是同一条连接时（P2P 隧道刚建好、出口还没切过去的那几秒），
+		// 分两路没有收益，只会多一次选路。两条连接的实现都是指针（*client.Client /
+		// *client.P2PConn），按接口值比较是安全的。
+		secondary = d.lane1 != c
+		if secondary {
+			c = d.lane1
+		}
+	}
+	d.connMu.RUnlock()
+	err := c.SendMessage(t, payload)
+	if err == nil || !secondary {
+		return err
+	}
+	return d.sendMsg(t, payload)
 }
 
 // Inject share 端 dispatch 收到 MsgToolReq/MsgToolCancel 时调用。
@@ -433,9 +484,20 @@ type chunkSink struct {
 	daemon   *Daemon
 	id       uint64
 	seq      uint32
+	laneSeq  [2]uint32 // 各 lane 独立的帧序号；Seq 在 lane 内必须连续，跨 lane 不计
+	laneNext uint8     // 下一帧走哪条 lane（0/1 交替），仅多 lane 会话使用
 	active   bool
 	finished bool
 	mu       sync.Mutex
+}
+
+// useLanes 报告本次流是否启用多 lane：会话协商过，且 daemon 确实挂着第二条通道。
+// 两条都要满足——只协商到却还没建好 P2P，帧必须继续走单路，不能凭空标 lane 1。
+func (s *chunkSink) useLanes(sess proto.Session) bool {
+	if !sess.StreamLanes {
+		return false
+	}
+	return s.daemon.hasLane1()
 }
 
 func (s *chunkSink) Send(stream string, data []byte) error {
@@ -445,13 +507,35 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 		return nil
 	}
 	s.active = true
+	sess := s.daemon.currentSession()
+	// 只有桌面推流这种高吞吐流吃多 lane；exec/tail_log 这类输出小而突发，分流反而
+	// 增加乱序重排成本，也让排障更难看清帧到底走的哪条路。
+	var lane uint8
+	multi := s.useLanes(sess) && stream == "desktop"
+	if multi {
+		lane = s.laneNext
+		s.laneNext ^= 1
+	}
+	var seq uint32
+	if multi {
+		seq = s.laneSeq[lane]
+		s.laneSeq[lane]++
+		// lane 0 的序号与 s.seq 共用（见 Finish）：两边取大，避免 fin 与后续帧撞号。
+		if lane == 0 && s.laneSeq[0] > s.seq {
+			s.seq = s.laneSeq[0]
+		}
+	} else {
+		seq = s.seq
+		s.seq++
+		s.laneSeq[0] = s.seq
+	}
 	// 先把帧整体建好，AAD 直接取自它的字段——以后给 StreamChunk 添了新的明文字段
 	// （或真的用起 Fin），漏进 AAD 的话是编译期看得见的改动。
-	c := proto.StreamChunk{ID: s.id, Seq: s.seq, Stream: stream, Data: data}
+	c := proto.StreamChunk{ID: s.id, Seq: seq, Lane: lane, Stream: stream, Data: data}
 	// 会话取当前值而非请求开始时的快照：接收侧（mcp.Bridge.HandleInbound）同样按
 	// 当前 key 解流帧，两边必须对称。换 key 会取消在途请求，所以这个窗口本就极短，
 	// 真撞上时接收侧记一个空洞并把整次调用判为 stream_incomplete。
-	if sess := s.daemon.currentSession(); sess.Active() {
+	if sess.Active() {
 		if stream == "desktop" {
 			s.daemon.noteDesktopUse(sess, "screen_capture")
 		}
@@ -461,8 +545,7 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 		}
 		c.Data = ct
 	}
-	s.seq++
-	return s.daemon.sendMsg(proto.MsgToolStream, &c)
+	return s.daemon.sendLane(lane, proto.MsgToolStream, &c)
 }
 
 // Finish 发一条独立的、带 Fin=true 的空帧作为流终止符。它与数据帧共用 Seq 序列，
@@ -474,7 +557,12 @@ func (s *chunkSink) Finish() error {
 		return nil
 	}
 	s.finished = true
+	// 终止帧固定走 lane 0，并占用 lane 0 序列的下一个号：接收侧按 lane 独立查空洞，
+	// lane 0 必须保持连续。多 lane 会话里 fin 只是整次调用级信号，不要求每条 lane
+	// 各发一帧；放在一定存在的 lane 0 上即可。
 	c := proto.StreamChunk{ID: s.id, Seq: s.seq, Fin: true}
+	s.seq++
+	s.laneSeq[0] = s.seq
 	if sess := s.daemon.currentSession(); sess.Active() {
 		ct, err := proto.AEADSeal(&sess.Key, nil, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane))
 		if err != nil {
@@ -482,8 +570,7 @@ func (s *chunkSink) Finish() error {
 		}
 		c.Data = ct
 	}
-	s.seq++
-	return s.daemon.sendMsg(proto.MsgToolStream, &c)
+	return s.daemon.sendLane(0, proto.MsgToolStream, &c)
 }
 
 // requestWantsStream covers the current stream=true request flag. Send also marks a sink

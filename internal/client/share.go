@@ -1383,6 +1383,18 @@ func (s *ShareMode) handleToolOverP2P(tunnel *p2p.UDPTunnel, epoch uint64) {
 	}()
 
 	swapped := false
+	// 多 lane：P2P 工具隧道已经就绪，且会话协商过 StreamLanes，就把 relay 连接作为
+	// 第二通道挂上。主出口此刻仍可能是 relay（还没收到走 P2P 的真实请求），但两条
+	// 路都已可用，桌面帧可以开始交替分发——接收到哪条都不影响（lane 独立排序）。
+	if d := s.currentDaemon(); d != nil && s.currentDaemonSess().StreamLanes && s.client != nil {
+		d.SetLane1(s.client)
+	}
+	defer func() {
+		if d := s.currentDaemon(); d != nil {
+			d.SetLane1(nil)
+		}
+	}()
+
 	for {
 		msg, err := pc.ReadMessage()
 		if err != nil {
@@ -1473,6 +1485,15 @@ func (s *ShareMode) swapDaemonTo(conn agent.MsgConn, epoch uint64) bool {
 		return false
 	}
 	s.daemon.SwapConn(conn, s.daemonSess)
+	// 多 lane：主出口换成 P2P 时，把 relay 连接作为第二通道挂上；换回 relay 时清空。
+	// 只有会话协商了 StreamLanes 才启用，否则留着一条没人用的附加通道没有意义，
+	// 还会让「哪些帧走了哪条路」更难排查。
+	d := s.daemon
+	if s.daemonSess.StreamLanes && conn != s.client && s.client != nil {
+		d.SetLane1(s.client)
+	} else {
+		d.SetLane1(nil)
+	}
 	return true
 }
 
@@ -1993,5 +2014,13 @@ func (s *ShareMode) ensureDaemon(sess proto.Session) {
 	// 记下当前会话：P2P 升级时沿用它，无需在隧道上再握一次手。
 	s.p2pMu.Lock()
 	s.daemonSess = sess
+	hasP2P := s.p2pToolConn != nil
 	s.p2pMu.Unlock()
+	// 重新握手后 Lanes 可能变了（对端换了），按新会话重算第二条通道是否该挂。
+	// RotateSession 与 SetLane1 都在这里做，避免中间出现「会话已开多 lane、通道还是旧值」。
+	if sess.StreamLanes && hasP2P && s.client != nil {
+		d.SetLane1(s.client)
+	} else {
+		d.SetLane1(nil)
+	}
 }
