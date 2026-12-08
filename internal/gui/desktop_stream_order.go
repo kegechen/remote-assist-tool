@@ -117,11 +117,16 @@ func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
 	if r.degraded {
 		if seq < r.lastSeq {
 			// 又出现倒序到达 = 另一条路回来了。恢复重排，否则交错到达的 P 帧会乱序
-			// 交给解码器，画面花掉。从当前已知的最新序号之后接着排。
-			r.degraded, r.next = false, r.lastSeq+1
-			log.Printf("desktop stream: 检测到第二条通道恢复，重新启用帧重排")
-			r.pending[seq] = frameRef{data: pkt, at: now}
-			return r.drainLocked(now)
+			// 交给解码器，画面花掉。从当前已知的最新序号之后接着排，并把连续跳缺口
+			// 计数清零——否则恢复后第一次真丢帧就会让计数越线，重排立刻又被关掉。
+			//
+			// 触发恢复的这帧不再缓冲：它的序号已被交付过的更大序号越过，塞进 pending
+			// 只会在超时后倒序补发，正是重排要防的 P 帧乱序。丢弃它是唯一安全的处理。
+			// 判据是「倒序到达」，它也可能来自重复帧（出口写失败重发、UDP 重传），
+			// 日志措辞别把话说死。
+			r.degraded, r.next, r.skipped = false, r.lastSeq+1, 0
+			log.Printf("desktop stream: 检测到倒序到达，重新启用帧重排")
+			return nil
 		}
 		if seq == r.lastSeq {
 			return nil // 重复帧

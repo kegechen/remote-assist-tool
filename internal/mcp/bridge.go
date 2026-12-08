@@ -113,8 +113,22 @@ type streamRecv struct {
 	// 必然交错，若共用一个序列，正常交错会被逐帧判成丢帧。
 	lanes    map[uint8]*laneRecv
 	overflow int  // 所有 lane 合计：超出 maxTrackedGaps 后不再逐个登记，只累加
-	damaged  int  // 帧到了但内容用不了（AEAD 解密失败）
 	finished bool // 收到经过认证的 Fin=true 终止帧
+	// damaged 记录「帧到了但内容用不了」（AEAD 解密失败）的 (lane, seq)。按序号记而不是
+	// 只计数：出口写失败换路重发时，第一份可能损坏、第二份完好——那一帧其实已经送达，
+	// 收下它并把计数冲掉，才符合「换路是为了让这一帧送到」的目的。真正一直解不开的帧
+	// 会被计入 gapCount，收尾判 stream_incomplete。
+	damaged map[streamFrameKey]struct{}
+	// damagedOverflow 是 damaged 表超过 maxTrackedDamaged 之后只增不减的计数。损坏帧的
+	// Seq 落在明文里，持续损坏的长会话（或伪造帧）能把表撑大，所以必须有上界；超限之后
+	// 无法再把重发的好帧与已坏帧对上，只能保守地按失败计。
+	damagedOverflow int
+}
+
+// streamFrameKey 定位一帧：Seq 只在同一 lane 内唯一。
+type streamFrameKey struct {
+	lane uint8
+	seq  uint32
 }
 
 // laneRecv 一条通道分支的收帧进度。
@@ -135,14 +149,63 @@ func (s *streamRecv) lane(l uint8) *laneRecv {
 	return lr
 }
 
-// observe 记录某一 lane 上的一帧 Seq。迟到帧会把先前登记的空洞补上；重复帧是空操作。
-func (s *streamRecv) observe(lane uint8, seq uint32) {
+// maxTrackedDamaged 限制 damaged 表的规模（与 maxTrackedGaps 同量级）。损坏帧的 Seq
+// 是外层明文，持续损坏的长会话或伪造帧能把它撑大；超出之后退化成只增计数。
+const maxTrackedDamaged = 4096
+
+// account 记下某一 lane 上的一帧，并报告调用方是否应当交付它的内容。ok 表示这一帧
+// 通过了验真（AEAD 解密成功）。
+//
+// 「到达记账」与「损坏账」必须在一把锁里完成：relay 与 P2P 两个读循环会并发投递同一
+// 帧的两份（换路重发 + 原连接其实已送达），分两次加锁会让坏的先到、好的后到时对不上账
+// ——好副本被当重复丢掉，坏账却留下了，一次完整调用被误判失败。
+//
+// 重复帧确实会出现（agent.Daemon.sendLane 的换路重发、UDP 隧道重传）。调用方据此跳过
+// 重复交付：exec/pty 这类流没有别的去重层，重复输出就是用户看得见的多余内容。
+//
+// 一个边界：空洞记账溢出 maxTrackedGaps 后不再逐个登记，落在溢出区间的迟到帧无法与
+// 重复帧区分，会被当成重复丢弃。此时本次调用本就已判定不完整（见 overflow），
+// 少交几帧不影响这个结论。
+func (s *streamRecv) account(lane uint8, seq uint32, ok bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	first := s.observeLocked(lane, seq)
+	k := streamFrameKey{lane: lane, seq: seq}
+	if ok {
+		// 这一帧先前以损坏姿态到过、这份是完好的：内容是新补上的，必须交付。
+		// 反过来（好副本先到、坏副本后到）不能把它重新标成损坏——那份内容早已交付，
+		// 再记一笔损坏只会把一次完整的调用误判失败。
+		if _, wasDamaged := s.damaged[k]; wasDamaged {
+			delete(s.damaged, k)
+			return true
+		}
+		return first
+	}
+	// 只有首次到达的帧才需要记损坏：已交付帧的坏副本、同一坏帧的重复副本都到此为止。
+	if first {
+		if len(s.damaged) < maxTrackedDamaged {
+			if s.damaged == nil {
+				s.damaged = make(map[streamFrameKey]struct{})
+			}
+			s.damaged[k] = struct{}{}
+		} else {
+			// 表满：记不住具体序号，只记一笔。此后这一帧的好副本到达时对不上账，
+			// 会被当作重复丢弃——但 damagedOverflow 已经让整次调用判失败，用户拿到的是
+			// 显式错误，不是静默残缺的输出。
+			s.damagedOverflow++
+		}
+	}
+	return false
+}
+
+// observeLocked 是 account 的记账核心，调用方必须持有 s.mu。
+func (s *streamRecv) observeLocked(lane uint8, seq uint32) bool {
 	lr := s.lane(lane)
 	if seq < lr.next {
+		_, gap := lr.missing[seq]
 		delete(lr.missing, seq)
-		return
+		// 落在已登记空洞里的迟到帧是新内容；已经交付过的序号才是重复。
+		return gap
 	}
 	for h := lr.next; h < seq; h++ {
 		if s.totalGapsLocked() >= maxTrackedGaps {
@@ -155,6 +218,7 @@ func (s *streamRecv) observe(lane uint8, seq uint32) {
 		lr.missing[h] = struct{}{}
 	}
 	lr.next = seq + 1
+	return true
 }
 
 func (s *streamRecv) totalGapsLocked() int {
@@ -165,12 +229,8 @@ func (s *streamRecv) totalGapsLocked() int {
 	return n
 }
 
-// markDamaged 用于"帧到了但内容用不了"（AEAD 解密失败）：Seq 是连续的，数据却丢了。
-// 这种损坏不会被迟到帧补上，直接计数。
-func (s *streamRecv) markDamaged() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.damaged++
+func (s *streamRecv) damagedCountLocked() int {
+	return len(s.damaged) + s.damagedOverflow
 }
 
 func (s *streamRecv) markFinished() {
@@ -182,13 +242,13 @@ func (s *streamRecv) markFinished() {
 func (s *streamRecv) gapCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.totalGapsLocked() + s.overflow + s.damaged
+	return s.totalGapsLocked() + s.overflow + s.damagedCountLocked()
 }
 
 func (s *streamRecv) status() (gaps int, finished bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.totalGapsLocked() + s.overflow + s.damaged, s.finished
+	return s.totalGapsLocked() + s.overflow + s.damagedCountLocked(), s.finished
 }
 
 // settledStatus 在给迟到帧和终止帧留出 streamGapSettle 的补齐窗口后返回最终状态。
@@ -478,19 +538,24 @@ func (b *Bridge) HandleInbound(msg *proto.Message) {
 			plain, err := proto.AEADOpen(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane))
 			if err != nil {
 				// 帧损坏/换了 key/伪造：这一帧的内容没了，但后续帧与最终 ToolResp 不受
-				// 影响。仍然 observe（否则同一个 Seq 之后会被再算成一个空洞，重复计数），
+				// 影响。仍然记账（否则同一个 Seq 之后会被再算成一个空洞，重复计数），
 				// 另记一笔 damaged，由 callToolInner 在收尾时把整次调用判为不完整。
-				recv.observe(c.Lane, c.Seq)
-				recv.markDamaged()
+				// 已交付帧的坏副本不会把它重新标成损坏——见 account 的说明。
+				recv.account(c.Lane, c.Seq, false)
 				return
 			}
 			data = plain
 		}
-		recv.observe(c.Lane, c.Seq)
+		// 一次加锁完成「到达 + 损坏账」：好副本到达时撤掉先前的损坏记录并照常交付，
+		// 换路重发正是为了这种「第一份坏了、第二份是好的」情形。
+		fresh := recv.account(c.Lane, c.Seq, true)
 		if c.Fin {
 			recv.markFinished()
 		}
-		if len(data) > 0 {
+		// 重复帧跳过交付：share 端出口写失败会改走另一条连接重发同一帧，UDP 重传也能
+		// 让「Write 报错但消息最终送达」发生。桌面流另有 GUI 层按帧头 Seq 去重，exec/pty
+		// 没有——直接再交付一次就是用户看得见的多余输出。
+		if len(data) > 0 && fresh {
 			recv.cb(c.Stream, data)
 		}
 	}

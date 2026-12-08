@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -114,6 +115,11 @@ type Daemon struct {
 	// 随时可以置空退回单路。
 	lane1  MsgConn
 	connMu sync.RWMutex // protects conn/lane1/sess for SwapConn
+
+	// 换路日志限流：一条出口死掉到 SetLane1(nil) 生效之间，分流仍在继续，
+	// 桌面流每帧都会换路一次。见 noteLaneSwitch。
+	switchMu     sync.Mutex
+	switchLogged map[uint8]laneSwitchNote
 	// sess 会话密钥 + 协商出的协议版本。二者必须一起替换，理由见 proto.Session。
 	sess       proto.Session
 	inbound    chan *proto.Message
@@ -213,28 +219,69 @@ func (d *Daemon) hasLane1() bool {
 // 加封在调用方按会话完成，这里只负责选路，换路不影响密文（AAD 只绑定 Lane，
 // 不绑定通道本身）。
 //
-// lane 1 写失败时改走主出口重试一次：第二通道可能在两次检查之间刚好死掉（P2P 隧道
-// 断开、relay 被重置），而这一帧本身是完整的，丢掉的代价是接收侧一个空洞、整次
-// 调用被判 stream_incomplete。失败的那条连接是死连接，重发不会造成重复。
+// 任一出口写失败时，只要另一条连接还在，就改走它重发一次：第二通道可能在两次检查
+// 之间刚好死掉（P2P 隧道断开、relay 被重置）；反过来，主出口刚死而第二通道还活着
+// 时，这一帧同样不该白丢——丢掉的代价是接收侧一个空洞、整次调用被判
+// stream_incomplete。
+//
+// 重发的帧 Lane 字段不变，接收端仍按原 lane 的序号记账。写失败不等于一定没送达
+// （可能已写入一部分甚至全部后才报错），所以接收端可能收到重复帧：接收端按序号的
+// 首次到达判重（mcp 的 streamRecv.observe 对重复序号不交付），桌面流的 GUI 重排层
+// 还会按帧头 Seq 再兜一层，不会重复交付。
+//
+// 换路用发送前快照的备连接，不重新读 d.conn：SendMessage 期间若 SwapConn 升级了
+// 主出口，重发会落到刚被换下的旧连接上。那个连接通常还没关闭（P2P 热升级后 relay
+// 仍被保留为备用），写进去照样能送达；重发本就是尽力而为，不值得为此再采样一次。
 func (d *Daemon) sendLane(lane uint8, t proto.MessageType, payload interface{}) error {
 	d.connMu.RLock()
-	c := d.conn
-	secondary := false
-	if lane == 1 && d.lane1 != nil {
-		// lane1 与主出口是同一条连接时（P2P 隧道刚建好、出口还没切过去的那几秒），
-		// 分两路没有收益，只会多一次选路。两条连接的实现都是指针（*client.Client /
-		// *client.P2PConn），按接口值比较是安全的。
-		secondary = d.lane1 != c
-		if secondary {
-			c = d.lane1
-		}
-	}
+	c, alt := d.conn, d.lane1
 	d.connMu.RUnlock()
-	err := c.SendMessage(t, payload)
-	if err == nil || !secondary {
+	if alt == c {
+		// P2P 隧道刚建好、出口还没切过去的那几秒（或调用方清空了 lane1），两条
+		// 通道是同一条连接：分两路没有收益，也不存在「另一条路」可退。两条连接的
+		// 实现都是指针（*client.Client / *client.P2PConn），按接口值比较是安全的。
+		alt = nil
+	}
+	primary, backup := c, alt
+	if lane == 1 && alt != nil {
+		primary, backup = alt, c
+	}
+	err := primary.SendMessage(t, payload)
+	if err == nil || backup == nil {
 		return err
 	}
-	return d.sendMsg(t, payload)
+	// 换路是静默改道：不打日志的话，排障时看不出某一帧到底走了哪条路。报错时两个
+	// 错误都要留下——primary 往往才是根因（比如 P2P 侧的具体失败），只报 backup 会把它吞掉。
+	if berr := backup.SendMessage(t, payload); berr != nil {
+		return errors.Join(err, berr)
+	}
+	d.noteLaneSwitch(lane, err)
+	return nil
+}
+
+// laneSwitchNote 是换路日志的限流状态：同一条 lane 的同一种错误多久之内不再重复打。
+type laneSwitchNote struct {
+	msg string
+	at  time.Time
+}
+
+// noteLaneSwitch 记录「某条出口写失败、已改走另一条通道」。必须限流：lane1 死掉到
+// SetLane1(nil) 生效之间，分流仍在继续，桌面流每帧都会走到这里，不限流就是十几行/秒
+// 的日志刷屏，真正有用的信息反而被淹没。同一 lane 的同类错误一分钟内只打一次。
+func (d *Daemon) noteLaneSwitch(lane uint8, err error) {
+	now := time.Now()
+	msg := err.Error()
+	d.switchMu.Lock()
+	if d.switchLogged == nil {
+		d.switchLogged = make(map[uint8]laneSwitchNote)
+	}
+	if n, ok := d.switchLogged[lane]; ok && n.msg == msg && now.Sub(n.at) < time.Minute {
+		d.switchMu.Unlock()
+		return
+	}
+	d.switchLogged[lane] = laneSwitchNote{msg: msg, at: now}
+	d.switchMu.Unlock()
+	log.Printf("lane %d 写失败，已改走另一条通道重发: %v", lane, err)
 }
 
 // Inject share 端 dispatch 收到 MsgToolReq/MsgToolCancel 时调用。

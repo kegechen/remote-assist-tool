@@ -157,6 +157,66 @@ func TestReorderDegradesAfterLaneLoss(t *testing.T) {
 	}
 }
 
+// TestReorderResumeDropsLateFrameAndKeepsCounting 一条路回来后，触发恢复的那帧已被
+// 更晚的帧越过，只能丢弃——缓冲它只会在超时后倒序补发，正是重排要防的花屏。恢复时
+// 还必须把「连续跳缺口」计数清零，否则恢复后第一次真丢帧就会立刻再次降级。
+func TestReorderResumeDropsLateFrameAndKeepsCounting(t *testing.T) {
+	old := reorderFirstHold
+	reorderFirstHold = 0
+	defer func() { reorderFirstHold = old }()
+
+	r := newDesktopFrameReorder()
+	var got [][]byte
+	got = append(got, r.push(mkFrame(1, 1), 0)...)
+
+	now := int64(0)
+	for seq := uint64(3); seq < 40 && !r.isDegraded(); seq += 2 {
+		now += reorderDelay
+		got = append(got, r.push(mkFrame(seq, byte(seq)), now+reorderDelay)...)
+	}
+	if !r.isDegraded() {
+		t.Fatal("一条路长期不送帧时应先降级")
+	}
+	r.mu.Lock()
+	last := r.lastSeq
+	r.mu.Unlock()
+
+	// 恢复时先到的是迟到帧：序号小于已交付的最新序号，必须丢弃而不是缓冲。
+	if late := r.push(mkFrame(last-1, 0), now+reorderDelay+5); len(late) != 0 {
+		t.Fatalf("恢复时的迟到帧应丢弃，实际交付 %v", seqsOf(late))
+	}
+	if r.isDegraded() {
+		t.Fatal("出现倒序到达应恢复重排")
+	}
+	// 迟到帧不能被留在缓冲里：生产路径收尾会 flush，留下的帧会在流结束时倒序补发。
+	// 这里同时用 pending 和 flush 两条线索锁住「真的丢掉了」。
+	r.mu.Lock()
+	pending := len(r.pending)
+	r.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("恢复后不应残留缓冲，实际 %d 帧", pending)
+	}
+	if late := r.flush(); len(late) != 0 {
+		t.Fatalf("flush 不应补发迟到帧，实际 %v", seqsOf(late))
+	}
+
+	// 恢复后送 base、base+2（base+1 缺失）：跳一次缺口仍在阈值内，不能立刻又降级。
+	base := last + 1
+	got = append(got, r.push(mkFrame(base, 0), now+reorderDelay+10)...)
+	got = append(got, r.push(mkFrame(base+2, 0), now+reorderDelay+20)...)
+	got = append(got, r.tick(now+reorderDelay+20+reorderDelay)...)
+	if r.isDegraded() {
+		t.Fatal("恢复后只跳过一次缺口就再次降级，skipped 未被清零")
+	}
+
+	seqs := seqsOf(got)
+	for i := 1; i < len(seqs); i++ {
+		if seqs[i] <= seqs[i-1] {
+			t.Fatalf("交付顺序出现倒序: %v", seqs)
+		}
+	}
+}
+
 // TestReorderNeverDegradesWhenBothLanesLive 两条路都在时无论怎么交错都不能降级：
 // 交错缺口总会被另一条路很快补上，那种情况跳过反而会丢帧。
 func TestReorderNeverDegradesWhenBothLanesLive(t *testing.T) {
