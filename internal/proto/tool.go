@@ -21,8 +21,14 @@ type ToolResp struct {
 
 // StreamChunk exec stream=true / tail_log follow / 大文件分块
 type StreamChunk struct {
-	ID     uint64 `json:"id"`
-	Seq    uint32 `json:"seq"`
+	ID  uint64 `json:"id"`
+	Seq uint32 `json:"seq"`
+	// Lane 这条帧走的分支通道（0=默认/单路，1=第二条并行通道）。仅当两端都通告
+	// CapStreamLanes 时才会出现非 0 值；旧对端不填，一律按 0 处理，Seq 仍是单序列。
+	//
+	// 多 lane 时 Seq 在**各自 lane 内**独立递增：两条路并发写、到达顺序必然交错，
+	// 若共用一个序列，接收侧的空洞检测会把正常交错判成丢帧。接收端按 lane 分开排序。
+	Lane   uint8  `json:"lane,omitempty"`
 	Fin    bool   `json:"fin"`
 	Stream string `json:"stream,omitempty"` // "stdout" | "stderr" | "" (binary)
 	Data   []byte `json:"data,omitempty"`

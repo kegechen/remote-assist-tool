@@ -1802,8 +1802,9 @@ func buildHelloAck(hello proto.Hello, code, minProto string) (proto.HelloAck, pr
 	// 密钥派生必须吃协商结果：降级到 v1 时两端都要用 "rat-tool-v1" 做 HKDF info，
 	// 否则握手放行了、密钥却对不上，表现为此后每条请求都 decrypt_failed。
 	sess := proto.Session{
-		Key:     proto.DeriveSessionKey(code, ack.NonceB64, hello.NonceB64, version),
-		Version: version,
+		Key:         proto.DeriveSessionKey(code, ack.NonceB64, hello.NonceB64, version),
+		Version:     version,
+		StreamLanes: proto.HasCapability(hello.Capabilities, proto.CapStreamLanes),
 	}
 	return ack, sess, nil
 }

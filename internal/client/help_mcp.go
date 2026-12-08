@@ -253,7 +253,8 @@ func (h *HelpMode) sessionFromAck(ack proto.HelloAck, hello proto.Hello) (proto.
 		fmt.Fprintf(stderrLog(), "[警告] %s\n", v1CompatWarning)
 	}
 	return proto.Session{
-		Key:     proto.DeriveSessionKey(h.code, ack.NonceB64, hello.NonceB64, version),
-		Version: version,
+		Key:         proto.DeriveSessionKey(h.code, ack.NonceB64, hello.NonceB64, version),
+		Version:     version,
+		StreamLanes: proto.HasCapability(ack.Capabilities, proto.CapStreamLanes),
 	}, nil
 }

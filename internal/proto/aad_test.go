@@ -77,6 +77,18 @@ func TestAADFieldsAreUnambiguous(t *testing.T) {
 	}
 }
 
+// TestAADLaneIsBoundAndDistinct 多 lane 会话的 AAD 必须绑定 Lane，且与旧格式互不相等
+// ——否则同一帧从 lane 1 改挂到 lane 0 会被当作另一条路的序号，绕开空洞检测。
+func TestAADLaneIsBoundAndDistinct(t *testing.T) {
+	base := StreamChunkAADLane(1, 0, "stdout", false, 0)
+	if bytes.Equal(base, StreamChunkAADLane(1, 0, "stdout", false, 1)) {
+		t.Fatal("不同 lane 产生了相同 AAD")
+	}
+	if bytes.Equal(base, StreamChunkAAD(1, 0, "stdout", false)) {
+		t.Fatal("多 lane 与旧格式 AAD 出现重合")
+	}
+}
+
 // TestToolProtocolVersionIsV2 v2 的几项变更（AAD / 强制密文 args / 抗重放）改变了线上
 // 格式，必须由版本号承载，这样不匹配的两端在握手阶段就能谈出结论，而不是在每条请求上
 // 收到 decrypt_failed。

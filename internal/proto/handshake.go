@@ -173,8 +173,23 @@ func DeriveSessionKey(code, nonceShare, nonceHelp, version string) [32]byte {
 // invalid code）、share 用原值/help 用 normalize 值派生导致 AEAD 密钥不一致。
 const NoAuthCode = "noauth"
 
+// CapStreamLanes 是握手能力集里的一个非工具能力位：通告本端支持流帧带 Lane
+// （多通道并行、按 lane 独立排序）。它随 Capabilities 一起收发（旧端忽略不认识的
+// 条目），但工具调用本身不消费它——是否启用多 lane 由 Session.StreamLanes 决定。
+const CapStreamLanes = "stream_lanes"
+
 // toolCapabilities 两端通告的能力集，share 与 help 共用一份，避免两处各写一列表后漂移。
-var toolCapabilities = []string{"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep", "process_list", "process_kill", "tail_log", "screen_capture", "input", "pty_open", "pty_write", "pty_resize", "pty_close"}
+var toolCapabilities = []string{"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep", "process_list", "process_kill", "tail_log", "screen_capture", "input", "pty_open", "pty_write", "pty_resize", "pty_close", CapStreamLanes}
+
+// HasCapability 报告能力集里是否包含某个能力位（如 CapStreamLanes）。
+func HasCapability(caps []string, want string) bool {
+	for _, c := range caps {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
 
 // ToolCapabilities 返回能力集副本。
 func ToolCapabilities() []string {

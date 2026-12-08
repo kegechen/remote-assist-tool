@@ -15,6 +15,11 @@ type Session struct {
 	Key [32]byte
 	// Version 协商结果，取值见 SupportedToolVersions。空串视作 ToolProtocolVersion。
 	Version string
+	// StreamLanes 对端是否通告了 CapStreamLanes。只有两端都是 true，流帧才允许带
+	// 非 0 Lane：AAD 要认证 Lane 字段，而这条绑定是新增的，老对端按旧格式算 AAD
+	// 必然验签失败。因此它不是一个自由开关，而是「双方都升级过」的判据。
+	// 零值 false，对旧端与未握手场景天然安全。
+	StreamLanes bool
 }
 
 // Active 报告握手是否已完成。零 key 表示尚未协商出密钥，此时所有加解密都跳过
@@ -79,9 +84,15 @@ func (s Session) RespAAD(id uint64, ok bool, errorCode, errorMsg string) []byte 
 	return ToolRespAAD(id, ok, errorCode, errorMsg)
 }
 
-func (s Session) StreamAAD(id uint64, seq uint32, stream string, fin bool) []byte {
+// StreamAAD 产出流帧的 AAD。Lane 在 StreamLanes 会话里参与认证；否则沿用旧格式，
+// 两条路径的 AAD 字节不同，接收侧据会话开关选对应的一种，不会出现「一半带 Lane、
+// 一半不带」的歧义。
+func (s Session) StreamAAD(id uint64, seq uint32, stream string, fin bool, lane uint8) []byte {
 	if s.Legacy() {
 		return nil
+	}
+	if s.StreamLanes {
+		return StreamChunkAADLane(id, seq, stream, fin, lane)
 	}
 	return StreamChunkAAD(id, seq, stream, fin)
 }

@@ -107,33 +107,62 @@ type toolReply struct {
 type streamRecv struct {
 	cb func(stream string, data []byte)
 
-	mu       sync.Mutex
-	next     uint32              // 已见过的最大 Seq + 1
-	missing  map[uint32]struct{} // 小于 next 但还没到过的 Seq
-	overflow int                 // 超出 maxTrackedGaps 后不再逐个登记，只累加
-	damaged  int                 // 帧到了但内容用不了（AEAD 解密失败）
-	finished bool                // 收到经过认证的 Fin=true 终止帧
+	mu sync.Mutex
+	// lanes 按通道分支各维护一份「期望序号 + 空洞」。单 lane 会话只有 0 一项，行为与
+	// 原先的 next/missing 完全一致；多 lane 会话里两条路各自独立递增 Seq，到达顺序
+	// 必然交错，若共用一个序列，正常交错会被逐帧判成丢帧。
+	lanes    map[uint8]*laneRecv
+	overflow int  // 所有 lane 合计：超出 maxTrackedGaps 后不再逐个登记，只累加
+	damaged  int  // 帧到了但内容用不了（AEAD 解密失败）
+	finished bool // 收到经过认证的 Fin=true 终止帧
 }
 
-// observe 记录一帧的 Seq。迟到帧会把先前登记的空洞补上；重复帧是空操作。
-func (s *streamRecv) observe(seq uint32) {
+// laneRecv 一条通道分支的收帧进度。
+type laneRecv struct {
+	next    uint32              // 已见过的最大 Seq + 1
+	missing map[uint32]struct{} // 小于 next 但还没到过的 Seq
+}
+
+func (s *streamRecv) lane(l uint8) *laneRecv {
+	if s.lanes == nil {
+		s.lanes = make(map[uint8]*laneRecv)
+	}
+	lr := s.lanes[l]
+	if lr == nil {
+		lr = &laneRecv{}
+		s.lanes[l] = lr
+	}
+	return lr
+}
+
+// observe 记录某一 lane 上的一帧 Seq。迟到帧会把先前登记的空洞补上；重复帧是空操作。
+func (s *streamRecv) observe(lane uint8, seq uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if seq < s.next {
-		delete(s.missing, seq)
+	lr := s.lane(lane)
+	if seq < lr.next {
+		delete(lr.missing, seq)
 		return
 	}
-	for h := s.next; h < seq; h++ {
-		if len(s.missing) >= maxTrackedGaps {
+	for h := lr.next; h < seq; h++ {
+		if s.totalGapsLocked() >= maxTrackedGaps {
 			s.overflow += int(seq - h)
 			break
 		}
-		if s.missing == nil {
-			s.missing = make(map[uint32]struct{})
+		if lr.missing == nil {
+			lr.missing = make(map[uint32]struct{})
 		}
-		s.missing[h] = struct{}{}
+		lr.missing[h] = struct{}{}
 	}
-	s.next = seq + 1
+	lr.next = seq + 1
+}
+
+func (s *streamRecv) totalGapsLocked() int {
+	n := 0
+	for _, lr := range s.lanes {
+		n += len(lr.missing)
+	}
+	return n
 }
 
 // markDamaged 用于"帧到了但内容用不了"（AEAD 解密失败）：Seq 是连续的，数据却丢了。
@@ -153,13 +182,13 @@ func (s *streamRecv) markFinished() {
 func (s *streamRecv) gapCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.missing) + s.overflow + s.damaged
+	return s.totalGapsLocked() + s.overflow + s.damaged
 }
 
 func (s *streamRecv) status() (gaps int, finished bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.missing) + s.overflow + s.damaged, s.finished
+	return s.totalGapsLocked() + s.overflow + s.damaged, s.finished
 }
 
 // settledStatus 在给迟到帧和终止帧留出 streamGapSettle 的补齐窗口后返回最终状态。
@@ -426,6 +455,12 @@ func (b *Bridge) HandleInbound(msg *proto.Message) {
 		recv := v.(*streamRecv)
 		data := c.Data
 		_, sess := b.snapshot()
+		// 会话没协商多 lane 时 Lane 必须为 0：否则一个能改外层明文的老对端畸变帧会让
+		// 接收侧把它记到另一条 lane 上，从而绕开既有空洞检测（那条 lane 的 Seq 从 0
+		// 重新计数）。协商过的会话也要限个上界，Lane 是 uint8，合法值只有 0/1。
+		if c.Lane > 0 && (!sess.StreamLanes || c.Lane > 1) {
+			return
+		}
 		// 空 Data 两个版本都按损坏处理，没有 v1 豁免：0.0.x 的 chunkSink.Send 在 key
 		// 非零时是**无条件**加封的（`AEADSeal(&key, data)`，空 data 也产出至少带
 		// nonce+tag 的非空密文），而且它从不发 Fin 帧，所以 v1 线上同样不存在合法的空
@@ -440,18 +475,18 @@ func (b *Bridge) HandleInbound(msg *proto.Message) {
 			// 空 Data 同样按损坏处理，不能像以前那样"len>0 才解密"直接放行：
 			// 加封侧对空 data 也会产出非空密文（AEADSeal 至少带 nonce+tag），
 			// 所以握手后线上不存在合法的空帧。
-			plain, err := proto.AEADOpen(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin))
+			plain, err := proto.AEADOpen(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane))
 			if err != nil {
 				// 帧损坏/换了 key/伪造：这一帧的内容没了，但后续帧与最终 ToolResp 不受
 				// 影响。仍然 observe（否则同一个 Seq 之后会被再算成一个空洞，重复计数），
 				// 另记一笔 damaged，由 callToolInner 在收尾时把整次调用判为不完整。
-				recv.observe(c.Seq)
+				recv.observe(c.Lane, c.Seq)
 				recv.markDamaged()
 				return
 			}
 			data = plain
 		}
-		recv.observe(c.Seq)
+		recv.observe(c.Lane, c.Seq)
 		if c.Fin {
 			recv.markFinished()
 		}

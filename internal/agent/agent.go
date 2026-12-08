@@ -455,7 +455,7 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 		if stream == "desktop" {
 			s.daemon.noteDesktopUse(sess, "screen_capture")
 		}
-		ct, err := proto.AEADSeal(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin))
+		ct, err := proto.AEADSeal(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane))
 		if err != nil {
 			return err
 		}
@@ -476,7 +476,7 @@ func (s *chunkSink) Finish() error {
 	s.finished = true
 	c := proto.StreamChunk{ID: s.id, Seq: s.seq, Fin: true}
 	if sess := s.daemon.currentSession(); sess.Active() {
-		ct, err := proto.AEADSeal(&sess.Key, nil, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin))
+		ct, err := proto.AEADSeal(&sess.Key, nil, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane))
 		if err != nil {
 			return err
 		}

@@ -20,6 +20,9 @@ const (
 	aadTagToolReq     = "req"
 	aadTagToolResp    = "resp"
 	aadTagStreamChunk = "chunk"
+	// aadTagStreamChunkLane 多 lane 会话专用的流帧标签。独立标签保证新旧两种 AAD
+	// 在任何字段取值下都不会拼出同一串（长度前缀也做不到跨格式相等）。
+	aadTagStreamChunkLane = "chunkl"
 )
 
 // aadBuilder 按「标签 + 长度前缀字段」拼 AAD。
@@ -57,6 +60,11 @@ func (b *aadBuilder) addUint32(v uint32) *aadBuilder {
 	return b
 }
 
+func (b *aadBuilder) addByte(v byte) *aadBuilder {
+	b.buf = append(b.buf, v)
+	return b
+}
+
 func (b *aadBuilder) addBool(v bool) *aadBuilder {
 	var n byte
 	if v {
@@ -84,4 +92,12 @@ func ToolRespAAD(id uint64, ok bool, errorCode, errorMsg string) []byte {
 // 解密失败，接收侧据此判定这次调用的输出不完整；Fin 也必须认证，避免伪造结束帧。
 func StreamChunkAAD(id uint64, seq uint32, stream string, fin bool) []byte {
 	return newAADBuilder(aadTagStreamChunk).addUint64(id).addUint32(seq).addString(stream).addBool(fin).buf
+}
+
+// StreamChunkAADLane 是 StreamChunkAAD 的多 lane 扩展：额外绑定 Lane，避免中间人
+// 把一帧从 lane 1 改挂到 lane 0（那会让接收侧的按 lane 排序把它当成另一路的序号，
+// 从而绕过空洞检测）。标签换成 "chunkl"，与旧格式不共享任何字节串。
+func StreamChunkAADLane(id uint64, seq uint32, stream string, fin bool, lane uint8) []byte {
+	return newAADBuilder(aadTagStreamChunkLane).addUint64(id).addUint32(seq).
+		addString(stream).addBool(fin).addByte(lane).buf
 }
