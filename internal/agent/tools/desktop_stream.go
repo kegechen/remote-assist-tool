@@ -489,6 +489,11 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		flushingTail := false
 		if same && !needFullFrame && venc != nil && !videoDisabled && flushRemain > 0 {
 			flushingTail = true
+			// 冲刷帧是压在编码管线里的**真实画面**（画面刚静止时把最新内容顶出来），
+			// 每帧都有 payload。它们不能沿用 sentSeq：重排层按帧头 Seq 去重，同号的
+			// 第二帧起会被当成重复丢弃，画面停在更旧的内容上，而且没有空洞、不会报
+			// stream_incomplete——完全静默。这里给它一个新号，和普通帧一样推进 sentSeq。
+			seq = sentSeq + 1
 		}
 		if same && !needFullFrame && !flushingTail {
 			// 画面静止：周期性发 36 字节心跳保活，否则等待下个周期或输入唤醒

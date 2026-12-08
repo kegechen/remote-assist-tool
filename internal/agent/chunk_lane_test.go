@@ -2,6 +2,7 @@ package agent
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +78,37 @@ func TestChunkSinkSplitsDesktopAcrossLanes(t *testing.T) {
 	if !got0[2].Fin || got0[2].Seq != 2 {
 		t.Fatalf("终止帧应接在 lane0 的 seq2 上，实际 %+v", got0[2])
 	}
+	// 终止帧必须声明两条 lane 的终值：一条 lane 的后缀丢帧形不成空洞，只有说出来
+	// 接收端才检得出。lane0 = 3（含 fin 自身），lane1 = 2。
+	fin := got0[2]
+	if len(fin.Lanes) != 2 || fin.Lanes[0] != 0 || fin.Lanes[1] != 1 {
+		t.Fatalf("终止帧应声明用过的 lane [0 1]，实际 %v", fin.Lanes)
+	}
+	if len(fin.LaneEnds) != 2 || fin.LaneEnds[0] != 3 || fin.LaneEnds[1] != 2 {
+		t.Fatalf("终止帧终值应为 [3 2]，实际 %v", fin.LaneEnds)
+	}
+}
+
+// TestChunkSinkFinishWithoutLane1KeepsOldShape 本次调用从没走过 lane1 时终止帧保持
+// 旧形态：不声明终值，AAD 与老版本逐字节一致，不额外引入兼容面。
+func TestChunkSinkFinishWithoutLane1KeepsOldShape(t *testing.T) {
+	d, relay, _ := newLaneTestDaemon(t, proto.Session{StreamLanes: true})
+	s := &chunkSink{daemon: d, id: 12}
+
+	if err := s.Send("stdout", []byte("x")); err != nil { // 非桌面流，永远走 lane0
+		t.Fatal(err)
+	}
+	if err := s.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	got := drainChunks(t, relay)
+	fin := got[len(got)-1]
+	if !fin.Fin {
+		t.Fatalf("最后一帧应是终止帧，实际 %+v", fin)
+	}
+	if len(fin.Lanes) != 0 || len(fin.LaneEnds) != 0 {
+		t.Fatalf("没走过 lane1 时不应声明终值，实际 %v %v", fin.Lanes, fin.LaneEnds)
+	}
 }
 
 // TestChunkSinkKeepsNonDesktopOnLaneZero exec/tail_log 的输出不分流：它们量小、突发，
@@ -145,35 +177,25 @@ func (c *failingConn) SendMessage(proto.MessageType, interface{}) error {
 }
 func (c *failingConn) Recv() *proto.Message { return <-c.in }
 
-// TestChunkSinkFallsBackToTheOtherLane 任一出口写失败时，另一条路还在就顶上：
-// 丢一帧会让接收侧记一个空洞，最终整次调用被判 stream_incomplete。重发的帧
-// Lane 不变，接收端仍按原 lane 的序号记账。
-func TestChunkSinkFallsBackToTheOtherLane(t *testing.T) {
-	t.Run("主出口失败退回第二通道", func(t *testing.T) {
+// TestChunkSinkLane1FallsBackToMain 只有 lane 1 的帧允许换路重发：第二通道可能在两次
+// 检查之间死掉，而这一帧是桌面流的真实画面，丢掉就是接收侧一个空洞。重发的帧 Lane
+// 不变，接收端仍按原 lane 的序号记账。
+//
+// lane 0 的帧不换路：它上面跑的是 exec/pty 这类对顺序敏感、又没有重排层的流，跨连接
+// 重发会让内容错位（见 sendLane 的注释）。
+func TestChunkSinkLane1FallsBackToMain(t *testing.T) {
+	t.Run("lane0 写失败不换路", func(t *testing.T) {
 		main := &failingConn{in: make(chan *proto.Message, 1)}
 		p2p := &fakeConn{in: make(chan *proto.Message, 1), out: make(chan *proto.Message, 64)}
 		d := NewDaemon(NewRegistry(), main, proto.Session{StreamLanes: true})
 		d.SetLane1(p2p)
 		s := &chunkSink{daemon: d, id: 21}
 
-		if err := s.Send("desktop", []byte{0}); err != nil { // 本该走 lane0 主出口
-			t.Fatalf("主出口失败但第二通道可用时发送不应失败: %v", err)
+		if err := s.Send("desktop", []byte{0}); err == nil { // 本该走 lane0 主出口
+			t.Fatal("lane0 写失败应返回错误，而不是改走第二通道")
 		}
-		if err := s.Send("desktop", []byte{1}); err != nil { // 本该走 lane1
-			t.Fatal(err)
-		}
-		got := drainChunks(t, p2p)
-		if len(got) != 2 {
-			t.Fatalf("两帧都应经第二通道送达，实际 %d 帧: %+v", len(got), got)
-		}
-		if got[0].Lane != 0 || got[0].Seq != 0 {
-			t.Fatalf("重发的帧必须保持 lane0 seq0，实际 lane%d seq%d", got[0].Lane, got[0].Seq)
-		}
-		if got[1].Lane != 1 || got[1].Seq != 0 {
-			t.Fatalf("第二帧应走 lane1 seq0，实际 lane%d seq%d", got[1].Lane, got[1].Seq)
-		}
-		if main.calls != 1 {
-			t.Fatalf("主出口应只尝试一次，实际 %d 次", main.calls)
+		if got := drainChunks(t, p2p); len(got) != 0 {
+			t.Fatalf("lane0 的帧不得被重发到第二通道，实际 %+v", got)
 		}
 	})
 
@@ -191,6 +213,7 @@ func TestChunkSinkFallsBackToTheOtherLane(t *testing.T) {
 			t.Fatalf("第二通道失败但主出口可用时发送不应失败: %v", err)
 		}
 		got := drainChunks(t, relay)
+		// lane0 一帧 + 从第二通道回退过来的那帧。
 		if len(got) != 2 {
 			t.Fatalf("两帧都应经主出口送达，实际 %d 帧: %+v", len(got), got)
 		}
@@ -250,22 +273,31 @@ func TestNoteLaneSwitchRateLimits(t *testing.T) {
 	}
 }
 
-// TestSendLaneBothFailuresReturned 两条出口都写失败时必须报错（不能假装送达），
-// 且两条出口的错误都要留在返回值里——primary 往往才是根因。
+// TestSendLaneBothFailuresReturned lane1 帧换路到主出口后也失败时，两条出口的错误
+// 都要留在返回值里——第二通道往往才是根因，只报主出口会把它吞掉。
 func TestSendLaneBothFailuresReturned(t *testing.T) {
-	// conn 与 lane1 都失败：用两个独立的失败连接。
 	main := &failingConn{in: make(chan *proto.Message, 1)}
 	alt := &failingConn{in: make(chan *proto.Message, 1)}
 	d := NewDaemon(NewRegistry(), main, proto.Session{StreamLanes: true})
 	d.SetLane1(alt)
 	s := &chunkSink{daemon: d, id: 31}
 
-	err := s.Send("desktop", []byte{0})
+	// 第 0 帧走 lane0（写失败，不换路）；第 1 帧走 lane1（写失败后回退主出口也失败）。
+	if err := s.Send("desktop", []byte{0}); err == nil {
+		t.Fatal("lane0 写失败必须返回错误")
+	}
+	err := s.Send("desktop", []byte{1})
 	if err == nil {
 		t.Fatal("两条出口都写失败时必须返回错误")
 	}
-	if main.calls != 1 || alt.calls != 1 {
-		t.Fatalf("两条出口都应尝试一次，实际 main=%d alt=%d", main.calls, alt.calls)
+	if !strings.Contains(err.Error(), "write failed") {
+		t.Fatalf("错误信息应保留写失败原因，实际: %v", err)
+	}
+	if alt.calls != 1 {
+		t.Fatalf("第二通道应被尝试一次，实际 %d 次", alt.calls)
+	}
+	if main.calls != 2 {
+		t.Fatalf("主出口应被尝试两次（lane0 一次、回退一次），实际 %d 次", main.calls)
 	}
 }
 

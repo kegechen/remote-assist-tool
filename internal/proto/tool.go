@@ -32,6 +32,17 @@ type StreamChunk struct {
 	Fin    bool   `json:"fin"`
 	Stream string `json:"stream,omitempty"` // "stdout" | "stderr" | "" (binary)
 	Data   []byte `json:"data,omitempty"`
+	// Lanes / LaneEnds 只在 Fin 帧上填写，用来声明「这次调用用过哪些 lane、每条
+	// lane 的下一号分别是多少」，形如 Lanes=[0,1] LaneEnds=[5,4]。
+	//
+	// 为什么需要：每条 lane 的空洞只能由「同 lane 更大的 Seq」反推，一条 lane 的
+	// **后缀**丢多少帧都形不成空洞。终止帧只走 lane 0，而 lane 0 与 ToolResp 同路
+	// 有序，于是 lane 1 最后在途的帧会被静默丢掉，调用照样报成功。声明各 lane 的
+	// 终值之后，接收端能逐 lane 比对，后缀缺失同样判 stream_incomplete。
+	//
+	// 只有协商了 CapStreamLanes 的会话才填；老对端不认这两个字段，Fin 语义不变。
+	Lanes    []uint8  `json:"lanes,omitempty"`
+	LaneEnds []uint32 `json:"lane_ends,omitempty"`
 }
 
 // Cancel 取消指定 in-flight 请求

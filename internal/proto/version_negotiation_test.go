@@ -259,7 +259,7 @@ func TestSessionZeroValueIsStrict(t *testing.T) {
 // 这里多传一个字节就全解不开。
 func TestLegacySessionDropsAAD(t *testing.T) {
 	s := Session{Key: [32]byte{1}, Version: ToolProtocolVersionV1}
-	if s.ReqAAD(1, "exec", 0) != nil || s.RespAAD(1, true, "", "") != nil || s.StreamAAD(1, 0, "stdout", false, 0) != nil {
+	if s.ReqAAD(1, "exec", 0) != nil || s.RespAAD(1, true, "", "") != nil || s.StreamAAD(1, 0, "stdout", false, 0, nil, nil) != nil {
 		t.Fatal("v1 会话的 AAD 必须为 nil")
 	}
 	if s.AntiReplay() || s.RequireSealedResp() || s.RequireStreamTerminator() {

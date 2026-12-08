@@ -97,7 +97,20 @@ func StreamChunkAAD(id uint64, seq uint32, stream string, fin bool) []byte {
 // StreamChunkAADLane 是 StreamChunkAAD 的多 lane 扩展：额外绑定 Lane，避免中间人
 // 把一帧从 lane 1 改挂到 lane 0（那会让接收侧的按 lane 排序把它当成另一路的序号，
 // 从而绕过空洞检测）。标签换成 "chunkl"，与旧格式不共享任何字节串。
-func StreamChunkAADLane(id uint64, seq uint32, stream string, fin bool, lane uint8) []byte {
-	return newAADBuilder(aadTagStreamChunkLane).addUint64(id).addUint32(seq).
-		addString(stream).addBool(fin).addByte(lane).buf
+//
+// lanes/laneEnds 是 Fin 帧上的「各 lane 终值」声明，同样必须认证：否则中间人可以
+// 把终值改成刚好等于已收到的序号，让后缀缺帧的调用重新变成「完整」。两者总是成对
+// 出现，按长度前缀逐项拼进 AAD，空切片与 nil 拼出同一串。
+func StreamChunkAADLane(id uint64, seq uint32, stream string, fin bool, lane uint8, lanes []uint8, laneEnds []uint32) []byte {
+	b := newAADBuilder(aadTagStreamChunkLane).addUint64(id).addUint32(seq).
+		addString(stream).addBool(fin).addByte(lane)
+	b.addUint32(uint32(len(lanes)))
+	for _, l := range lanes {
+		b.addByte(l)
+	}
+	b.addUint32(uint32(len(laneEnds)))
+	for _, e := range laneEnds {
+		b.addUint32(e)
+	}
+	return b.buf
 }

@@ -221,8 +221,13 @@ func (d *Daemon) hasLane1() bool {
 //
 // 任一出口写失败时，只要另一条连接还在，就改走它重发一次：第二通道可能在两次检查
 // 之间刚好死掉（P2P 隧道断开、relay 被重置）；反过来，主出口刚死而第二通道还活着
-// 时，这一帧同样不该白丢——丢掉的代价是接收侧一个空洞、整次调用被判
-// stream_incomplete。
+// 时，这一帧同样不该白丢。
+//
+// 但换路只对 lane 1 的帧启用。跨连接重发一条 lane 0 帧会让顺序不再有保证：两块
+// 连接是两条独立的读循环，第 N 帧经 relay 迟到时，接收端会把它排在已经交付的
+// 第 N+1 帧之后——桌面流有 GUI 层按帧头 Seq 重排，exec/pty/tail_log 没有，终端输出
+// 就会错位。这些流本来就只丢一块，接收侧判 stream_incomplete 让调用方重试比交出
+// 乱序内容更安全。
 //
 // 重发的帧 Lane 字段不变，接收端仍按原 lane 的序号记账。写失败不等于一定没送达
 // （可能已写入一部分甚至全部后才报错），所以接收端可能收到重复帧：接收端按序号的
@@ -242,17 +247,18 @@ func (d *Daemon) sendLane(lane uint8, t proto.MessageType, payload interface{}) 
 		// 实现都是指针（*client.Client / *client.P2PConn），按接口值比较是安全的。
 		alt = nil
 	}
-	primary, backup := c, alt
-	if lane == 1 && alt != nil {
-		primary, backup = alt, c
+	// 只有 lane 1 的帧允许换路重发（见函数头注释）：lane 0 上跑的是 exec/pty 这类
+	// 对顺序敏感、又没有重排层的流，跨连接重发会让它们的内容错位。
+	if lane != 1 || alt == nil {
+		return c.SendMessage(t, payload)
 	}
-	err := primary.SendMessage(t, payload)
-	if err == nil || backup == nil {
-		return err
+	err := alt.SendMessage(t, payload)
+	if err == nil {
+		return nil
 	}
 	// 换路是静默改道：不打日志的话，排障时看不出某一帧到底走了哪条路。报错时两个
-	// 错误都要留下——primary 往往才是根因（比如 P2P 侧的具体失败），只报 backup 会把它吞掉。
-	if berr := backup.SendMessage(t, payload); berr != nil {
+	// 错误都要留下——第二通道往往才是根因（比如 P2P 侧的具体失败），只报主出口会把它吞掉。
+	if berr := c.SendMessage(t, payload); berr != nil {
 		return errors.Join(err, berr)
 	}
 	d.noteLaneSwitch(lane, err)
@@ -533,6 +539,9 @@ type chunkSink struct {
 	seq      uint32
 	laneSeq  [2]uint32 // 各 lane 独立的帧序号；Seq 在 lane 内必须连续，跨 lane 不计
 	laneNext uint8     // 下一帧走哪条 lane（0/1 交替），仅多 lane 会话使用
+	// sawLane1 记录本次调用是否真的往 lane 1 发过帧。只有这时 Fin 才需要声明各 lane
+	// 的终值——从没走过第二通道的流，老语义（单 Fin）已经够用，也不该平白改变 AAD。
+	sawLane1 bool
 	active   bool
 	finished bool
 	mu       sync.Mutex
@@ -562,6 +571,9 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	if multi {
 		lane = s.laneNext
 		s.laneNext ^= 1
+		if lane == 1 {
+			s.sawLane1 = true
+		}
 	}
 	var seq uint32
 	if multi {
@@ -586,7 +598,7 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 		if stream == "desktop" {
 			s.daemon.noteDesktopUse(sess, "screen_capture")
 		}
-		ct, err := proto.AEADSeal(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane))
+		ct, err := proto.AEADSeal(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane, nil, nil))
 		if err != nil {
 			return err
 		}
@@ -604,14 +616,21 @@ func (s *chunkSink) Finish() error {
 		return nil
 	}
 	s.finished = true
+	sess := s.daemon.currentSession()
 	// 终止帧固定走 lane 0，并占用 lane 0 序列的下一个号：接收侧按 lane 独立查空洞，
-	// lane 0 必须保持连续。多 lane 会话里 fin 只是整次调用级信号，不要求每条 lane
-	// 各发一帧；放在一定存在的 lane 0 上即可。
+	// lane 0 必须保持连续。多 lane 会话里 fin 是整次调用级信号，只发一条。
 	c := proto.StreamChunk{ID: s.id, Seq: s.seq, Fin: true}
 	s.seq++
 	s.laneSeq[0] = s.seq
-	if sess := s.daemon.currentSession(); sess.Active() {
-		ct, err := proto.AEADSeal(&sess.Key, nil, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane))
+	if sess.StreamLanes && s.sawLane1 {
+		// 声明每条用过的 lane 的终值（下一号）。接收端逐 lane 比对：一条 lane 的
+		// **后缀**丢多少帧都形不成空洞，只有说出来才能检出。
+		// lane 0 的终值取 fin 自己之后的号（fin 占掉了 s.seq-1），lane 1 取它已发到的号。
+		c.Lanes = []uint8{0, 1}
+		c.LaneEnds = []uint32{s.seq, s.laneSeq[1]}
+	}
+	if sess.Active() {
+		ct, err := proto.AEADSeal(&sess.Key, nil, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane, c.Lanes, c.LaneEnds))
 		if err != nil {
 			return err
 		}

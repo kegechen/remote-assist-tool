@@ -114,6 +114,9 @@ type streamRecv struct {
 	lanes    map[uint8]*laneRecv
 	overflow int  // 所有 lane 合计：超出 maxTrackedGaps 后不再逐个登记，只累加
 	finished bool // 收到经过认证的 Fin=true 终止帧
+	// laneEnds 是 Fin 帧声明的「每条 lane 的下一号」。空表示对端没声明（老语义）；
+	// 非空时收尾要逐 lane 比对，后缀缺帧同样判不完整——单靠空洞反推看不到后缀。
+	laneEnds map[uint8]uint32
 	// damaged 记录「帧到了但内容用不了」（AEAD 解密失败）的 (lane, seq)。按序号记而不是
 	// 只计数：出口写失败换路重发时，第一份可能损坏、第二份完好——那一帧其实已经送达，
 	// 收下它并把计数冲掉，才符合「换路是为了让这一帧送到」的目的。真正一直解不开的帧
@@ -239,16 +242,49 @@ func (s *streamRecv) markFinished() {
 	s.mu.Unlock()
 }
 
+// markLaneEnds 记下 Fin 帧声明的各 lane 终值。只接受格式正确的声明（两条等长、
+// lane 合法），其余按「未声明」处理：一条乱格式的声明不能把我们推进「无法比对」的
+// 死胡同，而对端与我们同版本时它总是合法的。
+func (s *streamRecv) markLaneEnds(lanes []uint8, ends []uint32) {
+	if len(lanes) == 0 || len(lanes) != len(ends) {
+		return
+	}
+	m := make(map[uint8]uint32, len(lanes))
+	for i, l := range lanes {
+		if l > 1 {
+			return
+		}
+		m[l] = ends[i]
+	}
+	s.mu.Lock()
+	s.laneEnds = m
+	s.mu.Unlock()
+}
+
+// laneTailGapsLocked 数出「声明了终值、但没收到那么多帧」的 lane 还差多少帧。
+// 每条 lane 的空洞只能由同 lane 更大的 Seq 反推，后缀缺帧永远形不成空洞；Fin 上
+// 的终值声明正是补这个盲区。未声明时返回 0（老语义）。
+func (s *streamRecv) laneTailGapsLocked() int {
+	n := 0
+	for lane, end := range s.laneEnds {
+		lr := s.lane(lane)
+		if uint32(lr.next) < end {
+			n += int(end - lr.next)
+		}
+	}
+	return n
+}
+
 func (s *streamRecv) gapCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.totalGapsLocked() + s.overflow + s.damagedCountLocked()
+	return s.totalGapsLocked() + s.overflow + s.damagedCountLocked() + s.laneTailGapsLocked()
 }
 
 func (s *streamRecv) status() (gaps int, finished bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.totalGapsLocked() + s.overflow + s.damagedCountLocked(), s.finished
+	return s.totalGapsLocked() + s.overflow + s.damagedCountLocked() + s.laneTailGapsLocked(), s.finished
 }
 
 // settledStatus 在给迟到帧和终止帧留出 streamGapSettle 的补齐窗口后返回最终状态。
@@ -535,7 +571,7 @@ func (b *Bridge) HandleInbound(msg *proto.Message) {
 			// 空 Data 同样按损坏处理，不能像以前那样"len>0 才解密"直接放行：
 			// 加封侧对空 data 也会产出非空密文（AEADSeal 至少带 nonce+tag），
 			// 所以握手后线上不存在合法的空帧。
-			plain, err := proto.AEADOpen(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane))
+			plain, err := proto.AEADOpen(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane, c.Lanes, c.LaneEnds))
 			if err != nil {
 				// 帧损坏/换了 key/伪造：这一帧的内容没了，但后续帧与最终 ToolResp 不受
 				// 影响。仍然记账（否则同一个 Seq 之后会被再算成一个空洞，重复计数），
@@ -550,6 +586,9 @@ func (b *Bridge) HandleInbound(msg *proto.Message) {
 		// 换路重发正是为了这种「第一份坏了、第二份是好的」情形。
 		fresh := recv.account(c.Lane, c.Seq, true)
 		if c.Fin {
+			// 终值声明必须在 markFinished 之前落到 recv 上：settledStatus 一看到
+			// finished 且缺口为 0 就立即返回，晚一步写就来不及参与这次判定。
+			recv.markLaneEnds(c.Lanes, c.LaneEnds)
 			recv.markFinished()
 		}
 		// 重复帧跳过交付：share 端出口写失败会改走另一条连接重发同一帧，UDP 重传也能

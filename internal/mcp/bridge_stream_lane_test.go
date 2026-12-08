@@ -17,7 +17,7 @@ var laneKey = [32]byte{9, 8, 7, 6, 5}
 func sealLaneChunk(t *testing.T, id uint64, lane uint8, seq uint32, stream, text string) *proto.Message {
 	t.Helper()
 	ct, err := proto.AEADSeal(&laneKey, []byte(text),
-		proto.StreamChunkAADLane(id, seq, stream, false, lane))
+		proto.StreamChunkAADLane(id, seq, stream, false, lane, nil, nil))
 	if err != nil {
 		t.Fatalf("seal lane chunk: %v", err)
 	}
@@ -33,7 +33,7 @@ func sealLaneChunk(t *testing.T, id uint64, lane uint8, seq uint32, stream, text
 func sealLaneFin(t *testing.T, id uint64, lane uint8, seq uint32) *proto.Message {
 	t.Helper()
 	ct, err := proto.AEADSeal(&laneKey, nil,
-		proto.StreamChunkAADLane(id, seq, "", true, lane))
+		proto.StreamChunkAADLane(id, seq, "", true, lane, nil, nil))
 	if err != nil {
 		t.Fatalf("seal lane fin: %v", err)
 	}
@@ -120,6 +120,78 @@ func TestBridgeStreamLaneGapStillDetected(t *testing.T) {
 		func(string, []byte) {})
 	if err == nil || !strings.Contains(err.Error(), "stream_incomplete") {
 		t.Fatalf("lane 内丢帧仍须判不完整，实际: %v", err)
+	}
+}
+
+// sealLaneFinEnds 造一条带「各 lane 终值声明」的终止帧，模拟新版 share 的 Finish。
+func sealLaneFinEnds(t *testing.T, id uint64, lane uint8, seq uint32, lanes []uint8, ends []uint32) *proto.Message {
+	t.Helper()
+	ct, err := proto.AEADSeal(&laneKey, nil,
+		proto.StreamChunkAADLane(id, seq, "", true, lane, lanes, ends))
+	if err != nil {
+		t.Fatalf("seal lane fin ends: %v", err)
+	}
+	msg, err := proto.NewMessage(proto.MsgToolStream, &proto.StreamChunk{
+		ID: id, Seq: seq, Lane: lane, Fin: true, Data: ct, Lanes: lanes, LaneEnds: ends,
+	})
+	if err != nil {
+		t.Fatalf("new lane fin ends: %v", err)
+	}
+	return msg
+}
+
+// TestBridgeStreamLaneTailLossDetected 一条 lane 的**后缀**丢帧：只看空洞永远发现不了
+// ——空洞只能由同 lane 更大的 Seq 反推。终止帧声明各 lane 终值之后必须能检出。
+// 这正是多 lane 最容易静默丢帧的路径：Fin 走 lane0，lane1 最后在途的那帧被丢掉。
+func TestBridgeStreamLaneTailLossDetected(t *testing.T) {
+	conn := &stubConn{sent: make(chan *proto.Message, 4)}
+	br := NewBridge(conn, proto.Session{Key: laneKey, StreamLanes: true})
+
+	go func() {
+		req := <-conn.sent
+		var r proto.ToolReq
+		proto.DecodePayload(req, &r)
+		br.HandleInbound(sealLaneChunk(t, r.ID, 0, 0, "stdout", "a0"))
+		br.HandleInbound(sealLaneChunk(t, r.ID, 1, 0, "stdout", "b0"))
+		// lane1 的 seq1 是最后一帧，丢了；Fin 走 lane0 说明 lane1 应有 seq0 和 seq1。
+		br.HandleInbound(sealLaneChunk(t, r.ID, 0, 1, "stdout", "a1"))
+		br.HandleInbound(sealLaneFinEnds(t, r.ID, 0, 2, []uint8{0, 1}, []uint32{3, 2}))
+		br.HandleInbound(sealLaneResp(t, r.ID, `{"exit_code":0}`))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := br.CallToolStream(ctx, "exec", json.RawMessage(`{"argv":["x"],"stream":true}`),
+		func(string, []byte) {})
+	if err == nil || !strings.Contains(err.Error(), "stream_incomplete") {
+		t.Fatalf("lane1 后缀缺帧必须判不完整，实际: %v", err)
+	}
+}
+
+// TestBridgeStreamLaneEndsComplete 声明了终值且确实收齐时必须判成功——别把正常流
+// 误判成不完整（那是比静默丢帧更难查的假报警）。
+func TestBridgeStreamLaneEndsComplete(t *testing.T) {
+	conn := &stubConn{sent: make(chan *proto.Message, 4)}
+	br := NewBridge(conn, proto.Session{Key: laneKey, StreamLanes: true})
+
+	go func() {
+		req := <-conn.sent
+		var r proto.ToolReq
+		proto.DecodePayload(req, &r)
+		br.HandleInbound(sealLaneChunk(t, r.ID, 0, 0, "stdout", "a0"))
+		br.HandleInbound(sealLaneChunk(t, r.ID, 1, 0, "stdout", "b0"))
+		br.HandleInbound(sealLaneChunk(t, r.ID, 0, 1, "stdout", "a1"))
+		br.HandleInbound(sealLaneChunk(t, r.ID, 1, 1, "stdout", "b1"))
+		br.HandleInbound(sealLaneFinEnds(t, r.ID, 0, 2, []uint8{0, 1}, []uint32{3, 2}))
+		br.HandleInbound(sealLaneResp(t, r.ID, `{"exit_code":0}`))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := br.CallToolStream(ctx, "exec", json.RawMessage(`{"argv":["x"],"stream":true}`),
+		func(string, []byte) {})
+	if err != nil {
+		t.Fatalf("收齐所有声明帧时应成功，实际: %v", err)
 	}
 }
 

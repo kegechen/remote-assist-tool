@@ -84,15 +84,15 @@ func (s Session) RespAAD(id uint64, ok bool, errorCode, errorMsg string) []byte 
 	return ToolRespAAD(id, ok, errorCode, errorMsg)
 }
 
-// StreamAAD 产出流帧的 AAD。Lane 在 StreamLanes 会话里参与认证；否则沿用旧格式，
-// 两条路径的 AAD 字节不同，接收侧据会话开关选对应的一种，不会出现「一半带 Lane、
-// 一半不带」的歧义。
-func (s Session) StreamAAD(id uint64, seq uint32, stream string, fin bool, lane uint8) []byte {
+// StreamAAD 产出流帧的 AAD。Lane 与 Fin 帧上的 lane 终值声明在 StreamLanes 会话里
+// 参与认证；否则沿用旧格式，两条路径的 AAD 字节不同，接收侧据会话开关选对应的一种，
+// 不会出现「一半带 Lane、一半不带」的歧义。
+func (s Session) StreamAAD(id uint64, seq uint32, stream string, fin bool, lane uint8, lanes []uint8, laneEnds []uint32) []byte {
 	if s.Legacy() {
 		return nil
 	}
 	if s.StreamLanes {
-		return StreamChunkAADLane(id, seq, stream, fin, lane)
+		return StreamChunkAADLane(id, seq, stream, fin, lane, lanes, laneEnds)
 	}
 	return StreamChunkAAD(id, seq, stream, fin)
 }

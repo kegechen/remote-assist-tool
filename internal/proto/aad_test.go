@@ -80,8 +80,8 @@ func TestAADFieldsAreUnambiguous(t *testing.T) {
 // TestAADLaneIsBoundAndDistinct 多 lane 会话的 AAD 必须绑定 Lane，且与旧格式互不相等
 // ——否则同一帧从 lane 1 改挂到 lane 0 会被当作另一条路的序号，绕开空洞检测。
 func TestAADLaneIsBoundAndDistinct(t *testing.T) {
-	base := StreamChunkAADLane(1, 0, "stdout", false, 0)
-	if bytes.Equal(base, StreamChunkAADLane(1, 0, "stdout", false, 1)) {
+	base := StreamChunkAADLane(1, 0, "stdout", false, 0, nil, nil)
+	if bytes.Equal(base, StreamChunkAADLane(1, 0, "stdout", false, 1, nil, nil)) {
 		t.Fatal("不同 lane 产生了相同 AAD")
 	}
 	if bytes.Equal(base, StreamChunkAAD(1, 0, "stdout", false)) {
