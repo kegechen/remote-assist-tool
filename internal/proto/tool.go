@@ -33,7 +33,12 @@ type StreamChunk struct {
 	Stream string `json:"stream,omitempty"` // "stdout" | "stderr" | "" (binary)
 	Data   []byte `json:"data,omitempty"`
 	// Lanes / LaneEnds 只在 Fin 帧上填写，用来声明「这次调用用过哪些 lane、每条
-	// lane 的下一号分别是多少」，形如 Lanes=[0,1] LaneEnds=[5,4]。
+	// lane 的下一号分别是多少」，例如含 [0 1] 与 [5 4]。
+	//
+	// 线上形式注意：Lanes 是 []uint8，encoding/json 会把它编成 base64 字符串
+	// （"AAE="），而不是 [0,1] 这样的数字数组——与 Data []byte 的处理一致。两端都用
+	// 本结构体收发，互通没有问题；但用别的语言或手写 JSON 对接时，别按数字数组去写。
+	// LaneEnds 是 []uint32，仍编成普通数组 [5,4]。
 	//
 	// 为什么需要：每条 lane 的空洞只能由「同 lane 更大的 Seq」反推，一条 lane 的
 	// **后缀**丢多少帧都形不成空洞。终止帧只走 lane 0，而 lane 0 与 ToolResp 同路

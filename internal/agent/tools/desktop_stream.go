@@ -496,7 +496,13 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			seq = sentSeq + 1
 		}
 		if same && !needFullFrame && !flushingTail {
-			// 画面静止：周期性发 36 字节心跳保活，否则等待下个周期或输入唤醒
+			// 画面静止：周期性发 36 字节心跳保活，否则等待下个周期或输入唤醒。
+			//
+			// 心跳的 Seq 与上一数据帧相同（此处 seq = sentSeq，画面没变）。这是靠重排层
+			// 的特殊处理成立的：gui 的 desktopFrameReorder 把「无 payload 的 36 字节帧」
+			// 识别为保活帧，只推进游标、不缓冲、不判迟到，原样透传（见其 push 的
+			// isHeartbeatFrame 分支）。**不要**顺手把它改成 sentSeq+1 去「参与排序」——
+			// 那会让静止期的心跳进入重排缓冲，等缺口超时后才放出，白白拖慢保活。
 			if !lastSendAt.IsZero() && time.Since(lastSendAt) >= desktopStreamHeartbeatWait {
 				hb := EncodeDesktopFrame(DesktopFrameHeader{
 					Version:  desktopFrameVersion,

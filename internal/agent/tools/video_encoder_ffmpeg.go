@@ -627,19 +627,25 @@ func parseHVCC(b []byte) (vps, sps, pps []byte) {
 // 表现为每帧 5 字节、永不关键帧、前端黑屏。
 //
 // 判定顺序：
-//  1. 以 4 字节起始码 (00 00 00 01) 开头 → 一定是 Annex-B。AVCC 长度 1 不是合法 NAL
-//     （HEVC 头就有 2 字节），不可能是真实长度前缀。
-//  2. 否则按 AVCC 严格解析：必须**恰好消费完整个 mdat** 且每个 NAL ≥2 字节。
-//  3. 仍失败但含起始码 → 按 Annex-B 原样返回（覆盖 3 字节起始码开头的帧）。
+//  1. 以 4 字节起始码 (00 00 00 01) 开头 → 按 Annex-B 原样返回。这一条在字节层面
+//     与「首 NAL 长度恰为 1 的 AVCC」不可区分，故存在残余误判可能，见文件末尾那条
+//     用例的说明；生产编码器几乎不产出 1 字节首 NAL，风险可忽略。
+//  2. 以 3 字节起始码开头且形状像 Annex-B → 原样返回。这一条必须在 AVCC 解析**之前**：
+//     否则「00 00 01 41 + 321 字节 + 00 00 00 01 + 1 字节」这样的真 Annex-B 会被
+//     读成「首长度 0x141 恰好消费完中段、尾段长度 1」，整段按 AVCC 展开，首个 NAL 头
+//     被当成长度吃掉。长度门槛放宽到 ≥1 之后这种误判才成立，顺序必须相应对调。
+//  3. 否则按 AVCC 严格解析：必须**恰好消费完整个 mdat**。
+//  4. 都判不出返回 nil，由上层熔断回落 JPEG——宁可显式失败，也不能把一段畸形 AVCC
+//     原样透传成「合法」码流。
 func mdatToAnnexB(mdat []byte) []byte {
 	if mdatStartsAnnexB(mdat) {
 		return mdat
 	}
+	if looksLikeAnnexB(mdat) {
+		return mdat
+	}
 	if out, ok := avccToAnnexBStrict(mdat); ok {
 		return out
-	}
-	if bytes.Contains(mdat, []byte{0, 0, 1}) {
-		return mdat
 	}
 	return nil
 }
@@ -649,15 +655,22 @@ func mdatStartsAnnexB(mdat []byte) bool {
 	return len(mdat) >= 4 && mdat[0] == 0 && mdat[1] == 0 && mdat[2] == 0 && mdat[3] == 1
 }
 
-// avccToAnnexBStrict 按 AVCC 长度前缀解析，只有整段恰好消费完且每个 NAL 长度合法
-// （HEVC 头 2 字节，H.264 至少 1 字节，这里统一取 ≥2 以排除误读）才算成功。
+// avccToAnnexBStrict 按 AVCC 长度前缀解析，只有整段恰好消费完、每个长度都 ≥1 字节
+// 且确实落在 mdat 内才算成功。
+//
+// 门槛不能定在「≥2 字节」：H.264 允许 1 字节 NAL（EOS/filler），若据此判失败，
+// 输入会落到下面的 Annex-B 兜底；而合法 AVCC 很容易同时满足「严格解析失败 + 形似
+// Annex-B」，被原样透传后下游按长度头切坏。
+//
+// 放宽到 ≥1 的代价：把「00 00 00 01 起头的真 Annex-B」读成长度 1 也会成功。但那种
+// 帧早已被 mdatToAnnexB 的第 1 条在进入本函数之前拦下并原样返回，不会走到这里。
 func avccToAnnexBStrict(mdat []byte) ([]byte, bool) {
 	out := make([]byte, 0, len(mdat)+16)
 	pos := 0
 	for pos+4 <= len(mdat) {
 		n := int(binary.BigEndian.Uint32(mdat[pos : pos+4]))
 		pos += 4
-		if n < 2 || pos+n > len(mdat) {
+		if n < 1 || pos+n > len(mdat) {
 			return nil, false
 		}
 		out = append(out, 0, 0, 0, 1)
@@ -668,6 +681,68 @@ func avccToAnnexBStrict(mdat []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return out, true
+}
+
+// looksLikeAnnexB 判断一段 mdat 是否真是 Annex-B（用于 3 字节起始码开头的帧）。
+//
+// 两条同时成立才采纳：
+//   - 整段以起始码开头（3 或 4 字节）。Annex-B 帧按定义由起始码切分，首字节就是
+//     起始码；只在中间某处偶然出现 00 00 01 的输入（合法 AVCC 的长度前缀内部极
+//     常见）不足以说明它是 Annex-B。
+//   - 切出的每个 NAL 首字节都像合法的 H.264/H.265 头。
+//
+// 这条判据取代了旧版「mdat 里任意位置含 00 00 01 就原样返回」的兜底：后者会把合法
+// AVCC 误判成 Annex-B 原样透传，下游按长度头切分导致参数集/IDR 丢失——恰好是它
+// 想修的黑屏问题的镜像。
+//
+// 曾试图再加「NAL 覆盖到末尾」「起始码总长 ≥3」两条，但它们恒为真：splitAnnexBNALs
+// 返回的末段切片必然延伸到 len(mdat)，而 len(mdat) 减去各 NAL 长度之和恰好就是起始码
+// 总长，至少含入口那一个 3 字节码。写成判据只会让后来的维护者误以为多了一层防护。
+//
+// 残余盲区：整段以 00 00 00 01 开头时，前面的「4 字节起始码」判据已先命中，本函数
+// 不会被调用；那种输入若其实是「首 NAL 长度恰为 1」的 AVCC，会被原样按 Annex-B 处理。
+// 两者在字节上完全同形，无解。
+func looksLikeAnnexB(mdat []byte) bool {
+	if !mdatStartsAnnexBAt(mdat) {
+		return false
+	}
+	nals := splitAnnexBNALs(mdat)
+	if len(nals) == 0 {
+		return false
+	}
+	for _, n := range nals {
+		if len(n) == 0 || !plausibleNALHeader(n) {
+			return false
+		}
+	}
+	return true
+}
+
+// mdatStartsAnnexBAt 判断是否以 3 字节或 4 字节 Annex-B 起始码开头。
+func mdatStartsAnnexBAt(b []byte) bool {
+	if len(b) >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1 {
+		return true
+	}
+	return len(b) >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1
+}
+
+// plausibleNALHeader 粗判 NAL 首字节是否是合法的 H.264/H.265 头（两者编码不同，
+// 任一成立即可）。只用来区分「这段像不像 Annex-B」，不承担严格校验。
+//
+// H.264：首字节低 5 位是 nal_unit_type，1..12 是当前标准在用的类型（13..18 保留）。
+// H.265：首字节 bit1..6 是 nal_unit_type，合法值 0..40 且 41..47 为保留。
+func plausibleNALHeader(nal []byte) bool {
+	if len(nal) == 0 {
+		return false
+	}
+	b := nal[0]
+	if t := b & 0x1f; t >= 1 && t <= 12 {
+		return true
+	}
+	if t := (b >> 1) & 0x3f; t <= 40 {
+		return true
+	}
+	return false
 }
 
 func (e *ffmpegVideoEncoder) Name() string { return e.name }

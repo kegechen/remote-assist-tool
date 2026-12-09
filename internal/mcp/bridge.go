@@ -135,6 +135,12 @@ type streamFrameKey struct {
 }
 
 // laneRecv 一条通道分支的收帧进度。
+//
+// 已知限制：next 是 uint32 的「最大 Seq + 1」，越过 MaxUint32 后回绕到 0，此后同 lane
+// 的每一帧都会被当成已交付，且会把整段区间记成缺失，一次完整调用被判
+// stream_incomplete。按 30fps 连续推流算，单次调用要 4.5 年才会回绕，实际不可能达到；
+// 多 lane 之后这条限制从「单序列一次」扩散到「每条 lane 各一次」。此处不做回绕处理，
+// 改为在设计文档的「已知取舍」里写明，避免后续维护者误以为已处理。
 type laneRecv struct {
 	next    uint32              // 已见过的最大 Seq + 1
 	missing map[uint32]struct{} // 小于 next 但还没到过的 Seq
@@ -263,13 +269,39 @@ func (s *streamRecv) markLaneEnds(lanes []uint8, ends []uint32) {
 
 // laneTailGapsLocked 数出「声明了终值、但没收到那么多帧」的 lane 还差多少帧。
 // 每条 lane 的空洞只能由同 lane 更大的 Seq 反推，后缀缺帧永远形不成空洞；Fin 上
-// 的终值声明正是补这个盲区。未声明时返回 0（老语义）。
+// 的终值声明正是补这个盲区。
+//
+// 遍历的是「实际收到过帧的 lane」，不是「已声明的 lane」：某条 lane 明明收到过帧、
+// 声明里却没有它，说明对端不知道这条 lane 该有多少帧（旧版本漏算、sawLane1 有误），
+// 那条 lane 的前缀之外有没有丢就无从判断，必须计一笔缺失。只遍历已声明项的话，
+// 这种「用过却不声明」恰好绕过了整个校验，正是本功能要消除的静默丢帧。
+//
+// 未声明任何终值时（旧版本 Fin）返回 0：老语义保持，此时 lanes 只有 lane0 一项且
+// 本来就没有声明可言。
 func (s *streamRecv) laneTailGapsLocked() int {
+	if len(s.laneEnds) == 0 {
+		return 0
+	}
 	n := 0
-	for lane, end := range s.laneEnds {
-		lr := s.lane(lane)
+	for lane, lr := range s.lanes {
+		end, declared := s.laneEnds[lane]
+		if !declared {
+			// 收到过帧却没声明终值：无法确认完整。计 1 笔即可，够让收尾判不完整。
+			if lr.next > 0 {
+				n++
+			}
+			continue
+		}
 		if uint32(lr.next) < end {
 			n += int(end - lr.next)
+		}
+	}
+	// 反过来也要查：声明了某条 lane 却有帧从它那里到达。上面遍历的是实际收到的 lane，
+	// 声明里多出来的那项没有 lr，会漏掉——这时「声明应有 N 帧、实际一帧没到」同样
+	// 说明不完整。
+	for lane, end := range s.laneEnds {
+		if _, seen := s.lanes[lane]; !seen && end > 0 {
+			n += int(end)
 		}
 	}
 	return n
@@ -394,7 +426,13 @@ func (b *Bridge) CallTool(ctx context.Context, name string, args json.RawMessage
 }
 
 // CallToolStream 调用工具并把中途的流式块通过 onChunk 实时回调（exec stream=true）；
-// 最终结果仍由返回值给出。块按 share 端产出的顺序到达（同一条隧道读循环单线程投递）。
+// 最终结果仍由返回值给出。
+//
+// onChunk 的到达顺序：多 lane 之下**不保证是发送顺序**。两条通道的读循环并发投递，
+// streamRecv 只保证「同一 lane 内不重复、不漏帧」，跨 lane 交错以及本 lane 内迟到补洞
+// 的帧都可能乱序交给回调（实测 lane0 的 seq1 先到、seq0 后到，回调顺序为 ["b","a"]）。
+// 需要顺序的消费方必须自行按 Seq 重排——gui 的桌面流就是这么做的。不依赖顺序的
+// 消费方（例如按块追加的终端输出）可以照旧直接使用。
 //
 // onChunk 契约：**不可长时间阻塞**。它在 help 端的隧道读循环上被同步调用，堵住它就等于
 // 堵住整条隧道（心跳也读不到，最终被判 tunnel_lost）。需要慢速消费的调用方自己排队——
@@ -588,7 +626,13 @@ func (b *Bridge) HandleInbound(msg *proto.Message) {
 		if c.Fin {
 			// 终值声明必须在 markFinished 之前落到 recv 上：settledStatus 一看到
 			// finished 且缺口为 0 就立即返回，晚一步写就来不及参与这次判定。
-			recv.markLaneEnds(c.Lanes, c.LaneEnds)
+			//
+			// 只在协商过多 lane 时采信：未协商会话的 AAD 是旧格式，不含 Lanes/LaneEnds，
+			// 它们是完全未认证的外层明文。无条件采信等于把「整次调用是否成功」交给任何
+			// 能改外层字段的一方——畸形对端或中间人无需密钥即可把一次完整的调用判成失败。
+			if sess.StreamLanes {
+				recv.markLaneEnds(c.Lanes, c.LaneEnds)
+			}
 			recv.markFinished()
 		}
 		// 重复帧跳过交付：share 端出口写失败会改走另一条连接重发同一帧，UDP 重传也能

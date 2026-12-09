@@ -28,6 +28,18 @@ var (
 	// 两条路都正常时，交错造成的缺口会被另一条路的下一帧补上，一次都不用跳；只有那条
 	// 路不再送帧了，才会每帧都得跳。跳几次之后还在跳，说明它不会回来了。
 	reorderMaxSkips = 4
+	// reorderSilence 是「判定那条路真的没了」所需的静默时长。只数跳过次数不够：
+	// 两条路都在送、只是其中一条时延在 reorderDelay 附近抖动时，也会连续跳几次缺口，
+	// 但那条路其实还活着——被跳过的那些帧随后仍会迟到到达。若仅凭跳满次数就降级，
+	// 紧接着迟到的帧到达又被判成「倒序 = 那条路回来了」而恢复——降级与恢复来回振荡，
+	// 每次恢复还要丢掉触发帧，抖动越大丢得越多（实测 ±160ms 抖动下 lane1 只剩六成）。
+	//
+	// 真正的「路没了」不会再有帧从那条路过来；因此要求「最后一次见到迟到帧」之后
+	// 静默够久，才认定它不会回来了。
+	reorderSilence int64 = 400
+	// recoverHits 是「降级 → 恢复」所需的连续倒序到达次数。恢复要有实据，不能凭
+	// 一次迟到；稀疏 lane 每来一帧都算一次倒序，只有持续命中才说明它真的回来了。
+	recoverHits = 3
 )
 
 // desktopFrameReorder 把一次 desktop_stream 调用收到的帧按帧头 Seq 还原成发送顺序。
@@ -52,6 +64,18 @@ type desktopFrameReorder struct {
 	skipped  int  // 连续跳过的次数
 	degraded bool // 已判定只剩一条路，此后按到达顺序交付
 	lastSeq  uint64
+
+	// lastLateAt 是最后一次「被跳过的帧后来还是到了」的时刻。它不代表任何内容被交付
+	// （那帧已被越过，照旧丢弃），但它是「那条路还活着」的直接证据：只有另一条路的
+	// 帧才会迟到到这里。判断一条路是否真的消失就靠它——见 reorderSilence。
+	lastLateAt int64
+
+	// recoverHits / recoverFirstAt 记录降级期间连续出现的「倒序到达」次数与首次时刻。
+	// 单次倒序不足以说明另一条路回来了——稀疏 lane 也会偶尔迟到一帧。要连续命中
+	// recoverHits 次、且跨度够 reorderSilence，才恢复重排；期间出现一次正序到达就把
+	// 计数清零。见 push 的降级分支。
+	recoverHits    int
+	recoverFirstAt int64
 }
 
 type frameRef struct {
@@ -110,27 +134,36 @@ func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
 		return append(out, pkt)
 	}
 	if !r.started {
-		r.started, r.firstAt, r.next, r.lastSeq = true, now, seq, seq
+		r.started, r.firstAt, r.next, r.lastSeq, r.lastLateAt = true, now, seq, seq, now
 		r.pending[seq] = frameRef{data: pkt, at: now}
 		return r.drainLocked(now)
 	}
 	if r.degraded {
 		if seq < r.lastSeq {
-			// 又出现倒序到达 = 另一条路回来了。恢复重排，否则交错到达的 P 帧会乱序
-			// 交给解码器，画面花掉。从当前已知的最新序号之后接着排，并把连续跳缺口
-			// 计数清零——否则恢复后第一次真丢帧就会让计数越线，重排立刻又被关掉。
+			// 出现倒序到达：另一条路可能回来了，也可能只是**稀疏**地送来一帧。
 			//
-			// 触发恢复的这帧不再缓冲：它的序号已被交付过的更大序号越过，塞进 pending
-			// 只会在超时后倒序补发，正是重排要防的 P 帧乱序。丢弃它是唯一安全的处理。
-			// 判据是「倒序到达」，它也可能来自重复帧（出口写失败重发、UDP 重传），
-			// 日志措辞别把话说死。
-			r.degraded, r.next, r.skipped = false, r.lastSeq+1, 0
-			log.Printf("desktop stream: 检测到倒序到达，重新启用帧重排")
+			// 一次倒序不足以下结论。稀疏 lane（每几百毫秒才来一帧、且晚到）每来一帧都
+			// 会触发一次倒序；若就此恢复，下一轮跳过又立刻降级，振荡照旧。要求连续
+			// recoverHits 次倒序、且跨度不小于 reorderSilence，才认定它真的回来了。
+			//
+			// 这些帧都不缓冲也不交付：它们的序号已被更晚的帧越过，塞进 pending 只会
+			// 在超时后倒序补发，正是重排要防的 P 帧乱序。
+			if r.recoverHits == 0 {
+				r.recoverFirstAt = now
+			}
+			r.recoverHits++
+			if r.recoverHits >= recoverHits && now-r.recoverFirstAt >= reorderSilence {
+				r.degraded, r.next, r.skipped, r.lastLateAt = false, r.lastSeq+1, 0, now
+				r.recoverHits, r.recoverFirstAt = 0, 0
+				log.Printf("desktop stream: 检测到倒序到达，重新启用帧重排")
+			}
 			return nil
 		}
 		if seq == r.lastSeq {
 			return nil // 重复帧
 		}
+		// 正序到达：另一条路即便还活着也没在补洞，恢复计数作废。
+		r.recoverHits = 0
 		r.lastSeq = seq
 		return [][]byte{pkt}
 	}
@@ -140,7 +173,10 @@ func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
 			// 而不是把它当迟到帧丢掉——那正是流的第一帧，往往还是关键帧。
 			r.next = seq
 		} else {
-			return nil // 迟到帧：它后面那帧已经交付过了，再塞回去只会造成倒序
+			// 迟到帧：它后面那帧已经交付过了，再塞回去只会造成倒序。但它本身是「另一条
+			// 路还在送」的证据——记下来，用来区分「路在抖」和「路没了」。
+			r.lastLateAt = now
+			return nil
 		}
 	}
 	r.pending[seq] = frameRef{data: pkt, at: now}
@@ -187,10 +223,14 @@ func (r *desktopFrameReorder) drainLocked(now int64) [][]byte {
 		}
 		out = append(out, r.skipToEarliestLocked()...)
 		r.skipped++
-		if r.skipped >= reorderMaxSkips {
-			// 一直在跳过缺口 = 那条路不再送帧。剩下的按序放出，此后按到达顺序交付：
-			// 单路到达顺序本就是发送顺序，再排只会让每帧白等满时限。
-			r.degraded = true
+		if r.skipped >= reorderMaxSkips && now-r.lastLateAt >= reorderSilence {
+			// 一直在跳过缺口、且另一条路已经静默得够久 = 它不再送帧了。剩下的按序放出，
+			// 此后按到达顺序交付：单路到达顺序本就是发送顺序，再排只会让每帧白等满时限。
+			//
+			// 光数跳过次数不够：那条路只是时延在 reorderDelay 附近抖动时也会连续跳几次，
+			// 但被跳过的帧随后仍会迟到到达（刷新 lastLateAt）。只凭次数降级，紧接着又会
+			// 因「倒序 = 那条路回来了」而恢复，来回振荡，每次恢复还丢掉触发帧。
+			r.degraded, r.recoverHits = true, 0
 			log.Printf("desktop stream: 检测到只有一条通道在送帧，关闭帧重排")
 			out = append(out, r.flushLocked()...)
 			return out
