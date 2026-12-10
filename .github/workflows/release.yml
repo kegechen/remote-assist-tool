@@ -145,3 +145,38 @@ jobs:
           cat SHA256SUMS
           gh release upload "$RELEASE_TAG" SHA256SUMS --clobber
         shell: bash
+
+  # relay 产物由 kegechen/remote-assist-relay 构建（仓库里不含源码，它按 sha 检出本仓源码后
+  # 只编 ./cmd/relay）。这里在 checksums 之后派发一次，tag 与 sha 都带上：
+  # sha 优先，防止 tag 在派发与检出之间被移动。
+  #
+  # 本 job 必须放在矩阵之外、只跑一次；放在 build 矩阵腿里会派发 6 次，互相覆盖 release。
+  # 目前本仓仍在编 relay 作为过渡（产物同时出现在两个 release 里），等空仓首次构建验证通过
+  # 再把上面 build 矩阵里的 `./cmd/relay` 那行删掉。
+  #
+  # RELAY_DISPATCH_TOKEN 需要能对 kegechen/remote-assist-relay 写 contents。用 GITHUB_TOKEN
+  # 不行：它只对自己的仓库有权限，跨仓 dispatch 会被拒。
+  dispatch-relay-build:
+    needs: [checksums]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch relay build
+        env:
+          RELAY_DISPATCH_TOKEN: ${{ secrets.RELAY_DISPATCH_TOKEN }}
+          # 同上的理由：tag 是发布者可控字符串，只经 env 传入，不内插进脚本
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELAY_DISPATCH_TOKEN:-}" ]; then
+            echo "未配置 RELAY_DISPATCH_TOKEN，跳过 relay 派发（relay 产物仍由本仓构建）"
+            exit 0
+          fi
+          # --input - 从 stdin 收 JSON：tag 里的引号不会破坏命令行。
+          # 显式 --method POST：只给 --input 时 gh 仍按 GET 发，会被 404。
+          jq -n --arg tag "$RELEASE_TAG" --arg sha "$RELEASE_SHA" \
+            '{event_type:"build-relay",client_payload:{tag:$tag,sha:$sha}}' |
+            GH_TOKEN="$RELAY_DISPATCH_TOKEN" \
+            gh api --method POST repos/kegechen/remote-assist-relay/dispatches --input -
+        shell: bash

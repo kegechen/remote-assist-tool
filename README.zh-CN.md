@@ -4,6 +4,9 @@
 
 ![demo](docs/images/demo.gif)
 
+> relay 服务端产物已独立发布：[kegechen/remote-assist-relay](https://github.com/kegechen/remote-assist-relay)，
+> 请到那里下载。
+
 命令行远程协助工具：通过中转服务器（或 LAN 内直连 / NAT 穿透 P2P）建立安全隧道。既支持传统 SSH 远程协助，也支持让本地的 **AI agent 通过 MCP 工具通道直接调试远端机器** —— Claude Code、Codex、豆包等，只要支持 MCP 都能用。
 
 ## 特性
@@ -263,8 +266,9 @@ MCP server 名建议用 `remote-debug`。
 - **连不上或很慢**：部分网络访问海外服务器不稳定；
 - **要自己掌控信任边界**：relay 能推导出工具通道的会话密钥（见[安全特性](#安全特性)），敏感环境应只用自己的 relay。
 
-自建很简单：从 [GitHub Release](https://github.com/kegechen/remote-assist-tool/releases/latest) 下载对应平台的
-`remote-assist-relay-<os>-<arch>`（Windows / Linux / macOS 的 amd64、arm64 都有），在一台两端都能访问的机器上运行，
+自建很简单：从 [relay 仓库的 Release](https://github.com/kegechen/remote-assist-relay/releases/latest) 下载对应平台的
+`remote-assist-relay-<os>-<arch>`（Windows / Linux / macOS 的 amd64、arm64 都有；relay 产物现已由
+[kegechen/remote-assist-relay](https://github.com/kegechen/remote-assist-relay) 发布），在一台两端都能访问的机器上运行，
 放行 TCP 8443；两端用 `--server <host>:8443`，或设置环境变量 `REMOTE_RELAY_SERVER=<host>:8443` 指向它。
 两端在同一局域网时，更省事的是直接用 `remote share --standalone`，不需要单独的 relay。
 想让自建 relay 进官方节点列表、被自动模式选中，按[部署说明](docs/DEPLOYMENT.md#节点模式加入节点列表)申请入网。
