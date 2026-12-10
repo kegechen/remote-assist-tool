@@ -56,6 +56,9 @@ type windowsServiceConfig struct {
 	STUNAddr         string `json:"stun,omitempty"`
 	QUICAddr         string `json:"quic_listen,omitempty"`
 	TrustSourceIP    bool   `json:"trust_source_ip"`
+	// AggregateIPv6Limits 对应 --aggregate-ipv6-limits：按 IPv6 /64 而非单个地址计费。
+	// 默认 false（旧配置里没有本项，行为不变）。
+	AggregateIPv6Limits bool `json:"aggregate_ipv6_limits,omitempty"`
 	LimitsFile       string `json:"limits_file,omitempty"`
 	NoAuth           bool   `json:"no_auth"`
 	LatestVersion    string `json:"latest_version,omitempty"`
@@ -340,6 +343,7 @@ func (cfg windowsServiceConfig) relayArgs() []string {
 		"--audit", cfg.AuditLog,
 		"--certs-dir", cfg.CertsDir,
 		"--trust-source-ip=" + strconv.FormatBool(cfg.TrustSourceIP),
+		"--aggregate-ipv6-limits=" + strconv.FormatBool(cfg.AggregateIPv6Limits),
 		"--blocklist-enabled=" + strconv.FormatBool(cfg.BlocklistEnabled),
 		"--blocklist-db", cfg.BlocklistDB,
 	}

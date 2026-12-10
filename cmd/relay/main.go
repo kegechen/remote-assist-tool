@@ -45,6 +45,7 @@ type relayOptions struct {
 	stunAddr            string
 	quicAddr            string
 	trustSourceIP       bool
+	aggregateIPv6Limits bool
 	limitsFile          string
 	printLimits         bool
 	noAuth              bool
@@ -288,6 +289,7 @@ func newRelayConfig(opts relayOptions, limits relay.Limits, updateInfo proto.Upd
 		QUICListenAddr:        opts.quicAddr,
 		NoAuth:                opts.noAuth,
 		DisableSourceIPLimits: !opts.trustSourceIP,
+		AggregateIPv6Limits:   opts.aggregateIPv6Limits,
 		Limits:                limits,
 		Update:                updateInfo,
 		UpdateInfoFile:        opts.updateInfoFile,
@@ -346,6 +348,7 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	fs.StringVar(&opts.stunAddr, "stun", relayext.DefaultSTUNAddr, "STUN server listen address (empty to disable, e.g. ':3478' to enable)")
 	fs.StringVar(&opts.quicAddr, "quic-listen", relayext.DefaultQUICAddr, "Also accept clients over QUIC/UDP on this address (empty to disable, e.g. ':8443'); requires TLS. New clients fall back to it when TCP to the relay is blocked")
 	fs.BoolVar(&opts.trustSourceIP, "trust-source-ip", opts.trustSourceIP, "Trust direct peer IP for per-IP limits; set false behind an SNAT load balancer")
+	fs.BoolVar(&opts.aggregateIPv6Limits, "aggregate-ipv6-limits", opts.aggregateIPv6Limits, "Count per-IP limits (connections, join/create/heartbeat rate, concurrent sessions) per IPv6 /64 instead of per address, so rotating addresses inside one /64 cannot bypass them. Off by default: unrelated users sharing a /64 (a campus, a carrier cell) will share one budget")
 	fs.StringVar(&opts.limitsFile, "limits-file", opts.limitsFile, "JSON rate-limit config file (or REMOTE_RELAY_LIMITS_FILE)")
 	fs.BoolVar(&opts.printLimits, "print-default-limits", false, "Print default rate-limit JSON and exit")
 	fs.BoolVar(&opts.noAuth, "no-auth", false, "Use fixed code (no assist code exchange needed). DANGER: trusted private LANs only")

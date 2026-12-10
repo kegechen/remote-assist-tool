@@ -146,6 +146,11 @@ type Config struct {
 	// DisableSourceIPLimits 旁路所有按来源 IP 计费的限制（零值=启用，安全默认）。
 	// 仅用于无法恢复真实源 IP 的 SNAT 部署；per-connection 与 global 限制始终生效。
 	DisableSourceIPLimits bool
+	// AggregateIPv6Limits 把按来源计费的限流键从 IPv6 地址换成它的 /64 前缀，
+	// 阻止同一个 /64 内轮换地址绕过连接数/速率/并发会话限制。默认关闭：
+	// 合并计数会让共享同一 /64 的无关用户互相拖累，须由运维确认后显式开启。
+	// 只影响 IPv6；IPv4 与特殊前缀（Teredo/NAT64/链路本地）行为不变。
+	AggregateIPv6Limits bool
 	Limits                Limits
 	// Blocklist 内置 IP 黑名单（nil = 停用）。DisableSourceIPLimits 时强制停用：源 IP
 	// 不可信，封一个等于封全部。
@@ -910,22 +915,45 @@ func (s *Server) acquireConnSlot(ip string) bool {
 // acquireConnSlotWithReason 与 acquireConnSlot 相同，拒绝时附带原因（rate_limited_global /
 // rate_limited_ip），供连接结果事件区分拒绝来源。
 func (s *Server) acquireConnSlotWithReason(ip string) (bool, string) {
+	key := s.limitKey(ip)
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	if s.connTotal >= s.limits.MaxConnectionsTotal {
 		return false, "rate_limited_global"
 	}
-	if !s.sourceIPLimitsDisabled() && s.connPerIP[ip] >= s.limits.MaxConnectionsPerIP {
+	if !s.sourceIPLimitsDisabled() && s.connPerIP[key] >= s.limits.MaxConnectionsPerIP {
 		return false, "rate_limited_ip"
 	}
 	s.connTotal++
-	s.connPerIP[ip]++
+	s.connPerIP[key]++
 	return true, ""
 }
 
 // sourceIPLimitsDisabled 保持 Server 零值安全：nil config 与配置零值都表示启用限制。
 func (s *Server) sourceIPLimitsDisabled() bool {
 	return s.config != nil && s.config.DisableSourceIPLimits
+}
+
+// limitKey 返回按来源计费的限制键（连接数、加入/注册/心跳速率、并发会话数）。
+//
+// 默认就是原样返回 host：一个 IPv6 地址在当前实现里被视为一个来源。开启
+// AggregateIPv6Limits 后才把 IPv6 归并到它的 /64 前缀——IPv6 客户端几乎总是握着
+// 一整个 /64，轮换地址即可逐个绕过按地址的限制，只有归并到前缀才拦得住。
+//
+// 归并**默认关闭**不是保守过度：一个 /64 背后可能就是一整个园区或运营商的一个小区，
+// 合并计数会让互不相关的正常用户互相拖累（10 并发会话、5/s 的加入速率一起分享）。
+// 由运维在确认自己的用户分布后显式开启。
+//
+// 解析失败时回退原值：这里不能因为 IP 解析问题放行（那等于关掉限流），也不能因此
+// 拒绝（那会让一个解析失败把正常用户挡在门外）。
+func (s *Server) limitKey(host string) string {
+	if s.config == nil || !s.config.AggregateIPv6Limits {
+		return host
+	}
+	if key, err := blocklist.KeyOf(host); err == nil && key != "" {
+		return key
+	}
+	return host
 }
 
 // updateInfo 返回要下发的新版本提示；是否启用由 cmd/relay 的 resolveUpdateInfo 一处决定，
@@ -1038,16 +1066,17 @@ func (s *Server) allowControlMessage(client *ClientConn) bool {
 // releaseConnSlot 连接结束时释放名额。必须与一次成功的 acquireConnSlot 严格配对调用；
 // 内部对未持有名额的 ip 做自防御，避免误调用把 connTotal 推成负数、削弱限流。
 func (s *Server) releaseConnSlot(ip string) {
+	key := s.limitKey(ip)
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
-	cur, ok := s.connPerIP[ip]
+	cur, ok := s.connPerIP[key]
 	if !ok {
 		return
 	}
 	if cur <= 1 {
-		delete(s.connPerIP, ip)
+		delete(s.connPerIP, key)
 	} else {
-		s.connPerIP[ip] = cur - 1
+		s.connPerIP[key] = cur - 1
 	}
 	if s.connTotal > 0 {
 		s.connTotal--
@@ -1287,7 +1316,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 		case proto.MsgHeartbeat:
 			// Heartbeat 限流：per-IP + global
 			host := clientHost(client)
-			if !s.sourceIPLimitsDisabled() && s.heartbeatLimiterPerIP != nil && !s.heartbeatLimiterPerIP.Allow(host) {
+			if !s.sourceIPLimitsDisabled() && s.heartbeatLimiterPerIP != nil && !s.heartbeatLimiterPerIP.Allow(s.limitKey(host)) {
 				s.logSampled("Heartbeat rate limited (per-IP) from %s", host)
 				return false
 			}
@@ -1356,7 +1385,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 	host := clientHost(client)
 
 	// per-IP create 限流（可旁路）
-	if !s.sourceIPLimitsDisabled() && s.createLimiterPerIP != nil && !s.createLimiterPerIP.Allow(host) {
+	if !s.sourceIPLimitsDisabled() && s.createLimiterPerIP != nil && !s.createLimiterPerIP.Allow(s.limitKey(host)) {
 		client.setConnOutcome(relayext.ConnOutcomeFailed, "create_rate_limited_ip")
 		s.sendError(client, "RATE_LIMITED", "too many create attempts")
 		return true
@@ -1435,7 +1464,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 		// 必须出示持有证明（令牌绑定了码、ClientID 与原始签发时间）且未超 max-age 才复用，
 		// 并沿用原始 CreatedAt（复用不重置 max-age 计时）；否则落回新码。
 		if createdAt, ok := s.authorizeRequestedCode(client, view.prefix()); ok {
-			session, err = s.sessions.createPendingSessionExact(client.requestCode, client, s.config.CodeTTL, client.ClientID, host, maxPerIP, s.limits.MaxActiveSessionsTotal, createdAt)
+			session, err = s.sessions.createPendingSessionExact(client.requestCode, client, s.config.CodeTTL, client.ClientID, s.limitKey(host), maxPerIP, s.limits.MaxActiveSessionsTotal, createdAt)
 			if err == nil {
 				code = client.requestCode
 			} else if !errors.Is(err, ErrCodeTaken) {
@@ -1462,7 +1491,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 				s.sendError(client, "CODE_GEN_FAILED", err.Error())
 				return true
 			}
-			session, err = s.sessions.createPendingSession(code, client, s.config.CodeTTL, client.ClientID, host, maxPerIP, s.limits.MaxActiveSessionsTotal)
+			session, err = s.sessions.createPendingSession(code, client, s.config.CodeTTL, client.ClientID, s.limitKey(host), maxPerIP, s.limits.MaxActiveSessionsTotal)
 		}
 		if err != nil {
 			client.setConnOutcome(relayext.ConnOutcomeFailed, "session_limit")
@@ -1562,14 +1591,14 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 	// 仍受 per-IP / 全局 join 限流约束，突发上限以内不断连，超出限流后回同样标记并断开，
 	// 防止暂停窗口内单连接高频刷请求。
 	if s.JoinsPaused() {
-		rateLimited := (!s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(host)) ||
+		rateLimited := (!s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(s.limitKey(host))) ||
 			(s.joinLimiterGlobal != nil && !s.joinLimiterGlobal.Allow())
 		s.rejectJoinWithMessage(client, code, joinsPausedReason, proto.ErrJoinUnavailable)
 		return rateLimited
 	}
 
 	// per-IP 限流（可旁路）：拒绝后不扣全局令牌，但仍计一次失败。
-	if !s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(host) {
+	if !s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(s.limitKey(host)) {
 		return s.rejectJoin(client, code, "rate_limited_ip", true)
 	}
 	// 全局限流兜底。
