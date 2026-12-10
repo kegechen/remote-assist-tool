@@ -60,6 +60,11 @@ const (
 	// rejectAuditSampleN 限流拒绝的审计日志采样率：每 N 次写一条，避免攻击下刷爆日志。
 	rejectAuditSampleN = 1000
 
+	// 拒绝原因观测（G13）默认值：5 分钟窗口内单一原因达到 200 次即告警。取保守值，
+	// 正常协助流量几乎不会触发；真被枚举/爆破时能及早出现在告警日志里。只告警不封禁。
+	rejectWindowSecondsDefault        = 300
+	rejectReasonAlarmThresholdDefault = 200
+
 	// Create(注册)尝试限流：挡高频注册、会话创建爆破。
 	createRatePerIP   = 2
 	createBurstPerIP  = 10
@@ -151,7 +156,7 @@ type Config struct {
 	// 合并计数会让共享同一 /64 的无关用户互相拖累，须由运维确认后显式开启。
 	// 只影响 IPv6；IPv4 与特殊前缀（Teredo/NAT64/链路本地）行为不变。
 	AggregateIPv6Limits bool
-	Limits                Limits
+	Limits              Limits
 	// Blocklist 内置 IP 黑名单（nil = 停用）。DisableSourceIPLimits 时强制停用：源 IP
 	// 不可信，封一个等于封全部。
 	Blocklist *blocklist.List
@@ -234,6 +239,8 @@ type Server struct {
 	joinLimiterPerIP  *ratelimit.KeyedLimiter // per-IP Join 尝试限流（自带并发安全）
 	joinLimiterGlobal *ratelimit.Bucket       // 全局 Join 尝试限流（自带并发安全）
 	rejectSampleCtr   uint64                  // 限流拒绝审计采样计数（原子）
+	// rejectWin 按拒绝原因做内存滑动窗口计数，超阈值只告警不封禁（G13 拒绝原因观测）。
+	rejectWin *rejectWindow
 
 	createLimiterPerIP  *ratelimit.KeyedLimiter // per-IP Create(注册)尝试限流
 	createLimiterGlobal *ratelimit.Bucket       // 全局 Create 尝试限流
@@ -358,6 +365,7 @@ func NewServer(cfg *Config) (*Server, error) {
 		controlLimiterGlobal:     ratelimit.NewBucket(limits.ControlRateGlobal, limits.ControlBurstGlobal),
 		toolLimiterPerConn:       ratelimit.NewKeyedLimiter(limits.ToolRateKiBPerConnection, limits.ToolBurstKiBPerConnection, limits.LimiterMaxKeys, limiterIdleDuration),
 		toolLimiterGlobal:        ratelimit.NewBucket(limits.ToolRateKiBGlobal, limits.ToolBurstKiBGlobal),
+		rejectWin:                newRejectWindow(time.Duration(limits.RejectWindowSeconds)*time.Second, limits.RejectReasonAlarmThreshold),
 		limits:                   limits,
 		updateInfoFile:           cfg.UpdateInfoFile,
 		updateInfoPollInterval:   cfg.UpdateInfoPollInterval,
@@ -686,6 +694,7 @@ func (s *Server) rejectBlocked(conn net.Conn) {
 // recordBlocked 记一次黑名单拒绝（连接结果事件 + 采样日志），TCP 与 QUIC 共用。
 func (s *Server) recordBlocked(host string) {
 	s.emitConn(host, relayext.ConnOutcomeRejected, "blocked")
+	s.noteReject("blocked")
 	n := atomic.AddUint64(&s.blockedSampleCtr, 1)
 	if sampleHit(n, s.limits.RejectAuditSampleEvery) {
 		log.Printf("Connection rejected from %s: IP is blocklisted (blocked_sample_total=%d, sample_every=%d)", host, n, s.limits.RejectAuditSampleEvery)
@@ -1706,6 +1715,19 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 	return false
 }
 
+// noteReject 记一次拒绝到按原因统计的滑动窗口。超过窗口阈值时打一条告警日志（每窗口
+// 每原因仅一次），**不改变任何拒绝/准入行为**——G13 只做观测，不自动封禁（封禁会误伤
+// 共享 NAT 后的正常用户）。rejectWin 为 nil（测试未装配）时直接跳过。
+func (s *Server) noteReject(reason string) {
+	if s.rejectWin == nil {
+		return
+	}
+	if crossed, count := s.rejectWin.note(reason); crossed {
+		log.Printf("拒绝原因告警: reason=%q 在 %ds 窗口内累计 %d 次（阈值 %d），疑似异常/枚举/爆破；仅告警不封禁",
+			reason, s.limits.RejectWindowSeconds, count, s.limits.RejectReasonAlarmThreshold)
+	}
+}
+
 // rejectJoin 是所有 Join 失败（含限流拒绝）的默认出口。对外始终返回相同的通用响应，
 // 不区分内部原因，防协助码枚举；内部原因（code 指纹、来源 IP、reason 枚举）只进审计日志。
 // 所有拒绝统一按 RejectAuditSampleEvery 采样写审计，避免攻击下刷爆日志。
@@ -1722,6 +1744,7 @@ func (s *Server) rejectJoinWithMessage(client *ClientConn, code, reason, publicE
 		client.joinFailures++
 	}
 	client.setConnOutcome(relayext.ConnOutcomeFailed, reason)
+	s.noteReject(reason)
 	// 只有协助码本身不对才计分；限流拒绝、has_helper、activate_failed 都不是对端的异常行为。
 	switch reason {
 	case "code_invalid", "code_expired", "not_found":
