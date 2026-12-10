@@ -248,6 +248,11 @@ func ValidateLimits(l Limits) error {
 			return fmt.Errorf("%s must be greater than zero", check.name)
 		}
 	}
+	// reject 告警窗口时长要能安全乘 time.Second（int64 纳秒），避免极端配置溢出成负数
+	// 后被 newRejectWindow 静默回落到默认值、与配置值不符。上限 7 天足矣。
+	if l.RejectWindowSeconds > 7*24*3600 {
+		return fmt.Errorf("reject_window_seconds must be at most %d", 7*24*3600)
+	}
 	// 工具通道超限先节流、等不到额度才断连，所以 burst 必须装得下最大的单条消息
 	// （maxMessageSize = 4 MiB，读循环的硬上限）。装不下的话这条帧永远等不到额度，
 	// 等于配置一生效工具通道就用不了，且现象是莫名其妙的反复断线。

@@ -52,6 +52,7 @@ func (s *Server) joinDeviceKey(client *ClientConn, clientID string) string {
 func (s *Server) rejectBlockedDevice(client *ClientConn) (closeConn bool) {
 	// 与 IP 黑名单拒绝（rejected/blocked）同类；不记就会停在接入时的 scanned，被当成扫描。
 	client.setConnOutcome(relayext.ConnOutcomeRejected, "device_blocked")
+	s.noteReject("device_blocked")
 	n := atomic.AddUint64(&s.blockedSampleCtr, 1)
 	if sampleHit(n, s.limits.RejectAuditSampleEvery) {
 		log.Printf("Join rejected from %s: device %s is blocklisted (blocked_sample_total=%d, sample_every=%d)", clientIP(client), client.deviceKey, n, s.limits.RejectAuditSampleEvery)

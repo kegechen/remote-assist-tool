@@ -55,6 +55,8 @@ remote-assist-relay.exe --print-default-limits
   "join_rate_global": 300,
   "join_burst_global": 600,
   "reject_audit_sample_every": 500,
+  "reject_window_seconds": 300,
+  "reject_reason_alarm_threshold": 200,
   "udp": {
     "packets_global_rate": 30000,
     "packets_global_burst": 60000
@@ -100,6 +102,8 @@ rate 单位为每秒事件数，burst 为令牌桶瞬时容量。
 | `limiter_max_keys` | 8192 | 限流器自身内存上限；满表时复用 LRU 桶且不刷新活跃桶 burst |
 | `limiter_idle_seconds` | 600 | 10 分钟无访问后允许回收 key |
 | `reject_audit_sample_every` | 1000 | 默认每 1000 次高频拒绝记录一条 |
+| `reject_window_seconds` | 300 | 按拒绝原因统计的分桶滑窗时长，秒；上限 7 天。跨窗清零 |
+| `reject_reason_alarm_threshold` | 200 | 单原因在窗口内拒绝次数达此值打一条告警（只告警不封禁）。暂停/低版本冷却不计入 |
 
 不要只提高 per-IP 阈值而不检查 global 阈值。global 至少应覆盖预计并发来源的正常峰值，但仍必须低于主机压测得到的稳定容量。
 

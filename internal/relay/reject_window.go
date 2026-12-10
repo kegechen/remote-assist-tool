@@ -64,7 +64,8 @@ func (w *rejectWindow) note(reason string) (crossed bool, count int) {
 	b := w.counters[reason]
 	if b == nil || now.Sub(b.windowStart) >= w.window {
 		if b == nil && len(w.counters) >= maxRejectReasons {
-			// 原因种类已达上限：不新建，只在已有桶上累计（新原因直接忽略，避免 map 无界增长）。
+			// 原因种类已达上限：新原因直接忽略（不计数、不告警），也不写到其他原因的桶上，
+			// 保证 map 有界且各原因计数互不污染。
 			return false, 0
 		}
 		if b == nil {

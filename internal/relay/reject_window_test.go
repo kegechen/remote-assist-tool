@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -52,6 +53,34 @@ func TestRejectWindowBoundedReasons(t *testing.T) {
 	}
 	if got := len(w.counters); got > maxRejectReasons {
 		t.Fatalf("原因种类 %d 超过上限 %d", got, maxRejectReasons)
+	}
+}
+
+// TestRejectWindowConcurrent 多 goroutine 并发 note/snapshot 不 panic、无数据竞争
+// （-race 下验证）；计数与原因种类都收缩在各自的上界内。
+func TestRejectWindowConcurrent(t *testing.T) {
+	w := newRejectWindow(time.Minute, 100)
+	w.now = func() time.Time { return time.Unix(0, 0) }
+
+	var wg sync.WaitGroup
+	reasons := []string{"blocked", "code_invalid", "rate_limited_ip", "device_blocked"}
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			r := reasons[n%len(reasons)]
+			for j := 0; j < 500; j++ {
+				w.note(r)
+				if j%50 == 0 {
+					_ = w.snapshot()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if got := len(w.counters); got > maxRejectReasons {
+		t.Fatalf("并发后原因种类 %d 超过上限 %d", got, maxRejectReasons)
 	}
 }
 

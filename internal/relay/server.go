@@ -1120,6 +1120,7 @@ func (s *Server) admitConn(clientIP string) (string, bool) {
 	}
 	if acquired, rejectDetail := s.acquireConnSlotWithReason(host); !acquired {
 		s.emitConn(host, relayext.ConnOutcomeRejected, rejectDetail)
+		s.noteReject(rejectDetail)
 		log.Printf("Connection rejected from %s: too many connections", clientIP)
 		return host, false
 	}
@@ -1406,12 +1407,14 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 	// per-IP create 限流（可旁路）
 	if !s.sourceIPLimitsDisabled() && s.createLimiterPerIP != nil && !s.createLimiterPerIP.Allow(key) {
 		client.setConnOutcome(relayext.ConnOutcomeFailed, "create_rate_limited_ip")
+		s.noteReject("create_rate_limited_ip")
 		s.sendError(client, "RATE_LIMITED", "too many create attempts")
 		return true
 	}
 	// 全局 create 限流兜底
 	if s.createLimiterGlobal != nil && !s.createLimiterGlobal.Allow() {
 		client.setConnOutcome(relayext.ConnOutcomeFailed, "create_rate_limited_global")
+		s.noteReject("create_rate_limited_global")
 		s.sendError(client, "RATE_LIMITED", "server busy")
 		return true
 	}
@@ -1739,12 +1742,14 @@ func (s *Server) rejectJoin(client *ClientConn, code, reason string, _ bool) (cl
 // rejectJoinWithMessage 与 rejectJoin 相同，但允许指定公开错误串。仅用于不泄露会话
 // 状态的场景（例如同源地址重复加入）；其余调用方一律走 rejectJoin。
 func (s *Server) rejectJoinWithMessage(client *ClientConn, code, reason, publicErr string) (closeConn bool) {
-	// 暂停期与低版本冷却的拒绝不是对端的问题：不累计失败次数，否则重试几次就被断开。
-	if reason != joinsPausedReason && reason != outdatedCooldownReason {
+	// 暂停期与低版本冷却是对端的正常重试、不是异常行为：既不累计失败次数（否则重试几次就被断开），
+	// 也不计入按原因统计的拒绝告警窗口（否则运维主动暂停或低版本批量重连会打出「疑似枚举/爆破」告警）。
+	routineReject := reason == joinsPausedReason || reason == outdatedCooldownReason
+	if !routineReject {
 		client.joinFailures++
+		s.noteReject(reason)
 	}
 	client.setConnOutcome(relayext.ConnOutcomeFailed, reason)
-	s.noteReject(reason)
 	// 只有协助码本身不对才计分；限流拒绝、has_helper、activate_failed 都不是对端的异常行为。
 	switch reason {
 	case "code_invalid", "code_expired", "not_found":
