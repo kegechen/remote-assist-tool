@@ -376,6 +376,9 @@ func NewServer(cfg *Config) (*Server, error) {
 	if srv.blocklistVerifyAfter <= 0 {
 		srv.blocklistVerifyAfter = defaultBlocklistVerifyAfter
 	}
+	// 会话事件的来源口径与限流键一致（见 limitKey）：开启 IPv6 聚合时复用会话产生的事件
+	// 也必须写成 /64，不能退回原始地址，否则同一条会话的事件流里口径会来回跳。
+	srv.sessions.eventIPKey = srv.limitKey
 	srv.updateInfoValue.Store(baseUpdate)
 	if srv.updateInfoFile != "" {
 		if err := srv.reloadUpdateInfoFile(); err != nil {
@@ -944,6 +947,10 @@ func (s *Server) sourceIPLimitsDisabled() bool {
 // 合并计数会让互不相关的正常用户互相拖累（10 并发会话、5/s 的加入速率一起分享）。
 // 由运维在确认自己的用户分布后显式开启。
 //
+// 开启后同一口径的限制桶键同步变成 /64：连接槽 connPerIP 与并发会话
+// sessionCountPerIP 都以它计数，acquire/release 必须用同一个键，否则会漏计。
+// 代价是会话事件与审计里的 ShareIP 字段变成 /64 前缀（原始地址仍在 remoteIP）。
+//
 // 解析失败时回退原值：这里不能因为 IP 解析问题放行（那等于关掉限流），也不能因此
 // 拒绝（那会让一个解析失败把正常用户挡在门外）。
 func (s *Server) limitKey(host string) string {
@@ -1383,9 +1390,12 @@ func (s *Server) forwardToPeer(client *ClientConn, msg *proto.Message) {
 // 状态前置条件：client.Type == connStateNew（已由 handleMessage 守卫）。
 func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 	host := clientHost(client)
+	// 一次注册内多处按来源计费（create 限流、并发会话数）都用同一个 host，聚合开启时
+	// limitKey 要做 netip 解析；缓存一次避免重复解析。
+	key := s.limitKey(host)
 
 	// per-IP create 限流（可旁路）
-	if !s.sourceIPLimitsDisabled() && s.createLimiterPerIP != nil && !s.createLimiterPerIP.Allow(s.limitKey(host)) {
+	if !s.sourceIPLimitsDisabled() && s.createLimiterPerIP != nil && !s.createLimiterPerIP.Allow(key) {
 		client.setConnOutcome(relayext.ConnOutcomeFailed, "create_rate_limited_ip")
 		s.sendError(client, "RATE_LIMITED", "too many create attempts")
 		return true
@@ -1464,7 +1474,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 		// 必须出示持有证明（令牌绑定了码、ClientID 与原始签发时间）且未超 max-age 才复用，
 		// 并沿用原始 CreatedAt（复用不重置 max-age 计时）；否则落回新码。
 		if createdAt, ok := s.authorizeRequestedCode(client, view.prefix()); ok {
-			session, err = s.sessions.createPendingSessionExact(client.requestCode, client, s.config.CodeTTL, client.ClientID, s.limitKey(host), maxPerIP, s.limits.MaxActiveSessionsTotal, createdAt)
+			session, err = s.sessions.createPendingSessionExact(client.requestCode, client, s.config.CodeTTL, client.ClientID, key, maxPerIP, s.limits.MaxActiveSessionsTotal, createdAt)
 			if err == nil {
 				code = client.requestCode
 			} else if !errors.Is(err, ErrCodeTaken) {
@@ -1491,7 +1501,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 				s.sendError(client, "CODE_GEN_FAILED", err.Error())
 				return true
 			}
-			session, err = s.sessions.createPendingSession(code, client, s.config.CodeTTL, client.ClientID, s.limitKey(host), maxPerIP, s.limits.MaxActiveSessionsTotal)
+			session, err = s.sessions.createPendingSession(code, client, s.config.CodeTTL, client.ClientID, key, maxPerIP, s.limits.MaxActiveSessionsTotal)
 		}
 		if err != nil {
 			client.setConnOutcome(relayext.ConnOutcomeFailed, "session_limit")

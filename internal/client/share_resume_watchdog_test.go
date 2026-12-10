@@ -74,6 +74,60 @@ func TestResumeInputWatchdogRestartsWithinSameEpoch(t *testing.T) {
 	}
 }
 
+// 换代（endP2PSession / beginP2PSession）必须主动把"在跑"标志归零：
+// 旧看门狗退出时因 epoch 不等不会清它，不清就会让之后的保留期永远起不来看门狗。
+func TestResumeInputWatchdogClearedOnEpochChange(t *testing.T) {
+	s := &ShareMode{}
+	s.p2pMu.Lock()
+	s.p2pEpoch = 4
+	s.p2pInputWatchdogLive = true
+	s.p2pMu.Unlock()
+
+	s.endP2PSession()
+	s.p2pMu.Lock()
+	live := s.p2pInputWatchdogLive
+	s.p2pMu.Unlock()
+	if live {
+		t.Fatal("endP2PSession 换代后必须清掉看门狗在跑标志")
+	}
+
+	s.p2pMu.Lock()
+	s.p2pInputWatchdogLive = true
+	s.p2pMu.Unlock()
+	s.beginP2PSession()
+	s.p2pMu.Lock()
+	live = s.p2pInputWatchdogLive
+	s.p2pMu.Unlock()
+	if live {
+		t.Fatal("beginP2PSession 换代后必须清掉看门狗在跑标志")
+	}
+}
+
+// 竞态窗口：旧看门狗判定"不再等待续会话"后、清理标志还没执行时，本轮又进入了保留态。
+// 此时新的 startResumeInputWatchdog 看到 live=true 会被挡掉；旧看门狗清标志时必须补起一个，
+// 否则本轮再无看门狗，协助端崩溃后按住的键就没人抬。
+func TestResumeInputWatchdogRestartsAfterRaceExit(t *testing.T) {
+	s := &ShareMode{}
+	s.p2pMu.Lock()
+	s.p2pEpoch = 5
+	s.p2pAwaitingResume = true // 已再次进入保留态
+	s.p2pInputWatchdogLive = true
+	s.p2pMu.Unlock()
+
+	s.clearResumeInputWatchdog(5) // 模拟旧 goroutine 退出
+	s.p2pMu.Lock()
+	live := s.p2pInputWatchdogLive
+	s.p2pMu.Unlock()
+	if !live {
+		t.Fatal("清理标志时若仍处于保留态，必须补起看门狗，否则本轮保护静默失效")
+	}
+
+	// 收尾：让新看门狗下一个 tick 自行退出。
+	s.p2pMu.Lock()
+	s.p2pAwaitingResume = false
+	s.p2pMu.Unlock()
+}
+
 // 换代后旧看门狗退出时，不能把新一轮刚设的"在跑"标志清掉。
 func TestResumeInputWatchdogClearIgnoresNewEpoch(t *testing.T) {
 	s := &ShareMode{}

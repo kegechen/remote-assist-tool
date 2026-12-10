@@ -94,6 +94,39 @@ func TestModifierKeysResolvableAndStable(t *testing.T) {
 	}
 }
 
+// 旧版 v1 端可能发全小写键名（control/shift/ctrl）。必须大小写不敏感地归一到规范名，
+// 否则 key_down "Control" 与 key_up "control" 配不上对，账上留下抬不掉的残余。
+func TestCanonKeyCaseInsensitive(t *testing.T) {
+	pairs := []struct{ down, up string }{
+		{"Control", "control"},
+		{"Shift", "shift"},
+		{"Alt", "alt"},
+		{"Meta", "meta"},
+		{"ControlLeft", "controlleft"},
+	}
+	for _, p := range pairs {
+		a, b := canonKey(p.down), canonKey(p.up)
+		if a != b {
+			t.Errorf("%q 与 %q 归一到不同名字（%q vs %q），pair 会失败", p.down, p.up, a, b)
+		}
+		if !isModifierKey(p.up) {
+			t.Errorf("小写修饰键 %q 必须被识别为修饰键", p.up)
+		}
+	}
+	// 全小写写法也要落到各平台都认的规范名。
+	for in, want := range map[string]string{
+		"control": "Control", "ctrl": "Control", "shift": "Shift",
+		"alt": "Alt", "meta": "Meta", "super": "Meta", "controlleft": "Control",
+	} {
+		if got := canonKey(in); got != want {
+			t.Errorf("canonKey(%q)=%q, want %q", in, got, want)
+		}
+		if !inSet(linuxNamedKeys, want) {
+			t.Errorf("归一目标 %q 在 Linux 上不可注入", want)
+		}
+	}
+}
+
 // 修饰键集合与别名表不能互相矛盾：别名的目标若本身不是修饰键，会把修饰键降级成普通键。
 func TestAliasTargetsKeepModifierClass(t *testing.T) {
 	for alias, target := range keyAlias {

@@ -63,7 +63,7 @@ func TestAnnotationHints(t *testing.T) {
 	for _, s := range AllSchemas() {
 		byName[s.Name] = s.Annotations
 	}
-	readOnly := []string{"read_file", "list_dir", "stat", "glob", "grep", "process_list", "tail_log", "screen_capture"}
+	readOnly := []string{"read_file", "list_dir", "stat", "glob", "grep", "process_list", "tail_log"}
 	for _, n := range readOnly {
 		a := byName[n]
 		if a == nil || a.ReadOnlyHint == nil || !*a.ReadOnlyHint {
@@ -82,6 +82,14 @@ func TestAnnotationHints(t *testing.T) {
 		if a.ReadOnlyHint != nil && *a.ReadOnlyHint {
 			t.Errorf("%s 破坏性却标了 readOnlyHint", n)
 		}
+	}
+
+	// screen_capture 必须是"不标只读"的：截图确实不改远端状态，但会把屏幕全部内容
+	// （可能含密码/私信）读走。标 readOnlyHint 会让宿主免确认、反复截屏，隐私上不可接受。
+	// destructiveHint 也不显式写：规范缺省即 true，宿主会要求确认，正是想要的；
+	// 显式写 true 只是重复缺省，写 false 会让宿主放行。这里钉住"两位都不声明"。
+	if a := byName["screen_capture"]; a == nil || a.ReadOnlyHint != nil || a.DestructiveHint != nil {
+		t.Errorf("screen_capture 不应声明 readOnlyHint/destructiveHint（前者会免确认截屏，后者无用）")
 	}
 }
 

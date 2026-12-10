@@ -43,16 +43,20 @@ func boolPtr(b bool) *bool { return &b }
 //
 // 与 schema.go 的 baseSchemas 一一对应；新增工具忘了登记时 schema_test 会失败。
 var toolAnnotations = map[string]*Annotations{
-	// 只读：只观察远端，不改任何状态。screen_capture 与 input 一样依赖 --enable-desktop，
-	// 但它本身只读；input 是它的写入对偶，见下。
-	"read_file":      {Title: "Read remote file", ReadOnlyHint: boolPtr(true)},
-	"list_dir":       {Title: "List remote directory", ReadOnlyHint: boolPtr(true)},
-	"stat":           {Title: "Stat remote path", ReadOnlyHint: boolPtr(true)},
-	"glob":           {Title: "Glob remote files", ReadOnlyHint: boolPtr(true)},
-	"grep":           {Title: "Search remote files", ReadOnlyHint: boolPtr(true)},
-	"process_list":   {Title: "List remote processes", ReadOnlyHint: boolPtr(true)},
-	"tail_log":       {Title: "Read remote log tail", ReadOnlyHint: boolPtr(true)},
-	"screen_capture": {Title: "Capture remote screen", ReadOnlyHint: boolPtr(true)},
+	// 只读：只观察远端，不改任何状态。
+	"read_file":    {Title: "Read remote file", ReadOnlyHint: boolPtr(true)},
+	"list_dir":     {Title: "List remote directory", ReadOnlyHint: boolPtr(true)},
+	"stat":         {Title: "Stat remote path", ReadOnlyHint: boolPtr(true)},
+	"glob":         {Title: "Glob remote files", ReadOnlyHint: boolPtr(true)},
+	"grep":         {Title: "Search remote files", ReadOnlyHint: boolPtr(true)},
+	"process_list": {Title: "List remote processes", ReadOnlyHint: boolPtr(true)},
+	"tail_log":     {Title: "Read remote log tail", ReadOnlyHint: boolPtr(true)},
+	// screen_capture 特意**不**标 readOnlyHint：它确实不改远端状态，但会把屏幕上全部
+	// 可见内容（可能含密码、私信）读走并回传给协助端。标成只读会让宿主在无用户确认下
+	// 自动放行、反复截屏，隐私代价远大于"少弹一次确认"。
+	// 也不写 destructiveHint：规范缺省就是 true，宿主会要求确认，这正是想要的；
+	// 显式写 true 只是把缺省重复一遍，写 false 反而会让宿主放行。
+	"screen_capture": {Title: "Capture remote screen"},
 
 	// 破坏性：在远端执行/写入/终止/输入。这些操作可能不可撤销（杀进程、覆盖文件、
 	// 在被协助方机器上按键），标出来宿主才会提示用户确认。

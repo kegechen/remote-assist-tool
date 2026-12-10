@@ -163,6 +163,9 @@ func (s *ShareMode) beginP2PSession() (uint64, chan struct{}) {
 	s.p2pPending = nil
 	s.p2pToolConn = nil
 	s.p2pAwaitingResume = false
+	// 与 endP2PSession 同理：新一轮里旧看门狗即将（或已经）失效，标志必须归零，
+	// 否则本轮若再次进入保留期，startResumeInputWatchdog 会被旧标志挡住。
+	s.p2pInputWatchdogLive = false
 	s.p2pHelpTag = ""
 	s.daemonSess = proto.Session{}
 	s.p2pDone = make(chan struct{})
@@ -186,6 +189,9 @@ func (s *ShareMode) endP2PSession() {
 	s.p2pPending = nil
 	s.p2pToolConn = nil
 	s.p2pAwaitingResume = false
+	// 换代后旧的保留期看门狗会因 epoch 不等而自行退出，但它的清标志动作也会因 epoch 不等
+	// 被跳过——这里必须主动清掉，否则下一次保留永远起不来看门狗（保护静默失效）。
+	s.p2pInputWatchdogLive = false
 	s.p2pHelpTag = ""
 	s.p2pMu.Unlock()
 	stopP2PSession(mgr, tunnel, done)
@@ -335,11 +341,21 @@ func (s *ShareMode) startResumeInputWatchdog() {
 
 // clearResumeInputWatchdog 在看门狗 goroutine 退出时清掉"在跑"标志。
 // 校验 epoch 是为了不误清后来者：换代后旧 goroutine 退出时，新一轮可能已经起了自己的看门狗。
+//
+// 清标志时若同一轮又回到了保留态（awaiting=true），说明旧看门狗判定退出的那一刻正好
+// 又发生了一次"保留"，而新的 startResumeInputWatchdog 当时看到 live=true 被挡掉了。
+// 这里必须补起一个，否则本轮不会再有任何看门狗——协助端崩溃时按住的键就没人抬。
 func (s *ShareMode) clearResumeInputWatchdog(epoch uint64) {
 	s.p2pMu.Lock()
-	defer s.p2pMu.Unlock()
-	if s.p2pEpoch == epoch {
-		s.p2pInputWatchdogLive = false
+	if s.p2pEpoch != epoch {
+		s.p2pMu.Unlock()
+		return
+	}
+	s.p2pInputWatchdogLive = false
+	restart := s.p2pAwaitingResume
+	s.p2pMu.Unlock()
+	if restart {
+		s.startResumeInputWatchdog()
 	}
 }
 
@@ -1162,8 +1178,8 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 	//     恰恰是本项要治的场景。没接入过（纯 SSH 轮次）时 busyMarked 为 false：那是真
 	//     没注入过，别去和别人的注入抢锁。等锁上限 5 秒，拿不到就放弃——不能为了抬键
 	//     把收尾拖住、逼主循环延迟重连。
-	//  2) 再决定 P2P 去留。resumable 只读求值一次，避免 holdP2PForResume 的置位副作用
-	//     被当成查询调用第二次。
+	//  2) 再决定 P2P 去留。先用只读的 p2pResumableNow 求值（holdP2PForResume 有置位
+	//     副作用，不能当查询用）；它内部还会持锁复核一次，判据与这里一致。
 	defer func() {
 		if busyMarked {
 			tools.ReleaseAllInputs()

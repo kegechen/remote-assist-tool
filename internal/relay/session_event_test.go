@@ -228,6 +228,49 @@ func TestSessionEventRevisionMonotonic(t *testing.T) {
 	}
 }
 
+// TestSessionEventShareIPKeyConsistent 开启 IPv6 聚合后，创建事件的 ShareIP 是 /64 计费键，
+// 复用路径必须写同一口径。否则同一条会话的事件流里来源先 /64、后原始地址地来回跳，
+// 按 ShareIP 归因/比对的消费方（审计、封禁排查）会把它当成两个不同的来源。
+func TestSessionEventShareIPKeyConsistent(t *testing.T) {
+	srv, err := NewServer(&Config{CodeTTL: time.Minute, CodeLength: 10, AggregateIPv6Limits: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &recordingSink{}
+	srv.eventSink = sink
+
+	const addr = "2001:db8:1:2:aaaa::1"
+	share := &ClientConn{ID: "share-k-1", ClientID: "cid-key", Host: "u@share-host linux amd64", Version: "v1.3.1", remoteIP: addr, Conn: &capturingConn{remoteAddr: "[2001:db8:1:2:aaaa::1]:1000"}}
+	created, err := srv.sessions.CreateSession("KEYCOD01", share, time.Minute, "cid-key", srv.limitKey(addr), 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := srv.limitKey(addr)
+	if created.eventShareIP != want {
+		t.Fatalf("创建事件 ShareIP 应为计费键 %q，实际 %q", want, created.eventShareIP)
+	}
+
+	// 复用：同一 /64 内换了另一个地址，事件里的 ShareIP 仍应是同一个 /64 键。
+	newShare := &ClientConn{ID: "share-k-2", ClientID: "cid-key", Host: "u@new-share linux amd64", Version: "v1.4.0", remoteIP: "2001:db8:1:2:ffff::9", Conn: &capturingConn{remoteAddr: "[2001:db8:1:2:ffff::9]:1001"}}
+	if _, ok := srv.sessions.ReuseSessionByClientID("cid-key", newShare); !ok {
+		t.Fatal("复用失败")
+	}
+	sessions, _, _, _ := sink.snapshot()
+	last := sessions[len(sessions)-1]
+	if last.Kind != relayext.SessionKindReused {
+		t.Fatalf("最后一条事件应为 reused，实际 %q", last.Kind)
+	}
+	if last.Session.ShareIP != want {
+		t.Errorf("reused 事件 ShareIP 应为 %q（与创建事件同口径），实际 %q", want, last.Session.ShareIP)
+	}
+
+	// 未装配归一函数（默认/未开聚合）时原样返回。
+	sm := NewSessionManager()
+	if got := sm.eventIPKeyOrRaw(addr); got != addr {
+		t.Errorf("未装配时应原样返回，实际 %q", got)
+	}
+}
+
 // TestSessionEventNotDeliveredWithoutSink 未开启扩展接口（sink 为 nil）时状态变化
 // 照常发生，只是不投递（投递点只多一次 nil 判断）。
 func TestSessionEventNotDeliveredWithoutSink(t *testing.T) {

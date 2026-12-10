@@ -109,7 +109,7 @@ type TunnelSession struct {
 	CreatedAt        time.Time
 	ExpiresAt        time.Time
 	ClientID         string // 持久化客户端ID
-	CreatorIP        string // 创建会话时的计费 IP；Share 断开后仍用于释放 per-IP 配额
+	CreatorIP        string // 创建会话时的计费 IP；Share 断开后仍用于释放 per-IP 配额。开启 IPv6 聚合时为 /64 前缀（计费键），不一定是原始地址
 	countedByIP      bool   // 是否实际占用了 per-IP 配额（DisableSourceIPLimits 时为 false）
 	SharePublicAddr  string // Share 端公网地址
 	SharePrivateAddr string // Share 端内网地址
@@ -223,6 +223,12 @@ type SessionManager struct {
 	sticky bool
 	maxAge time.Duration
 
+	// eventIPKey 把原始来源 IP 归一成会话事件里的 ShareIP 口径（见 Server.limitKey）。
+	// 创建会话时由调用方传入已归一的值；复用会话时新 share 的地址要经这里归一，
+	// 否则同一条会话的事件流里来源口径会先 /64、后原始地址地来回跳。
+	// nil 表示原样返回（默认，未开启 IPv6 聚合时）。由 NewServer 在 Start 前装配，此后只读。
+	eventIPKey func(string) string
+
 	// countTraffic 为 true 时，之后新建的会话各分配一组中转流量计数器（见 EnableTrafficCounters）。
 	countTraffic bool
 
@@ -239,6 +245,14 @@ type SessionManager struct {
 	// closing 关停排空进行中：Shutdown 置位后不再接受新会话与新 join，Server 的
 	// registerClient 也读它拒绝新登记。受 sm.mu 保护；正常服务期间恒为 false。
 	closing bool
+}
+
+// eventIPKeyOrRaw 按会话事件的来源口径归一新 share 的地址；未装配归一函数时原样返回。
+func (sm *SessionManager) eventIPKeyOrRaw(ip string) string {
+	if sm.eventIPKey == nil {
+		return ip
+	}
+	return sm.eventIPKey(ip)
 }
 
 // pastMaxAgeLocked 码是否已超过绝对寿命上限（仅 sticky 且 maxAge>0 时可能为真）。调用方须持 sm.mu。
@@ -574,7 +588,8 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	session.SharePublicGuessed, session.HelpPublicGuessed = false, false
 	// share 换代：上一代数据面与配对时段作废；会话事件里的 share 身份换成新连接。
 	span := deactivateDataPlaneLocked(session, "share_replaced", time.Now().Unix())
-	session.eventShareIP = newShare.remoteIP
+	// 与创建时同一口径：创建事件里的 ShareIP 可能是 /64 计费键，复用事件不能退回原始地址。
+	session.eventShareIP = sm.eventIPKeyOrRaw(newShare.remoteIP)
 	session.eventShareHost = newShare.Host
 	session.eventShareVersion = newShare.Version
 	session.advertEvents = 0

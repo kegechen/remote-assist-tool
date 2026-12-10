@@ -5,6 +5,7 @@ import (
 	"image"
 	"sync"
 	"testing"
+	"time"
 )
 
 // stateFake 是专门给进程级跟踪器用的假后端：记录注入顺序，可按调用注入错误。
@@ -191,6 +192,32 @@ func TestAliasedKeysPairUp(t *testing.T) {
 	inputState.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("mods=%d, want 0", n)
+	}
+}
+
+// 空账本时不能去抢注入锁：会话收尾每轮都会调一次 ReleaseAllInputs，若此时恰有注入
+// 卡在平台调用上，抢锁会白等满 5 秒（lockInputTimeout），把收尾拖住、延迟重连。
+// 这里直接占住 inputSem 再调：空账本必须立刻返回，而不是等锁超时。
+func TestReleaseAllInputsEmptyLedgerSkipsLock(t *testing.T) {
+	f := &stateFake{}
+	installStateFake(t, f)
+	resetInputStateForTest()
+
+	inputSem <- struct{}{} // 模拟"别人正握着注入锁"
+	defer func() { <-inputSem }()
+
+	done := make(chan int, 1)
+	go func() { done <- ReleaseAllInputs() }()
+	select {
+	case n := <-done:
+		if n != 0 {
+			t.Fatalf("空账本应释放 0 项，实际 %d", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("空账本不应等注入锁：被卡在 lockInputTimeout")
+	}
+	if got := f.snapshot(); len(got) != 0 {
+		t.Fatalf("空账本不应有任何注入，实际 %v", got)
 	}
 }
 
