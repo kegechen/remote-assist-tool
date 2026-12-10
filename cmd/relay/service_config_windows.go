@@ -56,6 +56,11 @@ type windowsServiceConfig struct {
 	STUNAddr         string `json:"stun,omitempty"`
 	QUICAddr         string `json:"quic_listen,omitempty"`
 	TrustSourceIP    bool   `json:"trust_source_ip"`
+	// AggregateIPv6Limits 对应 --aggregate-ipv6-limits：按 IPv6 /64 而非单个地址计费。
+	// 用指针 + omitempty：没写的配置重写后不出现该字段，旧版 relay（严格解析）仍能读；
+	// 写了该字段的配置回滚到旧版本前先删掉（与 min_client_version 同一约定）。
+	// nil（没写）与显式 false 都表示关闭，生成命令行时都不传该旗标。
+	AggregateIPv6Limits *bool `json:"aggregate_ipv6_limits,omitempty"`
 	LimitsFile       string `json:"limits_file,omitempty"`
 	NoAuth           bool   `json:"no_auth"`
 	LatestVersion    string `json:"latest_version,omitempty"`
@@ -342,6 +347,11 @@ func (cfg windowsServiceConfig) relayArgs() []string {
 		"--trust-source-ip=" + strconv.FormatBool(cfg.TrustSourceIP),
 		"--blocklist-enabled=" + strconv.FormatBool(cfg.BlocklistEnabled),
 		"--blocklist-db", cfg.BlocklistDB,
+	}
+	// 仅在显式开启时才传：nil（没写）与 false 都保持 relay 默认（关闭），
+	// 也让重写后的默认配置不出现该旗标。
+	if cfg.AggregateIPv6Limits != nil && *cfg.AggregateIPv6Limits {
+		args = append(args, "--aggregate-ipv6-limits")
 	}
 	if cfg.CertFile != "" {
 		args = append(args, "--cert", cfg.CertFile, "--key", cfg.KeyFile)

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -40,4 +41,92 @@ func TestConnectSchemaDeclaresMinProto(t *testing.T) {
 		return
 	}
 	t.Fatal("没有 connect 工具")
+}
+
+// TestEveryToolHasAnnotations 新增工具时必须显式登记注解：漏了不会报错，但宿主的
+// 自动放行/确认逻辑会静默退回"有副作用、非只读"的默认，等于白做。
+func TestEveryToolHasAnnotations(t *testing.T) {
+	for _, s := range AllSchemas() {
+		if toolAnnotations[s.Name] == nil {
+			t.Errorf("%s 没有登记注解", s.Name)
+		}
+		if s.Annotations == nil {
+			t.Errorf("%s 的 Schema 没有带上注解", s.Name)
+		}
+	}
+}
+
+// TestAnnotationHints 钉住几个必须成立的判断：只读工具必须 readOnlyHint 且不得
+// destructive；破坏性工具必须 destructive。
+func TestAnnotationHints(t *testing.T) {
+	byName := map[string]*Annotations{}
+	for _, s := range AllSchemas() {
+		byName[s.Name] = s.Annotations
+	}
+	readOnly := []string{"read_file", "list_dir", "stat", "glob", "grep", "process_list", "tail_log"}
+	for _, n := range readOnly {
+		a := byName[n]
+		if a == nil || a.ReadOnlyHint == nil || !*a.ReadOnlyHint {
+			t.Errorf("%s 应为 readOnlyHint=true", n)
+		}
+		if a.DestructiveHint != nil && *a.DestructiveHint {
+			t.Errorf("%s 只读却标了 destructiveHint", n)
+		}
+	}
+	destructive := []string{"exec", "write_file", "process_kill", "input", "pty_open", "pty_write", "pty_close", "upload_file"}
+	for _, n := range destructive {
+		a := byName[n]
+		if a == nil || a.DestructiveHint == nil || !*a.DestructiveHint {
+			t.Errorf("%s 应为 destructiveHint=true", n)
+		}
+		if a.ReadOnlyHint != nil && *a.ReadOnlyHint {
+			t.Errorf("%s 破坏性却标了 readOnlyHint", n)
+		}
+	}
+
+	// screen_capture 必须是"不标只读"的：截图确实不改远端状态，但会把屏幕全部内容
+	// （可能含密码/私信）读走。标 readOnlyHint 会让宿主免确认、反复截屏，隐私上不可接受。
+	// destructiveHint 也不显式写：规范缺省即 true，宿主会要求确认，正是想要的；
+	// 显式写 true 只是重复缺省，写 false 会让宿主放行。这里钉住"两位都不声明"。
+	if a := byName["screen_capture"]; a == nil || a.ReadOnlyHint != nil || a.DestructiveHint != nil {
+		t.Errorf("screen_capture 不应声明 readOnlyHint/destructiveHint（前者会免确认截屏，后者无用）")
+	}
+}
+
+// TestReceiptNoteAttached 确认回执语义确实拼进了描述（而不是只存在于注释里）。
+func TestReceiptNoteAttached(t *testing.T) {
+	want := map[string]string{
+		"input":        "does NOT mean the remote application reacted",
+		"process_kill": "Confirm with process_list",
+		"exec":         "not what it changed on disk",
+	}
+	for _, s := range AllSchemas() {
+		sub, ok := want[s.Name]
+		if !ok {
+			continue
+		}
+		if !strings.Contains(s.Description, sub) {
+			t.Errorf("%s 的描述缺少回执语义尾注（找不到 %q）", s.Name, sub)
+		}
+	}
+}
+
+// TestAnnotationsMarshalOmitted 没声明的位必须真的从 JSON 里消失，而不是写成 false：
+// 写成 false 与"没声明"在规范里语义不同（destructiveHint 缺省 true）。
+func TestAnnotationsMarshalOmitted(t *testing.T) {
+	b, err := json.Marshal(Schema{Name: "x", Description: "d", InputSchema: json.RawMessage(`{}`), Annotations: &Annotations{ReadOnlyHint: boolPtr(true)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "destructiveHint") {
+		t.Fatalf("未声明 destructiveHint 却出现了: %s", b)
+	}
+	if !strings.Contains(string(b), `"readOnlyHint":true`) {
+		t.Fatalf("readOnlyHint 丢失: %s", b)
+	}
+	// 整个 annotations 为 nil 时字段必须消失。
+	b, _ = json.Marshal(Schema{Name: "x"})
+	if strings.Contains(string(b), "annotations") {
+		t.Fatalf("nil 注解不应出现: %s", b)
+	}
 }

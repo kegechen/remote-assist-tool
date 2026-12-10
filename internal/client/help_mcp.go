@@ -67,7 +67,7 @@ func (h *HelpMode) handshakeTool() (proto.Session, error) {
 // 握手窗口里；丢了它 help 就永远拿不到对端地址，startHolePunching 因 peerInfo == nil
 // 直接返回，P2P 静默失效——只有 LAN / 全锥形 NAT 下靠 share 的单向包才碰巧能通。
 func (h *HelpMode) handshakeToolCapturing(capture func(*proto.PeerAddrReady)) (proto.Session, error) {
-	hello := proto.NewHello(h.minProto)
+	hello := proto.NewHello(h.minProto, h.frontendCaps...)
 	ack, err := h.sendHelloAwaitAck(hello, capture)
 	if err != nil {
 		return proto.Session{}, err
@@ -78,7 +78,7 @@ func (h *HelpMode) handshakeToolCapturing(capture func(*proto.PeerAddrReady)) (p
 	// 两轮的顺序不能反：已发布的 1.0.0 同样只认严格相等，但要求 "2"，也没有 Versions
 	// 字段。先发 "1" 会把 1.0.0 挡在门外——那等于让一个放宽兼容的开关打断当前版本。
 	if proto.ShouldRetryWithFallbackAnchor(ack, h.minProto) {
-		hello = proto.NewFallbackHello(h.minProto)
+		hello = proto.NewFallbackHello(h.minProto, h.frontendCaps...)
 		if ack, err = h.sendHelloAwaitAck(hello, capture); err != nil {
 			return proto.Session{}, err
 		}
@@ -256,5 +256,9 @@ func (h *HelpMode) sessionFromAck(ack proto.HelloAck, hello proto.Hello) (proto.
 		Key:         proto.DeriveSessionKey(h.code, ack.NonceB64, hello.NonceB64, version),
 		Version:     version,
 		StreamLanes: proto.HasCapability(ack.Capabilities, proto.CapStreamLanes),
+		// 这里填的是「对端（share）是否也通告了 desk_cursor」，与 DeskCursor 字段在本侧的含义
+		// 并不一致：光标帧是 share 发给 help 的，真正的发送门控在 share 侧读 hello.Capabilities。
+		// help 不跑 desktop_stream，本字段在本侧无人读取；填它只为两端字段语义对称、便于排障。
+		DeskCursor: proto.HasCapability(ack.Capabilities, proto.CapDeskCursor),
 	}, nil
 }

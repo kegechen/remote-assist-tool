@@ -64,6 +64,21 @@ type DesktopOps struct {
 	// Lock 锁屏。用系统调用投递（Windows LockWorkStation / macOS Ctrl+Cmd+Q），
 	// 不像 SAS 那样受策略与 LocalSystem 令牌限制；不支持的平台留空。
 	Lock func() error
+	// Cursor 可选：返回指定显示器最近一次光标采样（显示器本地物理像素 + 是否可见）。
+	// 只有能独立拿到光标、且不会把它烧进像素的平台才实现（目前仅 Windows DXGI）。
+	// 平台留空或返回 ok=false 时，推流不发独立光标帧，前端保持现状（不画指针）。
+	// Cursor 采样该显示器上指针的位置（显示器本地物理像素）与可见性，连同该显示器的
+	// 物理尺寸（cursorW/H），供前端把物理坐标换算到缩放画布。ok=false 表示尚无采样。
+	Cursor func(display int) (x, y int32, visible bool, cursorW, cursorH int, ok bool)
+	// CursorShape 可选：返回指定显示器当前光标形状（RGBA 位图 + 热点），供推流发 v2 光标帧。
+	// 留空或 ok=false 时退化为 v1 帧（只有坐标，前端画默认箭头）；目前仅 Windows DXGI 实现。
+	CursorShape func(display int) (CursorShapeInfo, bool)
+	// ListWindows 枚举当前桌面上的可见顶层窗口（有标题、非工具窗口）。坐标一律为
+	// 虚拟桌面物理像素。平台未实现时留空，对应工具返回 desktop_unsupported。
+	ListWindows func() ([]WindowInfo, error)
+	// FocusWindow 把指定窗口（ID 取自 ListWindows）切到前台。平台未实现时留空。
+	// 只保证「同一会话内由 ListWindows 返回的 ID 可被 FocusWindow 使用」，不承诺跨重启稳定。
+	FocusWindow func(id string) error
 }
 
 // 长轮询参数：单次最长等待、等待期间的最小重查间隔。
@@ -430,6 +445,10 @@ func (t *InputTool) Run(ctx context.Context, raw json.RawMessage, _ agent.Stream
 	var held heldInputs
 	for i, ev := range a.Events {
 		if err := ctx.Err(); err != nil {
+			// 批次中途放弃：本批按下的键由 held.release 抬起。它走 injectKey/injectMouse，
+			// 抬起成功会顺手把本批从进程账本里清掉；抬起失败的项留在账上，由会话收尾的
+			// ReleaseAllInputs 兜底重试。不要在这里预先抹账——那会把失败项也抹掉，
+			// 等于假装已经抬起，按键就永远留在了被协助方的机器上。
 			held.release(ops)
 			return nil, err
 		}
@@ -491,10 +510,10 @@ func (h *heldInputs) note(rect image.Rectangle, ev InputEvent) {
 func (h *heldInputs) release(o *DesktopOps) {
 	for i := len(h.buttons) - 1; i >= 0; i-- {
 		b := h.buttons[i]
-		o.Mouse("up", b.x, b.y, b.button, 0)
+		injectMouse(o, "up", b.x, b.y, b.button, 0)
 	}
 	for i := len(h.keys) - 1; i >= 0; i-- {
-		o.Key(h.keys[i], true)
+		injectKey(o, h.keys[i], true)
 	}
 	h.keys, h.buttons = nil, nil
 }
@@ -558,18 +577,18 @@ func (t *InputTool) apply(o *DesktopOps, rect image.Rectangle, ev InputEvent) er
 	switch ev.Type {
 	case "move":
 		x, y := toPixel(rect, ev.X, ev.Y)
-		return o.Mouse("move", x, y, "", 0)
+		return injectMouse(o, "move", x, y, "", 0)
 	case "down", "up":
 		x, y := toPixel(rect, ev.X, ev.Y)
 		b, _ := normButton(ev.Button)
-		if err := o.Mouse("move", x, y, "", 0); err != nil {
+		if err := injectMouse(o, "move", x, y, "", 0); err != nil {
 			return err
 		}
-		return o.Mouse(ev.Type, x, y, b, 0)
+		return injectMouse(o, ev.Type, x, y, b, 0)
 	case "click", "dblclick":
 		x, y := toPixel(rect, ev.X, ev.Y)
 		b, _ := normButton(ev.Button)
-		if err := o.Mouse("move", x, y, "", 0); err != nil {
+		if err := injectMouse(o, "move", x, y, "", 0); err != nil {
 			return err
 		}
 		times := 1
@@ -577,24 +596,28 @@ func (t *InputTool) apply(o *DesktopOps, rect image.Rectangle, ev InputEvent) er
 			times = 2
 		}
 		for i := 0; i < times; i++ {
-			if err := o.Mouse("down", x, y, b, 0); err != nil {
+			if err := injectMouse(o, "down", x, y, b, 0); err != nil {
 				return err
 			}
-			if err := o.Mouse("up", x, y, b, 0); err != nil {
+			if err := injectMouse(o, "up", x, y, b, 0); err != nil {
+				// down 已经落下去了，但 up 失败：必须在返回错误前把这一下抬起来，
+				// 否则按键会一直按着（批次失败的统一收尾看不到 click 内部的按下态，
+				// held.note 也不认 click/dblclick）。
+				_ = injectMouse(o, "up", x, y, b, 0)
 				return err
 			}
 		}
 		return nil
 	case "wheel":
 		x, y := toPixel(rect, ev.X, ev.Y)
-		if err := o.Mouse("move", x, y, "", 0); err != nil {
+		if err := injectMouse(o, "move", x, y, "", 0); err != nil {
 			return err
 		}
-		return o.Mouse("wheel", x, y, "", ev.DY)
+		return injectMouse(o, "wheel", x, y, "", ev.DY)
 	case "key_down":
-		return o.Key(ev.Key, false)
+		return injectKey(o, ev.Key, false)
 	case "key_up":
-		return o.Key(ev.Key, true)
+		return injectKey(o, ev.Key, true)
 	case "text":
 		return o.Text(ev.Text)
 	case "sas":
@@ -609,4 +632,43 @@ func (t *InputTool) apply(o *DesktopOps, rect image.Rectangle, ev InputEvent) er
 		return o.Lock()
 	}
 	return fmt.Errorf("unknown event type %q", ev.Type)
+}
+
+// injectMouse 注入一次鼠标事件，并在成功后同步进程级的"按下"状态。
+//
+// 注入点一律走这里，不要再直接调 o.Mouse：click/dblclick 内部会自己 down+up，
+// 仅靠批次的 heldInputs 看不到中间的按下态；外部（buttons）直接调也会漏记。
+// 同步放在成功之后：注入失败时按键并没有真的落到目标机上，不该记为"按着"。
+func injectMouse(o *DesktopOps, kind string, x, y int, button string, delta int) error {
+	if err := o.Mouse(kind, x, y, button, delta); err != nil {
+		return err
+	}
+	markInputActivity()
+	switch kind {
+	case "down":
+		b, err := normButton(button)
+		if err != nil {
+			return nil // 已经注入出去了，只是记不下名字；按上游 validate 不会走到这里
+		}
+		noteButtonDown(b, x, y)
+	case "up":
+		if b, err := normButton(button); err == nil {
+			noteButtonUp(b)
+		}
+	}
+	return nil
+}
+
+// injectKey 注入一次键盘事件，并在成功后同步进程级的"按下"状态。
+func injectKey(o *DesktopOps, key string, up bool) error {
+	if err := o.Key(key, up); err != nil {
+		return err
+	}
+	markInputActivity()
+	if up {
+		noteKeyUp(key)
+	} else {
+		noteKeyDown(key)
+	}
+	return nil
 }

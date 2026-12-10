@@ -12,77 +12,83 @@ import (
 
 // Limits 定义 relay 的运营容量阈值。零值 Config 仍使用 DefaultLimits。
 type Limits struct {
-	MaxConnectionsTotal       int        `json:"max_connections_total"`
-	MaxConnectionsPerIP       int        `json:"max_connections_per_ip"`
-	MaxJoinFailures           int        `json:"max_join_failures"`
-	JoinRatePerIP             float64    `json:"join_rate_per_ip"`
-	JoinBurstPerIP            float64    `json:"join_burst_per_ip"`
-	JoinRateGlobal            float64    `json:"join_rate_global"`
-	JoinBurstGlobal           float64    `json:"join_burst_global"`
-	RejectAuditSampleEvery    uint64     `json:"reject_audit_sample_every"`
-	CreateRatePerIP           float64    `json:"create_rate_per_ip"`
-	CreateBurstPerIP          float64    `json:"create_burst_per_ip"`
-	CreateRateGlobal          float64    `json:"create_rate_global"`
-	CreateBurstGlobal         float64    `json:"create_burst_global"`
-	MaxActiveSessionsPerIP    int        `json:"max_active_sessions_per_ip"`
-	MaxActiveSessionsTotal    int        `json:"max_active_sessions_total"`
-	HeartbeatRatePerIP        float64    `json:"heartbeat_rate_per_ip"`
-	HeartbeatBurstPerIP       float64    `json:"heartbeat_burst_per_ip"`
-	HeartbeatRateGlobal       float64    `json:"heartbeat_rate_global"`
-	HeartbeatBurstGlobal      float64    `json:"heartbeat_burst_global"`
-	DataRatePerConnection     float64    `json:"data_rate_per_connection"`
-	DataBurstPerConnection    float64    `json:"data_burst_per_connection"`
-	DataRateGlobal            float64    `json:"data_rate_global"`
-	DataBurstGlobal           float64    `json:"data_burst_global"`
-	ToolRateKiBPerConnection  float64    `json:"tool_rate_kib_per_connection"`
-	ToolBurstKiBPerConnection float64    `json:"tool_burst_kib_per_connection"`
-	ToolRateKiBGlobal         float64    `json:"tool_rate_kib_global"`
-	ToolBurstKiBGlobal        float64    `json:"tool_burst_kib_global"`
-	ControlRatePerConnection  float64    `json:"control_rate_per_connection"`
-	ControlBurstPerConnection float64    `json:"control_burst_per_connection"`
-	ControlRateGlobal         float64    `json:"control_rate_global"`
-	ControlBurstGlobal        float64    `json:"control_burst_global"`
-	LimiterMaxKeys            int        `json:"limiter_max_keys"`
-	LimiterIdleSeconds        int        `json:"limiter_idle_seconds"`
-	UDP                       p2p.Limits `json:"udp"`
+	MaxConnectionsTotal    int     `json:"max_connections_total"`
+	MaxConnectionsPerIP    int     `json:"max_connections_per_ip"`
+	MaxJoinFailures        int     `json:"max_join_failures"`
+	JoinRatePerIP          float64 `json:"join_rate_per_ip"`
+	JoinBurstPerIP         float64 `json:"join_burst_per_ip"`
+	JoinRateGlobal         float64 `json:"join_rate_global"`
+	JoinBurstGlobal        float64 `json:"join_burst_global"`
+	RejectAuditSampleEvery uint64  `json:"reject_audit_sample_every"`
+	// 拒绝原因观测（G13）：按原因统计滑动窗口内拒绝次数，超阈值只告警不封禁。
+	// 默认开启、阈值取保守值（真被攻击才会触发），不改变任何拒绝/准入行为。
+	RejectWindowSeconds        int        `json:"reject_window_seconds"`
+	RejectReasonAlarmThreshold int        `json:"reject_reason_alarm_threshold"`
+	CreateRatePerIP            float64    `json:"create_rate_per_ip"`
+	CreateBurstPerIP           float64    `json:"create_burst_per_ip"`
+	CreateRateGlobal           float64    `json:"create_rate_global"`
+	CreateBurstGlobal          float64    `json:"create_burst_global"`
+	MaxActiveSessionsPerIP     int        `json:"max_active_sessions_per_ip"`
+	MaxActiveSessionsTotal     int        `json:"max_active_sessions_total"`
+	HeartbeatRatePerIP         float64    `json:"heartbeat_rate_per_ip"`
+	HeartbeatBurstPerIP        float64    `json:"heartbeat_burst_per_ip"`
+	HeartbeatRateGlobal        float64    `json:"heartbeat_rate_global"`
+	HeartbeatBurstGlobal       float64    `json:"heartbeat_burst_global"`
+	DataRatePerConnection      float64    `json:"data_rate_per_connection"`
+	DataBurstPerConnection     float64    `json:"data_burst_per_connection"`
+	DataRateGlobal             float64    `json:"data_rate_global"`
+	DataBurstGlobal            float64    `json:"data_burst_global"`
+	ToolRateKiBPerConnection   float64    `json:"tool_rate_kib_per_connection"`
+	ToolBurstKiBPerConnection  float64    `json:"tool_burst_kib_per_connection"`
+	ToolRateKiBGlobal          float64    `json:"tool_rate_kib_global"`
+	ToolBurstKiBGlobal         float64    `json:"tool_burst_kib_global"`
+	ControlRatePerConnection   float64    `json:"control_rate_per_connection"`
+	ControlBurstPerConnection  float64    `json:"control_burst_per_connection"`
+	ControlRateGlobal          float64    `json:"control_rate_global"`
+	ControlBurstGlobal         float64    `json:"control_burst_global"`
+	LimiterMaxKeys             int        `json:"limiter_max_keys"`
+	LimiterIdleSeconds         int        `json:"limiter_idle_seconds"`
+	UDP                        p2p.Limits `json:"udp"`
 }
 
 // DefaultLimits 返回当前生产安全基线。
 func DefaultLimits() Limits {
 	return Limits{
-		MaxConnectionsTotal:       maxConnsTotal,
-		MaxConnectionsPerIP:       maxConnsPerIP,
-		MaxJoinFailures:           maxJoinFailures,
-		JoinRatePerIP:             joinRatePerIP,
-		JoinBurstPerIP:            joinBurstPerIP,
-		JoinRateGlobal:            joinRateGlobal,
-		JoinBurstGlobal:           joinBurstGlobal,
-		RejectAuditSampleEvery:    rejectAuditSampleN,
-		CreateRatePerIP:           createRatePerIP,
-		CreateBurstPerIP:          createBurstPerIP,
-		CreateRateGlobal:          createRateGlobal,
-		CreateBurstGlobal:         createBurstGlobal,
-		MaxActiveSessionsPerIP:    maxActiveSessionsPerIP,
-		MaxActiveSessionsTotal:    maxActiveSessionsTotal,
-		HeartbeatRatePerIP:        heartbeatRatePerIP,
-		HeartbeatBurstPerIP:       heartbeatBurstPerIP,
-		HeartbeatRateGlobal:       heartbeatRateGlobal,
-		HeartbeatBurstGlobal:      heartbeatBurstGlobal,
-		DataRatePerConnection:     tunnelDataRatePerConn,
-		DataBurstPerConnection:    tunnelDataBurstPerConn,
-		DataRateGlobal:            tunnelDataRateGlobal,
-		DataBurstGlobal:           tunnelDataBurstGlobal,
-		ToolRateKiBPerConnection:  toolRateKiBPerConn,
-		ToolBurstKiBPerConnection: toolBurstKiBPerConn,
-		ToolRateKiBGlobal:         toolRateKiBGlobal,
-		ToolBurstKiBGlobal:        toolBurstKiBGlobal,
-		ControlRatePerConnection:  controlRatePerConn,
-		ControlBurstPerConnection: controlBurstPerConn,
-		ControlRateGlobal:         controlRateGlobal,
-		ControlBurstGlobal:        controlBurstGlobal,
-		LimiterMaxKeys:            limiterMaxKeys,
-		LimiterIdleSeconds:        int(limiterIdle.Seconds()),
-		UDP:                       p2p.DefaultLimits(),
+		MaxConnectionsTotal:        maxConnsTotal,
+		MaxConnectionsPerIP:        maxConnsPerIP,
+		MaxJoinFailures:            maxJoinFailures,
+		JoinRatePerIP:              joinRatePerIP,
+		JoinBurstPerIP:             joinBurstPerIP,
+		JoinRateGlobal:             joinRateGlobal,
+		JoinBurstGlobal:            joinBurstGlobal,
+		RejectAuditSampleEvery:     rejectAuditSampleN,
+		RejectWindowSeconds:        rejectWindowSecondsDefault,
+		RejectReasonAlarmThreshold: rejectReasonAlarmThresholdDefault,
+		CreateRatePerIP:            createRatePerIP,
+		CreateBurstPerIP:           createBurstPerIP,
+		CreateRateGlobal:           createRateGlobal,
+		CreateBurstGlobal:          createBurstGlobal,
+		MaxActiveSessionsPerIP:     maxActiveSessionsPerIP,
+		MaxActiveSessionsTotal:     maxActiveSessionsTotal,
+		HeartbeatRatePerIP:         heartbeatRatePerIP,
+		HeartbeatBurstPerIP:        heartbeatBurstPerIP,
+		HeartbeatRateGlobal:        heartbeatRateGlobal,
+		HeartbeatBurstGlobal:       heartbeatBurstGlobal,
+		DataRatePerConnection:      tunnelDataRatePerConn,
+		DataBurstPerConnection:     tunnelDataBurstPerConn,
+		DataRateGlobal:             tunnelDataRateGlobal,
+		DataBurstGlobal:            tunnelDataBurstGlobal,
+		ToolRateKiBPerConnection:   toolRateKiBPerConn,
+		ToolBurstKiBPerConnection:  toolBurstKiBPerConn,
+		ToolRateKiBGlobal:          toolRateKiBGlobal,
+		ToolBurstKiBGlobal:         toolBurstKiBGlobal,
+		ControlRatePerConnection:   controlRatePerConn,
+		ControlBurstPerConnection:  controlBurstPerConn,
+		ControlRateGlobal:          controlRateGlobal,
+		ControlBurstGlobal:         controlBurstGlobal,
+		LimiterMaxKeys:             limiterMaxKeys,
+		LimiterIdleSeconds:         int(limiterIdle.Seconds()),
+		UDP:                        p2p.DefaultLimits(),
 	}
 }
 
@@ -111,6 +117,12 @@ func normalizeLimits(l Limits) Limits {
 	}
 	if l.RejectAuditSampleEvery == 0 {
 		l.RejectAuditSampleEvery = d.RejectAuditSampleEvery
+	}
+	if l.RejectWindowSeconds == 0 {
+		l.RejectWindowSeconds = d.RejectWindowSeconds
+	}
+	if l.RejectReasonAlarmThreshold == 0 {
+		l.RejectReasonAlarmThreshold = d.RejectReasonAlarmThreshold
 	}
 	if l.CreateRatePerIP == 0 {
 		l.CreateRatePerIP = d.CreateRatePerIP
@@ -204,6 +216,8 @@ func ValidateLimits(l Limits) error {
 		{"join_rate_global", l.JoinRateGlobal},
 		{"join_burst_global", l.JoinBurstGlobal},
 		{"reject_audit_sample_every", float64(l.RejectAuditSampleEvery)},
+		{"reject_window_seconds", float64(l.RejectWindowSeconds)},
+		{"reject_reason_alarm_threshold", float64(l.RejectReasonAlarmThreshold)},
 		{"create_rate_per_ip", l.CreateRatePerIP},
 		{"create_burst_per_ip", l.CreateBurstPerIP},
 		{"create_rate_global", l.CreateRateGlobal},

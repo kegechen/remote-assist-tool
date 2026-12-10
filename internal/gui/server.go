@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/remote-assist/tool/internal/gui/assets"
+	"github.com/remote-assist/tool/internal/proto"
 )
 
 // connectTotalTimeout 一次连接（含最多一次降级重试）的总时限。
@@ -692,7 +693,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// bootstrap 模式：子进程进入等待 connect 工具的状态，不预先传 --code / --no-auth，
 	// 否则会走 NewHelpModeMCP（无 connect 工具）。server/code/no_auth 全部通过 connect
 	// 工具传入，支持动态连接与重连。
-	mc, err := NewMCPClient(s.binPath, helpSpawnArgs(req.Server, s.defaultServer))
+	mc, err := NewMCPClientEnv(s.binPath, helpSpawnArgs(req.Server, s.defaultServer), helpSpawnEnv())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -922,7 +923,7 @@ func (s *Server) tryReconnect(gen uint64, code, server string, noAuth bool, minP
 		return reconnectSuperseded
 	}
 
-	client, err := NewMCPClient(binPath, helpSpawnArgs(server, defSrv))
+	client, err := NewMCPClientEnv(binPath, helpSpawnArgs(server, defSrv), helpSpawnEnv())
 	if err != nil {
 		return reconnectFailed
 	}
@@ -1120,9 +1121,33 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// frontendCapabilities 返回本 GUI 携带的页面所支持的流能力位。页面（assets.IndexHTML）与
+// 本进程同属一个构建产物，所以这里声明什么，页面就一定懂什么——不会出现「新 cli + 旧页面」
+// 的错配（那会让 share 发出旧页面不认识的 RATC 帧、被打黑屏）。cli 侧只在收到本声明时
+// 才把对应能力并入 hello，见 cmd/remote frontendCapsEnv。
+func frontendCapabilities() []string {
+	return []string{proto.CapDeskCursor}
+}
+
+// frontendCapsEnv 是把页面能力传给 help 子进程的环境变量名。必须用环境变量而不是命令行
+// 旗标：flag 包的 ExitOnError 遇到未注册的旗标会直接 os.Exit(2)，于是「新 GUI + 旧 cli」
+// （自升级只替换 cli、不替换 GUI 资源，二者可各自更新）一旦带了新旗标，子进程每次启动即退出，
+// 连接功能整体不可用——比黑屏更严重。环境变量则相反：旧 cli 不认识它，读不到就按空处理，
+// 行为与改造前完全一致（与仓库「指令参数只加在新端、旧端忽略未知输入」的约定一致）。
+const frontendCapsEnv = "REMOTE_FRONTEND_CAPS"
+
+// helpSpawnEnv 返回追加到 help 子进程环境里的变量。页面能力由本进程声明，子进程不自己猜。
+func helpSpawnEnv() []string {
+	caps := frontendCapabilities()
+	if len(caps) == 0 {
+		return nil
+	}
+	return []string{frontendCapsEnv + "=" + strings.Join(caps, ",")}
+}
+
 // helpSpawnArgs 是 help --mcp-stdio 子进程的额外参数。服务器栏填了地址（server）就带 --server；没填时 GUI 自己设了
 // REMOTE_RELAY_SERVER（defaultServer）就带它。两者都没有时不带：子进程是自动模式，不带 server 的 connect 按协助码
-// 找节点（spec 6.1）。
+// 找节点（spec 6.1）。页面能力不在这里给，走 helpSpawnEnv。
 func helpSpawnArgs(server, defaultServer string) []string {
 	switch {
 	case server != "":

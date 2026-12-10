@@ -87,9 +87,10 @@ func selfUpdateTarget() string {
 	return exe
 }
 
-// selfUpdateExit 是应用新版本后的退出动作：先关掉日志文件（defer 不会跑），再按正常退出
-// 结束进程，让服务监管 / 继任者拉起新版。
+// selfUpdateExit 是应用新版本后的退出动作：先抬起仍按住的键（另一次绕过 defer 的退出），
+// 再关掉日志文件（defer 不会跑），最后按正常退出结束进程，让服务监管 / 继任者拉起新版。
 func selfUpdateExit(closeLog func()) {
+	releaseInputsOnExit()
 	closeLog()
 	os.Exit(0)
 }

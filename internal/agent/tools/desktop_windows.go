@@ -463,6 +463,12 @@ func platformDesktopOps() *DesktopOps {
 			})
 			return img, rect, err
 		},
+		Cursor: func(display int) (int32, int32, bool, int, int, bool) {
+			return dxgiCursorSample(display)
+		},
+		CursorShape: func(display int) (CursorShapeInfo, bool) {
+			return dxgiCursorShape(display)
+		},
 		CaptureHint: func(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
 			var (
 				img, prev   *image.RGBA
@@ -529,8 +535,31 @@ func platformDesktopOps() *DesktopOps {
 			}
 			return nil
 		},
+		ListWindows: func() ([]WindowInfo, error) {
+			var (
+				wins []WindowInfo
+				err  error
+			)
+			// 与键鼠注入共用 winInputLane：EnumWindows/GetWindowRect 读的是交互桌面状态，
+			// 应在固定到输入桌面的 OS 线程上跑，避免安全桌面切换期间读到不一致快照。
+			winInputLane.do(func() {
+				wins, err = winListWindows()
+			})
+			return wins, err
+		},
+		FocusWindow: func(id string) error {
+			var err error
+			winInputLane.do(func() {
+				err = winFocusWindow(id)
+			})
+			return err
+		},
 	}
 }
+
+// platformClearInputState Windows 的键位状态由系统统一维护（SendInput 直接投递），
+// 进程内没有需要单独清理的镜像状态；按下项已由 ReleaseAllInputs 显式抬起。
+func platformClearInputState() {}
 
 // platformReleaseIdle 空闲时释放缓存的内存 DC 与 DIB section（约 8MB/1080p），下一帧按需重建。
 func platformReleaseIdle() {

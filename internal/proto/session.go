@@ -20,6 +20,10 @@ type Session struct {
 	// 必然验签失败。因此它不是一个自由开关，而是「双方都升级过」的判据。
 	// 零值 false，对旧端与未握手场景天然安全。
 	StreamLanes bool
+	// DeskCursor 对端是否通告了 CapDeskCursor（能消费桌面流的独立光标帧 RATC）。
+	// 只有它为 true，desktop_stream 才会往流里插入 RATC 帧；否则一律不发，旧前端不受影响。
+	// 零值 false 即是"不发"，对旧端天然安全。
+	DeskCursor bool
 }
 
 // Active 报告握手是否已完成。零 key 表示尚未协商出密钥，此时所有加解密都跳过

@@ -3,6 +3,7 @@ package tools
 import (
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,8 +43,15 @@ func notifyDesktopInput() {
 	inputWakeMu.Unlock()
 }
 
+// desktopOpsOverride 非 nil 时替代平台后端。只给测试用：会话收尾与进程退出都会经
+// lazyDesktopOps 注入"抬起"事件，测试必须能把它们拦到假后端上，不能真往当前桌面发。
+var desktopOpsOverride atomic.Pointer[DesktopOps]
+
 // lazyDesktopOps 返回进程内共享的平台后端，首次调用时才构造。
 func lazyDesktopOps() *DesktopOps {
+	if o := desktopOpsOverride.Load(); o != nil {
+		return o
+	}
 	sharedOpsOnce.Do(func() { sharedOps = platformDesktopOps() })
 	return sharedOps
 }

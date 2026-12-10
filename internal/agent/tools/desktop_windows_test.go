@@ -87,3 +87,96 @@ func TestWindowsListMonitorsManyCallsNoCallbackLeak(t *testing.T) {
 		}
 	}
 }
+
+// 真实窗口枚举：要求有交互桌面的会话（锁屏/服务态无法枚举，跳过）。至少应枚举出几个
+// 可见顶层窗口（测试进程自身所在会话通常有任务栏、终端等），且每个都有 ID 与标题。
+func TestWindowsRealListWindows(t *testing.T) {
+	wins, err := winListWindows()
+	if err != nil {
+		t.Skipf("当前会话无法枚举窗口（锁屏/非交互会话？）: %v", err)
+	}
+	if len(wins) == 0 {
+		t.Skip("当前桌面没有可见顶层窗口（可能是无头/最小化会话）")
+	}
+	for i, w := range wins {
+		if w.ID == "" {
+			t.Fatalf("窗口 #%d 没有 ID: %+v", i, w)
+		}
+		if w.Title == "" {
+			t.Fatalf("窗口 #%d 没有标题（应跳过无标题窗口）: %+v", i, w)
+		}
+		if _, err := decodeWindowID(w.ID); err != nil {
+			t.Fatalf("窗口 #%d ID 无法解码: %v", i, err)
+		}
+	}
+	t.Logf("枚举到 %d 个窗口，首个: id=%s title=%q %dx%d @(%d,%d)",
+		len(wins), wins[0].ID, wins[0].Title, wins[0].W, wins[0].H, wins[0].X, wins[0].Y)
+}
+
+// 回归：winListWindows 复用同一个 EnumWindows 回调（syscall.NewCallback 不释放），
+// 反复枚举不能触发"too many callback functions"。
+func TestWindowsListWindowsManyCallsNoCallbackLeak(t *testing.T) {
+	for i := 0; i < 3000; i++ {
+		if _, err := winListWindows(); err != nil {
+			t.Fatalf("第 %d 次枚举失败: %v", i, err)
+		}
+	}
+}
+
+// 彩色光标：2x2 BGRA 输入，校验 BGRA→RGBA 转换正确、alpha 置满。
+func TestDecodePointerShapeColor(t *testing.T) {
+	// 2x2，每像素 BGRA。第 0 像素 B=1,G=2,R=3,A=0；期望输出 R=3,G=2,B=1,A=255。
+	buf := make([]byte, 2*2*4)
+	buf[0], buf[1], buf[2] = 1, 2, 3
+	buf[4], buf[5], buf[6] = 4, 5, 6
+	info := dxPointerShapeInfo{shapeType: dxShapeColor, width: 2, height: 2, pitch: 8}
+	pix, w, h, ok := decodePointerShape(info, buf, uint32(len(buf)))
+	if !ok || w != 2 || h != 2 || len(pix) != 16 {
+		t.Fatalf("彩色解码失败: ok=%v w=%d h=%d len=%d", ok, w, h, len(pix))
+	}
+	if pix[0] != 3 || pix[1] != 2 || pix[2] != 1 || pix[3] != 0xff {
+		t.Fatalf("像素0 RGBA = %v，期望 [3 2 1 255]", pix[0:4])
+	}
+	if pix[4] != 6 || pix[5] != 5 || pix[6] != 4 || pix[7] != 0xff {
+		t.Fatalf("像素1 RGBA = %v，期望 [6 5 4 255]", pix[4:8])
+	}
+}
+
+// 单色光标：MS 文档规定缓冲区是 AND 掩码在前、XOR 掩码在后，各 Height/2 行，
+// 结构体 Height 是总高（2× 单张）。这里 width=8、总 Height=2（实际 1 行），Pitch=4。
+func TestDecodePointerShapeMono(t *testing.T) {
+	// 8 像素宽，实际 1 行：每张 4 字节（DWORD 对齐）。AND 在前、XOR 在后，总缓冲 8 字节。
+	buf := make([]byte, 8)
+	buf[0] = 0b00001111 // AND 掩码（前半）
+	buf[4] = 0b11110000 // XOR 颜色掩码（后半）
+	info := dxPointerShapeInfo{shapeType: dxShapeMonochrome, width: 8, height: 2, pitch: 4}
+	pix, w, h, ok := decodePointerShape(info, buf, uint32(len(buf)))
+	// 返回的实际高度应是 h/2 = 1，而非结构体总高 2。
+	if !ok || w != 8 || h != 1 || len(pix) != 8*1*4 {
+		t.Fatalf("单色解码失败: ok=%v w=%d h=%d len=%d（期望 h=1,len=32）", ok, w, h, len(pix))
+	}
+	// 第 0 像素：AND=0(bit7 of 0x0F = 0), XOR=1(bit7 of 0xF0 = 1) → 白。
+	if pix[0] != 0xff || pix[1] != 0xff || pix[2] != 0xff || pix[3] != 0xff {
+		t.Fatalf("像素0 应为白（AND=0,XOR=1），实际 %v", pix[0:4])
+	}
+	// 第 4 像素：AND=1(bit3 of 0x0F = 1), XOR=0(bit3 of 0xF0 = 0) → 透明。
+	if pix[4*4+3] != 0 {
+		t.Fatalf("像素4 应为透明（AND=1,XOR=0），alpha=%d", pix[4*4+3])
+	}
+	for i := 0; i < w*h; i++ {
+		a := pix[i*4+3]
+		if a != 0 && a != 255 {
+			t.Fatalf("像素 %d alpha = %d，应为 0 或 255", i, a)
+		}
+	}
+}
+
+// 形状尺寸非法（0 或超大）必须返回 ok=false，不能分配巨大缓冲。
+func TestDecodePointerShapeRejectsBadSize(t *testing.T) {
+	if _, _, _, ok := decodePointerShape(dxPointerShapeInfo{shapeType: dxShapeColor, width: 0, height: 0}, nil, 0); ok {
+		t.Fatal("0x0 应拒绝")
+	}
+	if _, _, _, ok := decodePointerShape(dxPointerShapeInfo{shapeType: dxShapeColor, width: 9999, height: 9999}, make([]byte, 16), 16); ok {
+		t.Fatal("超大尺寸应拒绝")
+	}
+}

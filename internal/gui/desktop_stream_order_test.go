@@ -130,6 +130,58 @@ func TestReorderIgnoresNonDesktopPacket(t *testing.T) {
 	}
 }
 
+// mkCursorFrame 造一帧 30 字节的 RATC 光标帧（版本 1，可见）。
+func mkCursorFrame(seq uint16) []byte {
+	pkt := make([]byte, 30)
+	copy(pkt, []byte{'R', 'A', 'T', 'C'})
+	pkt[4] = 1 // version
+	pkt[5] = 1 // visible
+	binary.BigEndian.PutUint16(pkt[12:14], seq)
+	return pkt
+}
+
+// TestReorderPassesCursorThroughVerbatim RATC 光标帧与画面帧是两套序号，不参与画面解码
+// 顺序。它必须无条件原样透传：不能被压进重排缓冲等缺口、不能被当成迟到/重复帧丢掉、
+// 也不能扰动画面帧的重排状态。这里把光标帧夹在乱序画面帧之间，确认画面仍按发送顺序还原，
+// 且光标帧逐字节原样到达（不靠「长度/魔数解析失败」的隐式兜底）。
+func TestReorderPassesCursorThroughVerbatim(t *testing.T) {
+	old := reorderFirstHold
+	reorderFirstHold = 0
+	defer func() { reorderFirstHold = old }()
+
+	r := newDesktopFrameReorder()
+	var got [][]byte
+	got = append(got, r.push(mkFrame(5, 5), 0)...) // 基准帧
+	cur := mkCursorFrame(100)
+	got = append(got, r.push(cur, 5)...) // 光标帧：直接透传
+	got = append(got, r.push(mkFrame(7, 7), 10)...)
+	got = append(got, r.push(mkFrame(6, 6), 20)...) // 画面 6 到齐，6、7 一起交付
+
+	// 光标帧应在第 2 个位置原样出现，其后是画面帧 5、6、7（基准帧 5 已在最前）。
+	if len(got) != 4 {
+		t.Fatalf("交付帧数=%d，期望 4（5、光标、6、7）", len(got))
+	}
+	if !equalBytes(got[1], cur) {
+		t.Fatalf("第 2 帧应是逐字节原样的光标帧")
+	}
+	if want := []uint64{5, 0, 6, 7}; !eqSeq(seqsOf(got), want) {
+		// 光标帧 frameSeqOf 解不出（魔数 RATC≠RATF）记作 0。
+		t.Fatalf("画面帧交付顺序=%v，期望 %v", seqsOf(got), want)
+	}
+}
+
+func equalBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // TestReorderDegradesAfterLaneLoss 一条路不再送帧时（P2P 断开、relay 被替换），
 // 剩下的单路每次都要白等满时限，帧率直接掉到 1/4 左右。等过一段，重排必须自行收手，
 // 恢复按到达顺序交付；补排障看日志时也能看到这条降级信息。

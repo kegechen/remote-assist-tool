@@ -138,6 +138,18 @@ type Config struct {
 	MinProto string
 	// Transport 对应 --transport：auto（空串同义，TCP 与 QUIC 竞速）、tcp、quic。
 	Transport string
+	// FrontendCapabilities 是**持有前端页面的进程**声明"页面支持哪些流能力"的能力位，
+	// 会被并入 tool hello 的 Capabilities。目前只有 CapDeskCursor 用它。
+	//
+	// 为什么必须由上层显式给、不能由 cli 自己决定：消费 RATC 的页面归 GUI（webui）进程所有，
+	// 而 help 的 cli 是它拉起的子进程，二者独立构建、可独立替换。cli 无条件通告会让
+	// 「新 cli + 旧页面」的错配把旧页面直接打黑屏（旧页面遇到不认识的魔数会终止整条流）。
+	// 只有 GUI 知道自己携带的页面是哪一版，所以由它在拉起本进程时用环境变量
+	// REMOTE_FRONTEND_CAPS 传入（用环境变量而非旗标：旧 cli 遇到未注册旗标会 ExitOnError 退出）。
+	// 它是**进程级启动参数**、不是 connect 参数：页面能力由"哪个进程提供页面"决定，
+	// 与连哪台 relay / 哪个协助码无关，换会话不需要重新声明。
+	FrontendCapabilities []string
+
 	// trustStore 仅供测试注入自定义指纹表位置；零值走 ~/.remote_assist_known_hosts。
 	trustStore *crypto.TrustStore
 }

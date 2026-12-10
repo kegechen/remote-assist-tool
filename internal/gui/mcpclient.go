@@ -82,8 +82,16 @@ type chunkMsg struct {
 // 动态切换会话、断线后重连，与 Claude/opencode 的使用方式一致。
 // binPath 为 remote 可执行文件路径；args 为传给 help 子命令的额外参数（不含 help 与 --mcp-stdio）。
 func NewMCPClient(binPath string, args []string) (*MCPClient, error) {
+	return NewMCPClientEnv(binPath, args, nil)
+}
+
+// NewMCPClientEnv 与 NewMCPClient 相同，但额外把 extraEnv（形如 "K=V"）追加到子进程环境。
+// 用于把页面能力等「只有持有页面的进程才知道」的信息传给 cli——走环境变量而非命令行旗标，
+// 旧版 cli 不认识也能正常启动（见 helpSpawnEnv）。
+func NewMCPClientEnv(binPath string, args, extraEnv []string) (*MCPClient, error) {
 	full := append([]string{"help", "--mcp-stdio"}, args...)
 	cmd := exec.Command(binPath, full...)
+	cmd.Env = append(os.Environ(), extraEnv...)
 	cmd.Stderr = os.Stderr // 子进程日志直接打到我们的 stderr，便于排查
 
 	stdin, err := cmd.StdinPipe()

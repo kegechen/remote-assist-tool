@@ -77,3 +77,17 @@ func (s *linuxSessionBackend) text(str string) error {
 	}
 	return x11.text(str)
 }
+
+func (s *linuxSessionBackend) listWindows() ([]WindowInfo, error) {
+	if s.isWayland() {
+		return nil, errWindowX11Unavailable
+	}
+	return x11.listWindows()
+}
+
+func (s *linuxSessionBackend) focusWindow(id string) error {
+	if s.isWayland() {
+		return errWindowX11Unavailable
+	}
+	return x11.focusWindow(id)
+}

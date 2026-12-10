@@ -49,8 +49,14 @@ type unixPTY struct {
 // 子进程会继承父进程里“被忽略”的信号。被控端若是被 nohup/后台任务/非交互 shell 启动的，
 // SIGINT、SIGHUP 在启动时就是忽略状态，shell 及其子进程（tail -f 等）继承后 Ctrl+C 会
 // 回显 ^C 却杀不掉进程。Go 的规则是：启动时被忽略的信号一旦 Notify 就不再忽略；exec 时
-// 被“处理”的信号会恢复为默认动作。所以 fork 前临时 Notify，fork 后立即 Stop，
-// 既让终端里的子进程拿到默认信号动作，又不改变被控端自身的信号行为。
+// 被“处理”的信号会恢复为默认动作（只有“忽略”状态才会跨 exec 继承）。所以 fork 前临时
+// Notify，fork 后立即 Stop，既让终端里的子进程拿到默认信号动作，又不改变被控端自身的
+// 信号行为。
+//
+// 注意 Stop 的语义：若此时仍有别的 channel 在监听同一信号（cmd/remote 的退出收尾常驻
+// 监听 SIGINT/SIGTERM/SIGHUP），该信号只是从本 channel 摘掉、整体仍属“被处理”，于是
+// 子进程照样拿到默认动作——常驻监听只会让这个不变量更稳，不会削弱它。真正要避免的是
+// 只 Stop 到“无人监听”，那时启动状态若是 SIG_IGN 会被恢复，PTY 子进程就又糟糕了。
 var sigResetMu sync.Mutex
 
 func withDefaultSignals(start func() error) error {

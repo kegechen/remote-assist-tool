@@ -67,6 +67,8 @@ func classifyError(err error) (code, msg string) {
 		return "desktop_disabled", s
 	case strings.Contains(s, "desktop_unsupported"):
 		return "desktop_unsupported", s
+	case strings.Contains(s, "window_unsupported"):
+		return "window_unsupported", s
 	case strings.Contains(s, "exec_denied"):
 		return "exec_denied", s
 	case strings.Contains(s, "deadline_exceeded"), strings.Contains(s, "context deadline exceeded"):
@@ -405,6 +407,9 @@ func (d *Daemon) handleReq(parent context.Context, msg *proto.Message) {
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	// 把会话快照放进 ctx：工具据此读能力位（如 DeskCursor 决定要不要发 RATC 光标帧）。
+	// 与会话解密用的是同一份 sess 快照，不会出现"按新会话的能力发帧、却按旧 key 加密"。
+	ctx = proto.WithSession(ctx, sess)
 	d.cancels.Store(req.ID, context.CancelFunc(cancel))
 	defer d.cancels.Delete(req.ID)
 	defer func() {
@@ -442,8 +447,14 @@ func (d *Daemon) handleReq(parent context.Context, msg *proto.Message) {
 	if !resp.OK {
 		status = "err:" + resp.ErrorCode
 	}
-	if resp.OK && (req.Tool == "screen_capture" || req.Tool == "input") {
-		d.noteDesktopUse(sess, req.Tool)
+	// 窗口枚举/聚焦同属远程桌面能力：list_windows 会把各窗口标题（常含文档名、私信窗口名）
+	// 读回，focus_window 会切换被协助方的前台窗口——都要触发被协助方的"远程桌面使用"提示，
+	// 否则协助方可以在对方毫无提示的情况下翻看/切换窗口。与 screen_capture/input 一致。
+	switch req.Tool {
+	case "screen_capture", "input", "list_windows", "focus_window":
+		if resp.OK {
+			d.noteDesktopUse(sess, req.Tool)
+		}
 	}
 	dur := time.Since(start).Milliseconds()
 	// 文件传输分块交给 OnTransfer 聚合成进度，不再逐块各打一行活动和一行日志——
