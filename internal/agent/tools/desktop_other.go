@@ -10,3 +10,6 @@ func platformReleaseIdle() {}
 
 // desktopCaptureClass 该平台不支持桌面抓屏，上报 0（未知）。
 func desktopCaptureClass() uint8 { return 0 }
+
+// platformClearInputState 该平台没有进程级的输入状态。
+func platformClearInputState() {}

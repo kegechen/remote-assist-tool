@@ -516,3 +516,16 @@ func platformReleaseIdle() {
 	macTracker.releaseAll()
 	macSCKReleaseAll()
 }
+
+// platformClearInputState 清空 macOS 的进程级输入状态。
+//
+// macIn 记录已按下的修饰键位掩码，后续所有事件都会带上它（CGEventSetFlags）。会话结束后
+// 如果不清，指针活动看起来正常，但之后每一次键入都会莫名附带 Ctrl/Cmd，直到进程重启。
+// 这些键此时也已经随 ReleaseAllInputs 抬起过，掩码一并归零才是真实状态。
+func platformClearInputState() {
+	macIn.mu.Lock()
+	macIn.pressed = ""
+	macIn.mods = 0
+	macIn.count = 0
+	macIn.mu.Unlock()
+}

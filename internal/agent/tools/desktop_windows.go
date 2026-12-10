@@ -532,6 +532,10 @@ func platformDesktopOps() *DesktopOps {
 	}
 }
 
+// platformClearInputState Windows 的键位状态由系统统一维护（SendInput 直接投递），
+// 进程内没有需要单独清理的镜像状态；按下项已由 ReleaseAllInputs 显式抬起。
+func platformClearInputState() {}
+
 // platformReleaseIdle 空闲时释放缓存的内存 DC 与 DIB section（约 8MB/1080p），下一帧按需重建。
 func platformReleaseIdle() {
 	winCapLane.doIfStarted(func() {

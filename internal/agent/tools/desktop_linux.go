@@ -690,6 +690,10 @@ func desktopCaptureClass() uint8 {
 	return 3
 }
 
+// platformClearInputState Linux 侧没有进程级的键位镜像：X11 走 XTest 直投、
+// Wayland 走 uinput，按下项已由 ReleaseAllInputs 显式抬起。
+func platformClearInputState() {}
+
 // platformReleaseIdle 空闲时关闭 X11 与 Wayland/uinput 连接，下次调用自动重新探测并重连。
 func platformReleaseIdle() {
 	x11.mu.Lock()
