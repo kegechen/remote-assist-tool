@@ -101,6 +101,9 @@ type ShareMode struct {
 	// p2pAwaitingResume 本轮 P2P 在 relay 断开（或协助端到 relay 的连接断开）后被保留了下来，
 	// 正在等协助端带续会话证明重新加入。此时 relay 上没有属于这一轮的会话。
 	p2pAwaitingResume bool
+	// p2pInputWatchdogLive 保留期按键看门狗是否在跑。保留期内 relay 每闪断一次都会再
+	// 走一遍 defer，轮次却没换代——靠它避免重复起 goroutine；看门狗自己退出时清除。
+	p2pInputWatchdogLive bool
 	// p2pHelpTag 本轮协助端在 relay 上的标识（SessionReady.HelpTag）。重连时回传，请 relay
 	// 保留与它的配对（见 proto.RegisterRequest.KeepHelp）。
 	p2pHelpTag string
@@ -247,21 +250,97 @@ func (s *ShareMode) p2pResumableLocked() bool {
 	return s.p2pToolConn.resumable() && s.daemonSess.Active() && s.p2pDone != nil
 }
 
-// holdP2PForResume 在一轮会话结束时决定 P2P 隧道的去留：relay 这一侧断了（读错、EOF，
-// 或协助端到 relay 的连接断开）而工具隧道还通着，就保留它，返回 true；之后协助端带着
-// 续会话证明重新加入时继续沿用。relay 明确报错（errRelayServer）或没有可保留的隧道时
-// 返回 false，由调用方照旧收尾。
-func (s *ShareMode) holdP2PForResume(err error) bool {
+// p2pResumableNow 报告本轮的 P2P 隧道是否值得为续连保留。只读：不置 p2pAwaitingResume。
+//
+// 会话收尾需要先知道"要不要保留"来做别的收尾动作（抬键、释放防休眠），再决定是否真的
+// 保留。holdP2PForResume 有副作用（置位），当作查询用会重复置位；两者判据必须一致，
+// 所以由它和 holdP2PForResume 共用同一个只读实现。
+func (s *ShareMode) p2pResumableNow(err error) bool {
 	if errors.Is(err, errRelayServer) {
 		return false
 	}
 	s.p2pMu.Lock()
 	defer s.p2pMu.Unlock()
+	return s.p2pResumableLocked()
+}
+
+// holdP2PForResume 在一轮会话结束时决定 P2P 隧道的去留：relay 这一侧断了（读错、EOF，
+// 或协助端到 relay 的连接断开）而工具隧道还通着，就保留它，返回 true；之后协助端带着
+// 续会话证明重新加入时继续沿用。relay 明确报错（errRelayServer）或没有可保留的隧道时
+// 返回 false，由调用方照旧收尾。
+func (s *ShareMode) holdP2PForResume(err error) bool {
+	if !s.p2pResumableNow(err) {
+		return false
+	}
+	s.p2pMu.Lock()
+	defer s.p2pMu.Unlock()
+	// 判据与加锁之间隧道可能刚好断了：以加锁后的结果为准。
 	if !s.p2pResumableLocked() {
 		return false
 	}
 	s.p2pAwaitingResume = true
 	return true
+}
+
+// resumeInputWatchdogIdle 是保留期看门狗的空闲阈值：这段时间内没有任何注入到达，
+// 就认定协助端已不再操作（多半是崩溃或直接断网），把仍按住的键抬起来。
+const resumeInputWatchdogIdle = 30 * time.Second
+
+// startResumeInputWatchdog 在 P2P 隧道被保留、等协助端重新加入时启动一个看门狗。
+//
+// 为什么需要：保留期的定义是"relay 这一侧断了、但工具隧道还通"，此时本函数已经返回，
+// 不会有下一轮收尾来兜底。协助端浏览器崩溃时隧道往往还通着（UDP 没有半关闭信号），
+// 于是被按住的 Ctrl/Shift/鼠标键会一直留在目标机上——正是本项要治的场景之一。
+//
+// 看门狗只做"抬起"，不碰隧道：隧道要不要保留仍由续会话证明决定，这里不对它下判断。
+// 每 2 秒采样一次，账本为空时直接跳过；长时间没有注入就抬一次（抬完账本就空了，
+// 之后的 tick 都是空操作）。隧道被拆（endP2PSession 递增 epoch）时自然退出。
+//
+// 去重不能只看 epoch：同一轮里"保留 → 续会话成功（等待位清空、看门狗退出）→ 再次
+// 闪断保留"时 epoch 不变，按 epoch 去重会让第二次保留起不来看门狗。改用一个显式的
+// "看门狗在跑"标志：goroutine 退出时自行清除，且清除前校验仍是自己那一轮。
+func (s *ShareMode) startResumeInputWatchdog() {
+	s.p2pMu.Lock()
+	epoch := s.p2pEpoch
+	if s.p2pInputWatchdogLive {
+		s.p2pMu.Unlock()
+		return
+	}
+	s.p2pInputWatchdogLive = true
+	s.p2pMu.Unlock()
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		// 无论从哪条路径退出，都要把自己从"在跑"状态里摘掉，否则下一次保留永远起不来。
+		// 只有仍属于自己那一轮时才清，避免把后来者设的标志清掉。
+		defer s.clearResumeInputWatchdog(epoch)
+		for range t.C {
+			if !s.p2pEpochValid(epoch) || !s.p2pHeldForResume() {
+				return
+			}
+			// 没有按住的键就什么都不做：这是常态（多数时候没人把键按着），
+			// 每秒去抢一次注入锁没有意义，还会与正常注入无谓地竞争。
+			if tools.HeldInputCount() == 0 {
+				continue
+			}
+			last := tools.LastInputActivity()
+			if last.IsZero() || time.Since(last) >= resumeInputWatchdogIdle {
+				if n := tools.ReleaseAllInputs(); n > 0 {
+					log.Printf("P2P resume wait: no input for %v, released %d held key(s)", resumeInputWatchdogIdle, n)
+				}
+			}
+		}
+	}()
+}
+
+// clearResumeInputWatchdog 在看门狗 goroutine 退出时清掉"在跑"标志。
+// 校验 epoch 是为了不误清后来者：换代后旧 goroutine 退出时，新一轮可能已经起了自己的看门狗。
+func (s *ShareMode) clearResumeInputWatchdog(epoch uint64) {
+	s.p2pMu.Lock()
+	defer s.p2pMu.Unlock()
+	if s.p2pEpoch == epoch {
+		s.p2pInputWatchdogLive = false
+	}
 }
 
 // p2pHeldForResume 报告当前是否有一条在等协助端重新加入的 P2P 隧道（只用于提示文案）。
@@ -1078,10 +1157,25 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 	// 证明来定去留，不能先拆。等待期间若先来了 ToolHello，说明对端在重新握手，
 	// 旧隧道不再沿用，先开新一轮再处理（见 onToolHello）。
 	epoch, sessionDone, kept, helpKept := s.startP2PRound()
+	// 本轮收尾。顺序有意如下：
+	//  1) 先抬键。抬键不以"隧道保不保留"为条件——协助端浏览器崩溃时隧道往往还通着，
+	//     恰恰是本项要治的场景。没接入过（纯 SSH 轮次）时 busyMarked 为 false：那是真
+	//     没注入过，别去和别人的注入抢锁。等锁上限 5 秒，拿不到就放弃——不能为了抬键
+	//     把收尾拖住、逼主循环延迟重连。
+	//  2) 再决定 P2P 去留。resumable 只读求值一次，避免 holdP2PForResume 的置位副作用
+	//     被当成查询调用第二次。
 	defer func() {
-		if !s.holdP2PForResume(err) {
-			s.endP2PSession()
+		if busyMarked {
+			tools.ReleaseAllInputs()
 		}
+		if s.p2pResumableNow(err) {
+			s.holdP2PForResume(err)
+			// 保留期内隧道还通着，不会有下一轮收尾来兜底。协助端若已崩溃，
+			// 这个看门狗负责把仍按住的键抬起来（见 startResumeInputWatchdog）。
+			s.startResumeInputWatchdog()
+			return
+		}
+		s.endP2PSession()
 	}()
 
 	if helpKept {

@@ -429,6 +429,9 @@ func runShare(args []string) {
 	// 真终端（PTY）默认关闭，需被控端显式 --allow-pty 开启；开放后 shell 会绕过
 	// --allow-exec / --deny-exec / --root 等护栏。
 	share.SetAllowPTY(*allowPTY)
+	// 用户直接结束 share（Ctrl+C、关控制台窗口、systemd stop）时也要把仍按住的键抬起来：
+	// 会话收尾的 defer 在 Run 的无限循环里跑不到，强杀则连信号都没有。
+	installExitInputRelease()
 	code, expiresAt, err := share.Run()
 	if err != nil {
 		log.Fatalf("Error: %v", err)
