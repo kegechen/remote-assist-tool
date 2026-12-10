@@ -107,6 +107,9 @@ func receiptNote(name string) string {
 //     由 share 端实现，host 端 bridge 透传
 //   - 2 个 host 端复合工具：upload_file / download_file
 //     循环调用 read_file / write_file 协议，share 端零改动
+//
+// 返回值是逐次构建的副本：每次 tools/list 都重新拼描述、挂注解，调用方可以自由改
+// 结果（测试就是这么做的），不会影响内部状态，也不会在并发请求间共享可变数据。
 func AllSchemas() []Schema {
 	out := baseSchemas()
 	for i := range out {
