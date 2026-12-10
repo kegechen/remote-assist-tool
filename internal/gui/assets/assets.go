@@ -2069,7 +2069,7 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
 const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
   sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:'',
-  cursor:null,curSeq:0,cursorSw:0,cursorSh:0};
+  cursor:null,curSeq:0,cursorSw:0,cursorSh:0,cursorOff:null};
 function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false);if(typeof deskKeysRender==='function')deskKeysRender()}
 $('#btnDesk').onclick=()=>openDesk();
 // 刷新/重连：有画面时保留最后一帧，只在胶囊提示「恢复中」；首帧到达后回到 live
@@ -2110,6 +2110,7 @@ function deskErrText(e){
   const s=String(e||'');
   if(s.indexOf('desktop_disabled')>=0)return '对端未启用远程桌面：请让对端用 share --enable-desktop 重新启动';
   if(s.indexOf('desktop_unsupported')>=0)return '对端系统暂不支持远程桌面';
+  if(s.indexOf('window_unsupported')>=0)return '对端系统暂不支持窗口枚举/聚焦（仅 Windows 与 Linux X11 支持）';
   if(s.indexOf('unknown_tool')>=0)return '对端版本过旧，没有远程桌面功能';
   if(s.indexOf('sas_unsupported')>=0)return '对端不是 Windows，无法发送 Ctrl+Alt+Del';
   if(/not_connected|tunnel_lost|mcp process exited|context canceled/.test(s))return '连接已断开，请重新连接后再操作';
@@ -2224,15 +2225,17 @@ function deskDecodeBackoff(fails){
   return DESK_DEC_BACKOFF[fails-1];
 }
 // 光标帧（RATC）。与画面帧共用 [4B 长度][body] 外框，但魔数不同、坐标是显示器本地
-// 物理像素。v1 只带坐标、可见位与显示器物理尺寸，不带形状。前端叠画在画面之上，指针才能跟着鼠标动。
-const DESK_CURSOR_LEN=30,DESK_CURSOR_VISIBLE=1;
+// 物理像素。v1 只带坐标、可见位与显示器物理尺寸，前端画默认箭头；v2 额外带 RGBA 位图形状。
+const DESK_CURSOR_LEN=30,DESK_CURSOR_V2_HDR=34,DESK_CURSOR_VISIBLE=1,
+  DESK_CURSOR_HAS_SHAPE=2,DESK_CURSOR_HAS_COLOR=4,DESK_CURSOR_MAX_SHAPE=65536;
 // deskIsCursorFrame 只判魔数：长度不够由 deskTakeCursor 里再挡。
 function deskIsCursorFrame(u8){return !!u8&&u8.byteLength>=4&&u8[0]===82&&u8[1]===65&&u8[2]===84&&u8[3]===67}
 // deskTakeCursor 解析并记下光标采样。坏帧只丢弃这一帧，绝不影响画面流。
 // seq 单调：双 lane 下旧光标帧可能晚到，非单调的直接丢，指针不会回跳。
 function deskTakeCursor(u8){
   if(u8.byteLength<DESK_CURSOR_LEN)return;
-  if(u8[4]!==1)return;
+  const ver=u8[4];
+  if(ver!==1&&ver!==2)return;
   const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
   const disp=dv.getUint32(8,false),seq=dv.getUint16(12,false);
   // 丢弃旧帧/重放帧，防止双 lane 乱序让指针回跳。seq 是 u16：既会在长时间会话里溢出回绕，
@@ -2240,7 +2243,21 @@ function deskTakeCursor(u8){
   // 只挡真正落后一点的旧帧（差值小于半圈）。
   if(desk.curSeq&&seq<=desk.curSeq&&desk.curSeq-seq<0x8000)return;
   desk.curSeq=seq;
-  desk.cursor={display:disp,visible:(u8[5]&DESK_CURSOR_VISIBLE)!==0,x:dv.getInt32(14,false),y:dv.getInt32(18,false)};
+  const cur={display:disp,visible:(u8[5]&DESK_CURSOR_VISIBLE)!==0,x:dv.getInt32(14,false),y:dv.getInt32(18,false)};
+  // v2：解析形状段。任何不自洽（长宽为 0、长度不符、超上限）都丢弃形状只留坐标，
+  // 绝不越界读；坏形状退化为画默认箭头。
+  if(ver===2&&(u8[5]&DESK_CURSOR_HAS_SHAPE)){
+    const sw=u8[6],sh=u8[7],slen=dv.getUint32(30,false);
+    if(sw>0&&sh>0&&slen===sw*sh*4&&slen<=DESK_CURSOR_MAX_SHAPE&&DESK_CURSOR_V2_HDR+slen<=u8.byteLength){
+      // 复制一份像素（而非 u8.buffer 的视图）：u8 是流缓冲的 subarray，其底层大 buffer
+      // 会被后续帧复用/回收；存视图会让 desk.cursor 长期钉住整块大缓冲，且一旦有人改动
+      // 复用逻辑就可能读到脏像素。复制只花几十字节到几十 KiB，换来内存与正确性都确定。
+      cur.shape={w:sw,h:sh,color:(u8[5]&DESK_CURSOR_HAS_COLOR)!==0,
+        hotX:dv.getInt16(22,false),hotY:dv.getInt16(24,false),
+        pix:new Uint8ClampedArray(new Uint8Array(u8.buffer,u8.byteOffset+DESK_CURSOR_V2_HDR,slen))};
+    }
+  }
+  desk.cursor=cur;
   // 光标帧自带该显示器物理尺寸：可能先于首个画面帧到达，那时 desk.sw/sh 还是旧流的，
   // 用它做坐标换算才不会被夹到画布边角。
   const cw=dv.getUint16(26,false),ch=dv.getUint16(28,false);
@@ -2265,7 +2282,20 @@ function deskDrawCursor(){
   const dw=desk.cursorSw>0?desk.cursorSw:desk.sw,dh=desk.cursorSh>0?desk.cursorSh:desk.sh;
   const sx=dw>0?cv.width/dw:1,sy=dh>0?cv.height/dh:1;
   const px=c.x*sx,py=c.y*sy;
-  // 简单箭头指针：不依赖远端形状（P1 不做形状），任何 codec 路径都能叠画。
+  // 有形状（v2）：用离屏 canvas 把 RGBA 位图按缩放比画上去，热点对齐到 (px,py)。
+  if(c.shape&&c.shape.w>0&&c.shape.h>0){
+    try{
+      const img=new ImageData(c.shape.pix,c.shape.w,c.shape.h);
+      const off=desk.cursorOff||(desk.cursorOff=document.createElement('canvas'));
+      off.width=c.shape.w;off.height=c.shape.h;
+      const octx=off.getContext('2d');octx.putImageData(img,0,0);
+      // 位图按 画布/物理 比缩放后绘制；左上角 = 指针位置 - 热点*缩放。
+      const w=c.shape.w*sx,h=c.shape.h*sy,ox=px-c.shape.hotX*sx,oy=py-c.shape.hotY*sy;
+      ctx.save();ctx.drawImage(off,ox,oy,w,h);ctx.restore();
+      return;
+    }catch(e){/* 退化到默认箭头 */}
+  }
+  // 无形状 / 形状坏：画简单箭头指针（P1 行为，任何 codec 路径都能叠画）。
   const s=Math.max(12,Math.min(cv.width,cv.height)*0.024);
   const x=Math.min(cv.width-s,Math.max(0,px)),y=Math.min(cv.height-s,Math.max(0,py));
   ctx.save();

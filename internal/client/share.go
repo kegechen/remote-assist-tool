@@ -2034,8 +2034,13 @@ func (s *ShareMode) handleRelayToolHello(msg *proto.Message) error {
 // desktopUseNotice 远程桌面首次被使用时打印在 share 控制台的醒目提示。
 func desktopUseNotice(tool string) string {
 	what := "正在查看你的屏幕"
-	if tool == "input" {
+	switch tool {
+	case "input":
 		what = "正在控制你的鼠标和键盘"
+	case "list_windows":
+		what = "正在查看你打开的窗口列表与标题"
+	case "focus_window":
+		what = "正在切换你当前的前台窗口"
 	}
 	return fmt.Sprintf("\n[!] ======== 远程桌面：协助端%s ========\n"+
 		"    如果这不是你同意的操作，请立即关闭本窗口（或按 Ctrl+C）结束协助。\n\n", what)
@@ -2100,6 +2105,9 @@ func (s *ShareMode) ensureDaemon(sess proto.Session) {
 		reg.Register(tools.NewScreenCapture(s.enableDesktop))
 		reg.Register(tools.NewDesktopStream(s.enableDesktop))
 		reg.Register(tools.NewInput(s.enableDesktop))
+		// 窗口枚举/聚焦同属远程桌面能力，沿用 --enable-desktop 门控（不能绕过）。
+		reg.Register(tools.NewListWindows(s.enableDesktop))
+		reg.Register(tools.NewFocusWindow(s.enableDesktop))
 		// 真终端（PTY）默认禁用，由被控端 --allow-pty 显式开放；开放后 shell 会绕过
 		// --allow-exec / --deny-exec / --root 等护栏。
 		for _, t := range tools.NewPTYTools(tools.PTYDisabled(s.allowPTY)) {

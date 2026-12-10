@@ -102,6 +102,23 @@ function cursorFrame(display, seq, x, y, visible, sw, sh) {
   return buf;
 }
 const KEY = globalThis.__DESK_FLAG_KEY, H264 = 2;
+// v2 带形状的光标帧：34 字节头 + shapeLen 字节 RGBA。hotX/hotY、display、seq 用参数。
+function cursorFrameV2(display, seq, x, y, visible, sw, sh, sw2, sh2, hotX, hotY) {
+  const slen = sw2 * sh2 * 4;
+  const buf = new Uint8Array(34 + slen);
+  buf[0] = 82; buf[1] = 65; buf[2] = 84; buf[3] = 67; // RATC
+  buf[4] = 2; buf[5] = (visible ? 1 : 0) | 2;          // 版本2 + 含形状
+  buf[6] = sw2; buf[7] = sh2;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(8, display, false);
+  dv.setUint16(12, seq, false);
+  dv.setInt32(14, x, false); dv.setInt32(18, y, false);
+  dv.setInt16(22, hotX || 0, false); dv.setInt16(24, hotY || 0, false);
+  dv.setUint16(26, sw || 0, false); dv.setUint16(28, sh || 0, false);
+  dv.setUint32(30, slen, false);
+  for (let i = 0; i < slen; i++) buf[34 + i] = 0x80;
+  return buf;
+}
 const withLen = u8 => { const out = new Uint8Array(4 + u8.byteLength); new DataView(out.buffer).setUint32(0, u8.byteLength, false); out.set(u8, 4); return out; };
 const streams = [];
 function makePushStream() {
@@ -143,6 +160,14 @@ const draws = { n: 0 };
 // 记录每次箭头落点，用来验证坐标缩放（B2）。ctx2d.moveTo 是箭头起点，即最终 x/y。
 const lastMove = { x: null, y: null };
 const ctx2d = { drawImage() { draws.n++; }, moveTo(x, y) { lastMove.x = x; lastMove.y = y; }, setTransform() {}, reset() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {} };
+// v2 形状绘制路径用：记录 drawImage 的落点与尺寸。
+const lastImg = { x: null, y: null, w: null, h: null };
+const offCtx = { putImageData() {}, drawImage() {} };
+const offMock = { width: 0, height: 0, getContext() { return offCtx; } };
+globalThis.document = globalThis.document || {};
+document.createElement = () => offMock;
+ctx2d.drawImage = function(img, x, y, w, h) { draws.n++; if (x !== undefined) { lastImg.x = x; lastImg.y = y; lastImg.w = w; lastImg.h = h; } };
+globalThis.ImageData = class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } };
 const cvMock = { width: 640, height: 360, style: {}, dataset: {}, classList: { add() {}, remove() {}, contains() { return false } }, getContext() { return ctx2d; }, addEventListener() {}, removeEventListener() {}, getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 360 }; }, focus() {} };
 const realQ = document.querySelector;
 document.querySelector = (s) => (s === '#deskCv' ? cvMock : realQ(s));
@@ -234,6 +259,20 @@ s0.push(frame(H264, KEY, 2, 16));
 await sleep(30);
 decs[0].init.output({ displayWidth: 1280, displayHeight: 720, close() {} });
 need(draws.n > drawnAfterVideo, '光标帧之后的画面帧仍应被解码绘制');
+
+// v2 形状：带 2x2 形状、热点 (1,1)，物理 (200,200)、画布 640x360 / 物理 1280x720（0.5 缩放）。
+// 期望走 drawImage（不是画默认箭头 moveTo），落点 = 物理*0.5 - 热点*0.5 = (100,100)-(0.5,0.5)
+//   → x=99.5, y=99.5，尺寸 2*0.5 x 2*0.5 = 1x1。
+desk.curSeq = 0; desk.cursor = null;
+const beforeShape = lastMove.x;
+// 之前的视频输出把画布设到了 1280x720；这里显式设回 640x360，才能验证 0.5 缩放路径。
+cvMock.width = 640; cvMock.height = 360;
+s0.push(cursorFrameV2(0, 10, 200, 200, true, 1280, 720, 2, 2, 1, 1));
+await sleep(30);
+need(desk.cursor && desk.cursor.shape && desk.cursor.shape.w === 2 && desk.cursor.shape.h === 2, 'v2 形状应被解析: ' + JSON.stringify(desk.cursor && desk.cursor.shape));
+need(lastImg.x === 99.5 && lastImg.y === 99.5, 'v2 形状应按 hotX/hotY 对齐热点，实际 (' + lastImg.x + ',' + lastImg.y + ')，期望 (99.5,99.5)');
+need(lastImg.w === 1 && lastImg.h === 1, 'v2 形状应按缩放绘制，实际 ' + lastImg.w + 'x' + lastImg.h + '，期望 1x1');
+need(lastMove.x === beforeShape, 'v2 有形状时不应走默认箭头路径');
 
 desk.loopId++;
 say('cursor=' + JSON.stringify(desk.cursor) + ' draws=' + draws.n);

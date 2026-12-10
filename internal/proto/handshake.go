@@ -191,7 +191,7 @@ const CapDeskCursor = "desk_cursor"
 // toolCapabilities 两端通告的**静态**能力集，share 与 help 共用一份，避免两处各写一列表
 // 后漂移。与前端页面相关的能力（如 CapDeskCursor）不在这里，由调用方显式追加，
 // 见 ToolCapabilitiesWith。
-var toolCapabilities = []string{"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep", "process_list", "process_kill", "tail_log", "screen_capture", "input", "pty_open", "pty_write", "pty_resize", "pty_close", CapStreamLanes}
+var toolCapabilities = []string{"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep", "process_list", "process_kill", "tail_log", "screen_capture", "input", "list_windows", "focus_window", "pty_open", "pty_write", "pty_resize", "pty_close", CapStreamLanes}
 
 // HasCapability 报告能力集里是否包含某个能力位（如 CapStreamLanes）。
 func HasCapability(caps []string, want string) bool {

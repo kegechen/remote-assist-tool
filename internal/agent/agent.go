@@ -67,6 +67,8 @@ func classifyError(err error) (code, msg string) {
 		return "desktop_disabled", s
 	case strings.Contains(s, "desktop_unsupported"):
 		return "desktop_unsupported", s
+	case strings.Contains(s, "window_unsupported"):
+		return "window_unsupported", s
 	case strings.Contains(s, "exec_denied"):
 		return "exec_denied", s
 	case strings.Contains(s, "deadline_exceeded"), strings.Contains(s, "context deadline exceeded"):
@@ -445,8 +447,14 @@ func (d *Daemon) handleReq(parent context.Context, msg *proto.Message) {
 	if !resp.OK {
 		status = "err:" + resp.ErrorCode
 	}
-	if resp.OK && (req.Tool == "screen_capture" || req.Tool == "input") {
-		d.noteDesktopUse(sess, req.Tool)
+	// 窗口枚举/聚焦同属远程桌面能力：list_windows 会把各窗口标题（常含文档名、私信窗口名）
+	// 读回，focus_window 会切换被协助方的前台窗口——都要触发被协助方的"远程桌面使用"提示，
+	// 否则协助方可以在对方毫无提示的情况下翻看/切换窗口。与 screen_capture/input 一致。
+	switch req.Tool {
+	case "screen_capture", "input", "list_windows", "focus_window":
+		if resp.OK {
+			d.noteDesktopUse(sess, req.Tool)
+		}
 	}
 	dur := time.Since(start).Milliseconds()
 	// 文件传输分块交给 OnTransfer 聚合成进度，不再逐块各打一行活动和一行日志——

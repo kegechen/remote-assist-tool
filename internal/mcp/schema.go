@@ -51,6 +51,14 @@ var toolAnnotations = map[string]*Annotations{
 	"grep":         {Title: "Search remote files", ReadOnlyHint: boolPtr(true)},
 	"process_list": {Title: "List remote processes", ReadOnlyHint: boolPtr(true)},
 	"tail_log":     {Title: "Read remote log tail", ReadOnlyHint: boolPtr(true)},
+	// 窗口枚举/聚焦与 screen_capture 同理，**不**标 readOnlyHint：
+	//   - list_windows 把每个窗口标题（常含文档名、私信窗口名等敏感信息）读回，隐私代价与
+	//     截图同级；标只读会让宿主免确认自动放行、反复读取。
+	//   - focus_window 会把被协助方的前台窗口切走（可见副作用），也不是纯只读。
+	// 二者也不写 destructiveHint：规范缺省即 true，宿主会要求确认，正是想要的；显式写 true
+	// 只是重复缺省。这与 screen_capture 的处理保持一致。
+	"list_windows": {Title: "List remote windows"},
+	"focus_window": {Title: "Focus remote window"},
 	// screen_capture 特意**不**标 readOnlyHint：它确实不改远端状态，但会把屏幕上全部
 	// 可见内容（可能含密码、私信）读走并回传给协助端。标成只读会让宿主在无用户确认下
 	// 自动放行、反复截屏，隐私代价远大于"少弹一次确认"。
@@ -98,6 +106,8 @@ func receiptNote(name string) string {
 		return "\n\nReceipt: ok means the signal was delivered; the process may refuse to die (protected/hung). Confirm with process_list."
 	case "screen_capture":
 		return "\n\nReceipt: the returned frame is a point-in-time sample; it may lag the remote desktop by up to one frame interval."
+	case "focus_window":
+		return "\n\nReceipt: ok means the focus request was accepted by the window manager, not that the window actually came to the foreground (foreground locks / other apps may override it). Confirm with list_windows (focused flag) or screen_capture."
 	case "pty_open", "pty_write":
 		return "\n\nReceipt: bytes written to the terminal are not proof the remote program acted on them. Read the streamed output."
 	}
@@ -144,6 +154,8 @@ func baseSchemas() []Schema {
 		{Name: "pty_write", Description: "Write raw input bytes (base64) to an open pty session, exactly as typed on a keyboard (Ctrl+C is the byte 0x03). Max 256 KiB per call.", InputSchema: json.RawMessage(`{"type":"object","required":["session","data"],"properties":{"session":{"type":"string"},"data":{"type":"string","contentEncoding":"base64"}}}`)},
 		{Name: "pty_resize", Description: "Resize an open pty session (cols/rows 1-1000).", InputSchema: json.RawMessage(`{"type":"object","required":["session","cols","rows"],"properties":{"session":{"type":"string"},"cols":{"type":"integer"},"rows":{"type":"integer"}}}`)},
 		{Name: "pty_close", Description: "Close a pty session and kill its whole process tree. Idempotent.", InputSchema: json.RawMessage(`{"type":"object","required":["session"],"properties":{"session":{"type":"string"}}}`)},
+		{Name: "list_windows", Description: "List visible top-level windows on the remote desktop (requires --enable-desktop on the share side; Windows and Linux X11 only — Wayland and macOS return window_unsupported). Each entry has id, title, x/y/w/h (physical pixels), minimized and focused flags. Use id with focus_window to bring a window to the foreground. Title/app matching is not done server-side: filter the returned list yourself. Tool windows, IME candidates and untitled windows are excluded.", InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`)},
+		{Name: "focus_window", Description: "Bring a remote window to the foreground (requires --enable-desktop; Windows and Linux X11 only). The id MUST come from a list_windows call in the same session — ids are platform handles and are not stable across restarts. NOTE: this CHANGES what is on screen (switches the active window), even though it writes no data. On Windows, elevated/UAC or foreground-locked windows may refuse the switch and return an error.", InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"Window id from list_windows (same session)."}}}`)},
 		{Name: "upload_file", Description: "Push a local file to the remote machine in 512 KiB chunks, auto-retry. For binary blobs > a few KiB. Resume with offset=<bytes> on failure.", InputSchema: json.RawMessage(`{"type":"object","required":["local_path","remote_path"],"properties":{"local_path":{"type":"string","description":"Absolute path on the help-side (local) machine."},"remote_path":{"type":"string","description":"Absolute path on the remote share-side machine."},"offset":{"type":"integer","description":"Resume byte offset. Default 0."}}}`)},
 		{Name: "download_file", Description: "Pull a remote file to the local machine in 512 KiB chunks, auto-retry. For crash dumps, log archives, etc. Resume with offset=<bytes> on failure.", InputSchema: json.RawMessage(`{"type":"object","required":["remote_path","local_path"],"properties":{"remote_path":{"type":"string","description":"Absolute path on the remote share-side machine."},"local_path":{"type":"string","description":"Absolute path on the help-side (local) machine."},"offset":{"type":"integer","description":"Resume byte offset. Default 0."}}}`)},
 	}

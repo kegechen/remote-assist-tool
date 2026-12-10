@@ -43,6 +43,8 @@ type x11Backend struct {
 	xr         x11Render
 	cur        x11Cursor
 	throttle   compositorThrottle
+	// atoms 缓存 InternAtom 的结果，避免每次窗口枚举都重复 6 次往返。连接重建时清空。
+	atoms map[string]xproto.Atom
 }
 
 var x11 = &x11Backend{}
@@ -119,6 +121,7 @@ func (b *x11Backend) drop() {
 	b.throttle = compositorThrottle{}
 	b.dmg = x11Damage{}
 	b.monCache = nil
+	b.atoms = nil
 	b.shmRelease()
 	b.shm, b.shmTried = x11Shm{}, false
 	if b.conn != nil {
@@ -678,6 +681,9 @@ func platformDesktopOps() *DesktopOps {
 		Mouse:             linuxSession.mouse,
 		Key:               linuxSession.key,
 		Text:              linuxSession.text,
+		// Wayland 会话下这两个方法返回 window_unsupported（listWindows/focusWindow 内部判断）。
+		ListWindows: linuxSession.listWindows,
+		FocusWindow: linuxSession.focusWindow,
 	}
 }
 

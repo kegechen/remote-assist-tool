@@ -480,10 +480,12 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		// 关键是不能每轮重置为 0——那会让新流的 seq 落回旧游标之下，被前端当旧帧永久丢弃。
 		cursorSeq    uint16
 		lastCursor   DesktopCursor // 上次发过的采样，只在变化时再发，静止时不刷屏
+		lastShape    uint64        // 上次发过的形状哈希（0=nil/无形状），变化才重发形状
 		cursorPrimed bool          // 是否已发过至少一帧光标（首帧无条件发，让前端一开始就知道指针在哪）
 	)
 	// maybeCursor 按需发一帧光标。采样与上次完全一致就不发——静止桌面每轮都调到这里，
-	// 无条件发会以帧率刷出大量无意义的光标帧，白白占上行。
+	// 无条件发会以帧率刷出大量无意义的光标帧，白白占上行。形状同样按哈希去重：
+	// 坐标没动但形状变了（拖窗口边缘、切换控件）也要发，否则前端看不到光标变化。
 	maybeCursor := func() {
 		if !cursorOn {
 			return
@@ -492,17 +494,38 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		if !ok {
 			return
 		}
-		c := DesktopCursor{Display: a.Display, X: x, Y: y, Visible: visible, Seq: cursorSeq,
-			ScreenW: clampU16(cw), ScreenH: clampU16(ch)}
-		if cursorPrimed && c.X == lastCursor.X && c.Y == lastCursor.Y && c.Visible == lastCursor.Visible && c.Display == lastCursor.Display && c.ScreenW == lastCursor.ScreenW && c.ScreenH == lastCursor.ScreenH {
+		// 形状可选：有就随帧带上（v2），没有就退回 v1 坐标帧。
+		var shape CursorShapeInfo
+		hasShape := false
+		if ops.CursorShape != nil {
+			if s, ok := ops.CursorShape(a.Display); ok && s.W > 0 && s.H > 0 && len(s.Pix) == s.W*s.H*4 {
+				shape, hasShape = s, true
+			}
+		}
+		shapeHash := shapeHashOf(shape, hasShape)
+
+		if cursorPrimed &&
+			x == lastCursor.X && y == lastCursor.Y && visible == lastCursor.Visible &&
+			clampU16(cw) == lastCursor.ScreenW && clampU16(ch) == lastCursor.ScreenH &&
+			shapeHash == lastShape {
 			return
 		}
 		cursorSeq++
-		c.Seq = cursorSeq
+		c := DesktopCursor{Display: a.Display, Seq: cursorSeq, X: x, Y: y, Visible: visible,
+			ScreenW: clampU16(cw), ScreenH: clampU16(ch),
+			HotX: shape.HotX, HotY: shape.HotY}
+		var pkt []byte
+		if hasShape {
+			c.Shape, c.ShapeW, c.ShapeH, c.ShapeColor = shape.Pix, shape.W, shape.H, shape.Color
+			pkt = EncodeDesktopCursorFrameV2(c)
+		} else {
+			pkt = EncodeDesktopCursorFrame(c)
+		}
 		// 光标帧走独立的游标槽：不会被画面帧/心跳覆盖顶掉（否则指针僵在旧位置），也不会
 		// 反过去顶掉待发画面帧。只在真正入槽成功后才记"上次已发"，否则下次还会重发。
-		if mb.putCursor(EncodeDesktopCursorFrame(c)) {
+		if mb.putCursor(pkt) {
 			lastCursor = c
+			lastShape = shapeHash
 			cursorPrimed = true
 		}
 	}

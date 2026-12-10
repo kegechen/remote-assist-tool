@@ -202,6 +202,18 @@ type WindowInfo struct {
 
 **工作量**：中（Windows 半天量级；X11 半天；macOS 需要真机）。
 
+### 实现结果（G11）
+
+- **接口**：`DesktopOps` 新增两个可选字段 `ListWindows func() ([]WindowInfo, error)` / `FocusWindow func(id string) error`（与 `Cursor` 同模式，未实现的平台留空），未另立接口。共享工具 `ListWindowsTool` / `FocusWindowTool` 在 `desktop_window.go`（跨平台），`WindowInfo`、ID 编解码（十进制）也在此。
+- **Windows**（`desktop_window_windows.go`）：`EnumWindows` + `GetWindowTextW` + `IsWindowVisible` + `GetWindowRect` + `GetWindowLongW(GWL_EXSTYLE)` 排除 `WS_EX_TOOLWINDOW`，跳过无标题窗口。枚举回调只创建一次（`syscall.NewCallback` 不释放，复用避免触顶约 2000 上限），用 channel 串行化重入。聚焦 `SetForegroundWindow`，先 `ShowWindow(SW_RESTORE)`，被前台锁定拒绝时临时 `AttachThreadInput` 到当前前台线程再试。
+- **Linux X11**（`desktop_linux_window.go`）：EWMH 标准——`_NET_CLIENT_LIST` 枚举、`_NET_WM_NAME`（回退 `WM_NAME`）、`_NET_WM_STATE_HIDDEN` 判最小化、`_NET_ACTIVE_WINDOW` 判前台；聚焦向根窗口发 `_NET_ACTIVE_WINDOW` ClientMessage。属性解析校验 `Format`（32 位列表用 `xgb.Get32`，8 位文本走独立路径）。
+- **Wayland / macOS / 其它平台**：不实现，`ListWindows`/`FocusWindow` 返回 `window_unsupported`（Wayland 无 X 连接看不到别家窗口；macOS 需真机 + purego，本期不做）。
+- **门控**：工具在 `share.go` 始终注册，但沿用 `s.enableDesktop`（`--enable-desktop`），不能绕过。
+- **能力位**：`list_windows` / `focus_window` 计入静态 `toolCapabilities`（share 端据此通告；与 `screen_capture` 一样"平台未实现时调用返回 unsupported"，通告的是工具名而非平台保证）。
+- **注解**：两者 `readOnlyHint=true`；`focus_window` 另加回执尾注（ok 只代表请求被接受，不代表真到前台）。
+
+**验收（已达成）**：Windows 真机枚举到 4 个窗口、标题正确（`TestWindowsRealListWindows`）；反复枚举 3000 次无回调泄漏（`TestWindowsListWindowsManyCallsNoCallbackLeak`）；单测覆盖 ID 编解码、禁用/不支持/报错三条路径、空列表序列化为 `[]`。X11 与 macOS 仅经交叉编译验证（本机无 X11/macOS 真机），聚焦切前台留待真机回归。
+
 ---
 
 ## 5. 按键卡住兜底（最高优先级）
@@ -379,6 +391,15 @@ defer func() {
 - 采样：`desktop_dxgi_windows.go` 的 `noteCursor` 在 `AcquireNextFrame` 后（含 `lastPresent==0` 的纯光标移动分支）记录 `ptrX/ptrY/ptrVisible`；`dxgiCursorSample` 返回采样连同该显示器物理尺寸，供 `DesktopOps.Cursor` 读取。
 - 发送：`desktop_stream.go` 的 `maybeCursor` 在**静止分支与每个画面帧之后**各调一次，只在坐标/可见性/尺寸变化时投递；用 `mb.putCursor` 走独立游标槽，不被画面帧顶掉、也不顶掉画面帧。`cursorSeq` 在整次 `Run` 内单调递增，不每轮重置。
 - 前端：`deskIsCursorFrame` 分流 → `deskTakeCursor`（`seq` 单调，带 u16 回绕/新纪元处理；记下显示器物理尺寸 `cursorSw/Sh`）→ `deskDrawCursor`（物理坐标乘 `画布宽/物理宽` 换算，两条绘制路径之后叠画箭头，`visible=false` 或 `display` 与所选显示器不符时不画）。每轮流开始（`deskRunBinaryStream` 循环头）清空 `desk.curSeq/desk.cursor/desk.cursorSw/desk.cursorSh`——否则新流从小 seq 起算会被旧游标全当陈旧帧丢弃，指针冻结；`cursorSw/Sh` 也必须清，免得上一轮流来自不同分辨率显示器时，本轮光标帧未带物理尺寸（`cw==0`）会拿旧流的物理宽做换算（复审应修 S2）。
+
+### 实现结果（P2 光标形状）
+
+- 帧格式升 **v2**（不复用 v1 保留字节，按 §6 第三约束「同版本号两套格式必错配」）：34 字节头 + shapeLen 字节 RGBA 位图（行优先、无行内填充，与浏览器 `ImageData` 内存布局一致）。布局：`0-3 RATC / 4 版本(2) / 5 flags(bit0 可见,bit1 含形状,bit2 彩色) / 6 形状宽(u8) / 7 形状高(u8) / 8-11 display / 12-13 seq / 14-17 x / 18-21 y / 22-23 热点x / 24-25 热点y / 26-27 屏宽 / 28-29 屏高 / 30-33 shapeLen / 34.. RGBA`。v1 解码路径原样保留，解码器按 `pkt[4]` 分发。
+- 采集：`desktop_dxgi_windows.go` 的 `noteShape` 在 `AcquireNextFrame` 后、`ReleaseFrame` 前调 `IDXGIOutputDuplication::GetFramePointerShape`（vtable[11]，参数顺序 `(size, buffer, info)`），把彩色（BGRA）或单色（1bpp XOR+AND 双位图）统一转 RGBA；按原始缓冲哈希去重，形状没变就复用缓存。`shapeSize` 为 0/超 `desktopCursorMaxShapeBytes`(64KiB) 时跳过，绝不影响坐标。
+- 采样接口：`DesktopOps` 新增可选字段 `CursorShape func(display int) (CursorShapeInfo, bool)`；`desktop_windows.go` 接 `dxgiCursorShape`。返回时复制形状像素，避免锁外读取被下次采样改写。
+- 发送：`desktop_stream.go` 的 `maybeCursor` 有形状发 v2、无形状发 v1；去重键含「坐标/可见性/尺寸/形状哈希」，形状变化即使坐标没动也重发（否则拖窗口边缘换形状前端看不到）。游标槽语义不变。
+- 前端：`deskTakeCursor` 解析 v2 形状段（长宽 0、长度≠w*h*4、超上限、越界都只丢形状保留坐标）；`deskDrawCursor` 有形状时用 `ImageData`+离屏 canvas `drawImage`，左上角 = 指针位置 − 热点×缩放，按 `画布/物理` 比缩放；无形状/异常退回默认箭头。
+- 兼容：**旧前端**（`deskTakeCursor` 有 `u8[4]!==1 → return`）遇 v2 帧直接丢弃，不崩不污染画面流；新前端 + 旧 agent 收 v1，照常画默认箭头。二者都不改既有行为。
 
 ### 兼容性
 
@@ -873,9 +894,9 @@ Step A 纯前端（随 GUI 发布，与 agent 无版本耦合）。Step B 新增
 
 | 目标 | 内容 | 主要改动点 | 验收 | 规模 |
 |---|---|---|---|---|
-| **G11** 窗口枚举 | `list_windows` / `focus_window`；Windows + X11；macOS 聚焦用 purego 或返回 unsupported | `tools/desktop_*.go`、`schema.go`、`handshake.go`、`share.go` 注册 + `--enable-desktop` 门控 | 真机枚举/聚焦；旧 help 不受影响 | M |
-| **G12** Windows 光标形状 | `GetFramePointerShape` + 形状哈希缓存 | `tools/desktop_dxgi_windows.go` | 拖动窗口时指针形状变化 | M |
-| **G13** 拒绝原因观测 | 内存滑动窗口计数拒绝原因，超阈值告警（不自动封禁） | `internal/relay/server.go` | 单测窗口计数 | S |
+| **G11** 窗口枚举 ✅ | `list_windows` / `focus_window`；Windows + X11 已实现，Wayland/macOS 返回 unsupported | `tools/desktop_window*.go`、`schema.go`、`handshake.go`、`share.go` 注册 + `--enable-desktop` 门控 | Windows 真机枚举通过；X11 交叉编译通过 | M |
+| **G12** Windows 光标形状 ✅ | `GetFramePointerShape` + 形状哈希缓存 + v2 RATC 帧 + 前端叠画 | `tools/desktop_dxgi_windows.go`、`tools/desktop_cursor.go`、`tools/desktop_stream.go`、`tools/desktop.go`、`gui/assets/assets.go` | 拖动窗口时指针形状变化；v2 编解码单测 + 前端缩放/热点路径测试 | M |
+| **G13** 拒绝原因观测 ✅ | 内存滑动窗口计数拒绝原因，超阈值告警（不自动封禁） | `internal/relay/reject_window.go`、`internal/relay/server.go`、`internal/relay/limits.go` | 单测窗口计数/阈值/上限；relay 全测通过 | S |
 
 ### 暂缓（不做，等阻断解决）
 

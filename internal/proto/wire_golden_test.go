@@ -20,25 +20,25 @@ import (
 // 分派的唯一依据；改一个字面量，旧对端所有该类型消息都会落进 default 分支。
 func TestMessageTypeLiterals(t *testing.T) {
 	want := map[MessageType]string{
-		MsgRegisterRequest:    "register_request",
-		MsgRegisterResponse:   "register_response",
-		MsgJoinRequest:        "join_request",
-		MsgJoinResponse:       "join_response",
-		MsgTunnelData:         "tunnel_data",
-		MsgHeartbeat:          "heartbeat",
-		MsgError:              "error",
-		MsgSessionReady:       "session_ready",
-		MsgPeerAddrAdvertise:  "peer_addr_advertise",
-		MsgPeerAddrReady:      "peer_addr_ready",
-		MsgP2PTestPacket:      "p2p_test_packet",
-		MsgP2PConnected:       "p2p_connected",
-		MsgToolHello:          "tool_hello",
-		MsgToolHelloAck:       "tool_hello_ack",
-		MsgToolReq:            "tool_req",
-		MsgToolResp:           "tool_resp",
-		MsgToolStream:         "tool_stream",
-		MsgToolCancel:         "tool_cancel",
-		MsgP2PResumeAck:       "p2p_resume_ack",
+		MsgRegisterRequest:   "register_request",
+		MsgRegisterResponse:  "register_response",
+		MsgJoinRequest:       "join_request",
+		MsgJoinResponse:      "join_response",
+		MsgTunnelData:        "tunnel_data",
+		MsgHeartbeat:         "heartbeat",
+		MsgError:             "error",
+		MsgSessionReady:      "session_ready",
+		MsgPeerAddrAdvertise: "peer_addr_advertise",
+		MsgPeerAddrReady:     "peer_addr_ready",
+		MsgP2PTestPacket:     "p2p_test_packet",
+		MsgP2PConnected:      "p2p_connected",
+		MsgToolHello:         "tool_hello",
+		MsgToolHelloAck:      "tool_hello_ack",
+		MsgToolReq:           "tool_req",
+		MsgToolResp:          "tool_resp",
+		MsgToolStream:        "tool_stream",
+		MsgToolCancel:        "tool_cancel",
+		MsgP2PResumeAck:      "p2p_resume_ack",
 	}
 	for got, wantStr := range want {
 		if string(got) != wantStr {
@@ -210,6 +210,7 @@ func TestToolCapabilitiesSet(t *testing.T) {
 	want := []string{
 		"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep",
 		"process_list", "process_kill", "tail_log", "screen_capture", "input",
+		"list_windows", "focus_window",
 		"pty_open", "pty_write", "pty_resize", "pty_close", "stream_lanes",
 	}
 	if len(got) != len(want) {

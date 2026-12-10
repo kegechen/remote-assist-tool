@@ -94,3 +94,86 @@ func TestDesktopCursorEndianness(t *testing.T) {
 		t.Fatalf("seq 大端 = %x", got)
 	}
 }
+
+// v2 带形状：编解码对称，形状像素原样往返，热点/彩色位保留。
+func TestDesktopCursorV2RoundTrip(t *testing.T) {
+	pix := make([]byte, 2*2*4)
+	for i := range pix {
+		pix[i] = byte(i * 7)
+	}
+	in := DesktopCursor{Display: 1, Seq: 9, X: 100, Y: 50, HotX: 3, HotY: 4,
+		ScreenW: 1920, ScreenH: 1080, Visible: true,
+		ShapeW: 2, ShapeH: 2, Shape: pix, ShapeColor: true}
+	pkt := EncodeDesktopCursorFrameV2(in)
+	if pkt[4] != desktopCursorVersionV2 {
+		t.Fatalf("版本 = %d，期望 2", pkt[4])
+	}
+	if pkt[5]&cursorFlagHasShape == 0 {
+		t.Fatal("v2 应置含形状位")
+	}
+	if pkt[5]&cursorFlagHasColor == 0 {
+		t.Fatal("ShapeColor=true 应置彩色位")
+	}
+	if !IsDesktopCursorFrame(pkt) {
+		t.Fatal("IsDesktopCursorFrame 未识别 v2 帧")
+	}
+	out, err := DecodeDesktopCursorFrame(pkt)
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if out.Display != in.Display || out.Seq != in.Seq || out.X != in.X || out.Y != in.Y ||
+		out.HotX != in.HotX || out.HotY != in.HotY || out.ScreenW != in.ScreenW ||
+		out.ScreenH != in.ScreenH || !out.Visible {
+		t.Fatalf("坐标往返不一致: in=%+v out=%+v", in, out)
+	}
+	if out.ShapeW != 2 || out.ShapeH != 2 || !out.ShapeColor {
+		t.Fatalf("形状元数据不一致: %+v", out)
+	}
+	if len(out.Shape) != len(pix) {
+		t.Fatalf("形状长度 = %d，期望 %d", len(out.Shape), len(pix))
+	}
+	for i := range pix {
+		if out.Shape[i] != pix[i] {
+			t.Fatalf("形状像素 %d = %d，期望 %d", i, out.Shape[i], pix[i])
+		}
+	}
+}
+
+// v2 形状非法（长度与长宽不自洽）时退回 v1 帧，坐标不丢。
+func TestDesktopCursorV2BadShapeFallsBack(t *testing.T) {
+	// 声明 2x2 但只给 3 字节像素：不自洽，应退回 v1。
+	pkt := EncodeDesktopCursorFrameV2(DesktopCursor{ShapeW: 2, ShapeH: 2, Shape: []byte{1, 2, 3}})
+	if pkt[4] != desktopCursorVersion {
+		t.Fatalf("非法形状应退回 v1，实际版本 %d", pkt[4])
+	}
+	out, err := DecodeDesktopCursorFrame(pkt)
+	if err != nil {
+		t.Fatalf("退回 v1 后解码失败: %v", err)
+	}
+	if len(out.Shape) != 0 {
+		t.Fatal("v1 帧不应带形状")
+	}
+}
+
+// v2 解码对不可信对端要稳：谎报 shapeLen 超上限/越界时只丢形状留坐标，绝不越界。
+func TestDesktopCursorV2RejectsOversizeShape(t *testing.T) {
+	// 构造一个 header 声称 shapeLen 巨大的 v2 帧（实际只有 header）。
+	base := EncodeDesktopCursorFrameV2(DesktopCursor{ShapeW: 2, ShapeH: 2, Shape: make([]byte, 16)})
+	if base[4] != desktopCursorVersionV2 {
+		t.Fatal("前置条件：应先得到 v2 帧")
+	}
+	hdr := make([]byte, desktopCursorV2HeaderSize)
+	copy(hdr, base[:desktopCursorV2HeaderSize])
+	binary.BigEndian.PutUint32(hdr[30:34], 0xFFFFFF) // 谎报巨大 shapeLen
+	out, err := DecodeDesktopCursorFrame(hdr)
+	if err != nil {
+		t.Fatalf("谎报长度不应直接报错（应只丢形状）: %v", err)
+	}
+	if len(out.Shape) != 0 {
+		t.Fatal("越界/超限形状应被丢弃")
+	}
+	// 坐标部分照常可解（证明只是丢了形状，没影响帧本身）。
+	if out.Seq != binary.BigEndian.Uint16(base[12:14]) {
+		t.Fatalf("丢弃形状后坐标元数据未保留: seq=%d", out.Seq)
+	}
+}

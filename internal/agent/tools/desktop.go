@@ -70,6 +70,15 @@ type DesktopOps struct {
 	// Cursor 采样该显示器上指针的位置（显示器本地物理像素）与可见性，连同该显示器的
 	// 物理尺寸（cursorW/H），供前端把物理坐标换算到缩放画布。ok=false 表示尚无采样。
 	Cursor func(display int) (x, y int32, visible bool, cursorW, cursorH int, ok bool)
+	// CursorShape 可选：返回指定显示器当前光标形状（RGBA 位图 + 热点），供推流发 v2 光标帧。
+	// 留空或 ok=false 时退化为 v1 帧（只有坐标，前端画默认箭头）；目前仅 Windows DXGI 实现。
+	CursorShape func(display int) (CursorShapeInfo, bool)
+	// ListWindows 枚举当前桌面上的可见顶层窗口（有标题、非工具窗口）。坐标一律为
+	// 虚拟桌面物理像素。平台未实现时留空，对应工具返回 desktop_unsupported。
+	ListWindows func() ([]WindowInfo, error)
+	// FocusWindow 把指定窗口（ID 取自 ListWindows）切到前台。平台未实现时留空。
+	// 只保证「同一会话内由 ListWindows 返回的 ID 可被 FocusWindow 使用」，不承诺跨重启稳定。
+	FocusWindow func(id string) error
 }
 
 // 长轮询参数：单次最长等待、等待期间的最小重查间隔。
