@@ -463,6 +463,9 @@ func platformDesktopOps() *DesktopOps {
 			})
 			return img, rect, err
 		},
+		Cursor: func(display int) (int32, int32, bool, int, int, bool) {
+			return dxgiCursorSample(display)
+		},
 		CaptureHint: func(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
 			var (
 				img, prev   *image.RGBA

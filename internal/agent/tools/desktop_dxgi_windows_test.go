@@ -28,6 +28,56 @@ func TestDXOutputMatches(t *testing.T) {
 	}
 }
 
+// TestDXGICursorSample 锁定光标采样的两条关键语义：
+//   - 负坐标（多显示器时指针位于该屏左上之外）夹到 0，不能把荒谬坐标传给前端；
+//   - 还没有任何采样时 ok=false，推流据此不发光标帧（新连接首帧前不画错位置的指针）。
+func TestDXGICursorSample(t *testing.T) {
+	dxgiMu.Lock()
+	prev, had := dxgiDisplays[99]
+	delete(dxgiDisplays, 99)
+	dxgiMu.Unlock()
+	t.Cleanup(func() {
+		dxgiMu.Lock()
+		if had {
+			dxgiDisplays[99] = prev
+		} else {
+			delete(dxgiDisplays, 99)
+		}
+		dxgiMu.Unlock()
+	})
+
+	if _, _, _, _, _, ok := dxgiCursorSample(99); ok {
+		t.Fatal("尚无采样时应 ok=false")
+	}
+
+	d := &dxgiDisplay{rect: image.Rect(0, 0, 1920, 1080)}
+	dxgiMu.Lock()
+	dxgiDisplays[99] = d
+	dxgiMu.Unlock()
+
+	d.noteCursor(-5, -7, 1)
+	x, y, visible, w, h, ok := dxgiCursorSample(99)
+	if !ok {
+		t.Fatal("采样后应 ok=true")
+	}
+	if x != 0 || y != 0 {
+		t.Fatalf("负坐标应夹到 0，实际 (%d,%d)", x, y)
+	}
+	if !visible {
+		t.Fatal("ptrVisible=1 应报告可见")
+	}
+	// 光标帧要带到该显示器物理尺寸，供前端换算缩放画布；没有它，画布被缩放时指针会错位。
+	if w != 1920 || h != 1080 {
+		t.Fatalf("应回传显示器物理尺寸 1920x1080，实际 %dx%d", w, h)
+	}
+
+	d.noteCursor(123, 456, 0)
+	x, y, visible, _, _, _ = dxgiCursorSample(99)
+	if x != 123 || y != 456 || visible {
+		t.Fatalf("采样不一致: (%d,%d) visible=%v", x, y, visible)
+	}
+}
+
 func TestDXFailedHR(t *testing.T) {
 	if !failed(uintptr(uint32(hrAccessLost))) || failed(0) || failed(1) {
 		t.Fatal("HRESULT 判定错误")

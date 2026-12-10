@@ -205,6 +205,8 @@ func TestFixedSentinelStrings(t *testing.T) {
 // 的串（无害），少一条则会让新对端误判能力缺失。
 func TestToolCapabilitiesSet(t *testing.T) {
 	got := ToolCapabilities()
+	// desk_cursor 不在静态表里：它由持有前端页面的进程（GUI）经 REMOTE_FRONTEND_CAPS 显式
+	// 追加，避免「新 cli + 旧页面」错配把旧页面打黑屏。见 TestToolCapabilitiesWithFrontendCaps。
 	want := []string{
 		"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep",
 		"process_list", "process_kill", "tail_log", "screen_capture", "input",
@@ -222,6 +224,40 @@ func TestToolCapabilitiesSet(t *testing.T) {
 	got[0] = "x"
 	if ToolCapabilities()[0] != "exec" {
 		t.Fatal("ToolCapabilities 返回了内部切片，调用方可改写全局能力集")
+	}
+}
+
+// TestToolCapabilitiesWithFrontendCaps 钉死"前端页面能力必须显式声明"这条兼容性硬约束：
+//   - 默认（不声明）的能力集里没有 desk_cursor —— 旧页面/命令行 help 行为一字不变；
+//   - 显式声明 CapDeskCursor 后它出现在末尾；
+//   - 声明的位去重，不重复追加已有的静态能力；
+//   - 返回副本，调用方改它不影响调用方自己的入参或后续调用。
+func TestToolCapabilitiesWithFrontendCaps(t *testing.T) {
+	if HasCapability(ToolCapabilitiesWith(), CapDeskCursor) {
+		t.Fatal("未声明前端页面能力时不应出现 desk_cursor")
+	}
+	with := ToolCapabilitiesWith(CapDeskCursor)
+	if !HasCapability(with, CapDeskCursor) {
+		t.Fatalf("声明后应含 desk_cursor，实际 %v", with)
+	}
+	if len(with) != len(ToolCapabilities())+1 {
+		t.Fatalf("应只多出一条，实际多出 %d 条", len(with)-len(ToolCapabilities()))
+	}
+	// 重复声明不重复追加。
+	dup := ToolCapabilitiesWith(CapDeskCursor, CapDeskCursor, CapStreamLanes)
+	n := 0
+	for _, c := range dup {
+		if c == CapDeskCursor {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("desk_cursor 应只出现一次，实际 %d 次", n)
+	}
+	// 返回副本：改它不污染全局。
+	with[0] = "x"
+	if ToolCapabilities()[0] != "exec" {
+		t.Fatal("ToolCapabilitiesWith 返回了内部切片")
 	}
 }
 

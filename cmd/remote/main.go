@@ -508,16 +508,17 @@ func runHelp(args []string) {
 		log.Fatalf("Error: invalid --transport %q (want auto, tcp or quic)", *transport)
 	}
 	cfg := &client.Config{
-		ServerAddr:   *server,
-		InsecureSkip: *insecure,
-		CAFile:       *caFile,
-		UseTLS:       !*plain,
-		P2PMode:      *p2pMode,
-		STUNServer:   *stunServer,
-		BindIP:       *bindIP,
-		TrustNewCert: *trustNewCert,
-		MinProto:     *minProtoHelp,
-		Transport:    *transport,
+		ServerAddr:           *server,
+		InsecureSkip:         *insecure,
+		CAFile:               *caFile,
+		UseTLS:               !*plain,
+		P2PMode:              *p2pMode,
+		STUNServer:           *stunServer,
+		BindIP:               *bindIP,
+		TrustNewCert:         *trustNewCert,
+		MinProto:             *minProtoHelp,
+		Transport:            *transport,
+		FrontendCapabilities: splitCaps(os.Getenv(frontendCapsEnv)),
 	}
 
 	suMode, suErr := selfupdate.ParseMode(*selfUpdateHelp)
@@ -625,6 +626,23 @@ func rejectPositionalArgs(fs *flag.FlagSet, mode string) {
 		"Refusing to continue: flags after this point were ignored, which can silently disable --root / --allow-exec / --deny-exec.\n\n")
 	fs.Usage()
 	os.Exit(2)
+}
+
+// frontendCapsEnv 是持有前端页面的进程（web UI）声明「页面支持哪些流能力」的环境变量。
+// 必须用环境变量而非命令行旗标：flag.ExitOnError 遇到未注册旗标会直接 os.Exit(2)，于是
+// 「新 GUI + 旧 cli」一旦带了新旗标就每次启动即退出。环境变量旧 cli 不认识，读不到就是空，
+// 行为与改造前一致（指令参数只加在新端、旧端忽略未知输入）。
+const frontendCapsEnv = "REMOTE_FRONTEND_CAPS"
+
+// splitCaps 把前端能力声明的逗号分隔串切成去空白、去空项的列表。
+func splitCaps(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // resolveTLSVerify 调和 --insecure 与 --ca。

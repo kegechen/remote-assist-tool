@@ -111,8 +111,22 @@ func isHeartbeatFrame(pkt []byte) bool {
 	return len(pkt) == desktopFrameHeaderLen
 }
 
+// isCursorFrame 报告这一帧是不是 RATC 光标帧（见 agent/tools EncodeDesktopCursorFrame）。
+// 光标帧有自己的 Seq（与画面帧的发送序号不是一套），也不参与画面解码顺序：把它按画面帧的
+// 帧头去解析只会得到错误的序号。这里显式识别并透传，而不是依赖「长度 < 帧头 / 魔数不符，
+// 于是解不出序号就原样放行」那条隐式兜底——否则日后有人改动 frameSeqOf 或帧头长度，
+// 光标帧就会悄悄走进重排逻辑被打乱。前端 deskTakeCursor 另用 seq 单调兜住乱序/重复。
+func isCursorFrame(pkt []byte) bool {
+	return len(pkt) >= 4 && pkt[0] == 'R' && pkt[1] == 'A' && pkt[2] == 'T' && pkt[3] == 'C'
+}
+
 // push 收下一帧，返回当前可以按顺序交付的帧（可能为空）。
 func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
+	if isCursorFrame(pkt) {
+		// 光标帧不参与画面重排：它与 RATF 是两套序号，且不依赖任何前一帧。直接透传，
+		// 既不用等缺口，也不会被当成迟到/重复帧丢掉（丢弃只影响重排器自己的状态）。
+		return [][]byte{pkt}
+	}
 	seq, ok := frameSeqOf(pkt)
 	if !ok {
 		// 解不出序号的帧（理论上不该出现）原样放行，交给下游按码流自行处理。

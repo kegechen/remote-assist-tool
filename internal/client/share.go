@@ -1936,6 +1936,7 @@ func buildHelloAck(hello proto.Hello, code, minProto string) (proto.HelloAck, pr
 		Key:         proto.DeriveSessionKey(code, ack.NonceB64, hello.NonceB64, version),
 		Version:     version,
 		StreamLanes: proto.HasCapability(hello.Capabilities, proto.CapStreamLanes),
+		DeskCursor:  proto.HasCapability(hello.Capabilities, proto.CapDeskCursor),
 	}
 	return ack, sess, nil
 }

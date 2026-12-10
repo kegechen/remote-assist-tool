@@ -64,6 +64,12 @@ type DesktopOps struct {
 	// Lock 锁屏。用系统调用投递（Windows LockWorkStation / macOS Ctrl+Cmd+Q），
 	// 不像 SAS 那样受策略与 LocalSystem 令牌限制；不支持的平台留空。
 	Lock func() error
+	// Cursor 可选：返回指定显示器最近一次光标采样（显示器本地物理像素 + 是否可见）。
+	// 只有能独立拿到光标、且不会把它烧进像素的平台才实现（目前仅 Windows DXGI）。
+	// 平台留空或返回 ok=false 时，推流不发独立光标帧，前端保持现状（不画指针）。
+	// Cursor 采样该显示器上指针的位置（显示器本地物理像素）与可见性，连同该显示器的
+	// 物理尺寸（cursorW/H），供前端把物理坐标换算到缩放画布。ok=false 表示尚无采样。
+	Cursor func(display int) (x, y int32, visible bool, cursorW, cursorH int, ok bool)
 }
 
 // 长轮询参数：单次最长等待、等待期间的最小重查间隔。

@@ -405,6 +405,9 @@ func (d *Daemon) handleReq(parent context.Context, msg *proto.Message) {
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	// 把会话快照放进 ctx：工具据此读能力位（如 DeskCursor 决定要不要发 RATC 光标帧）。
+	// 与会话解密用的是同一份 sess 快照，不会出现"按新会话的能力发帧、却按旧 key 加密"。
+	ctx = proto.WithSession(ctx, sess)
 	d.cancels.Store(req.ID, context.CancelFunc(cancel))
 	defer d.cancels.Delete(req.ID)
 	defer func() {

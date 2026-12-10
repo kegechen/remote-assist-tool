@@ -29,7 +29,9 @@ func fakeMCPArgv(t *testing.T, logPath string) []string {
 	if len(argv) < 2 || argv[0] != "help" || argv[1] != "--mcp-stdio" {
 		t.Fatalf("子进程命令行 = %q，应以 help --mcp-stdio 开头", argv)
 	}
-	return argv[2:]
+	// 这些用例只关心 relay 路由参数（--server）。前端能力声明走环境变量，不占命令行，
+	// 命令行里不会出现它。
+	return append([]string(nil), argv[2:]...)
 }
 
 // fakeConnectArgs 读假子进程收到的 connect 参数。

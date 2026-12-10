@@ -178,7 +178,19 @@ const NoAuthCode = "noauth"
 // 条目），但工具调用本身不消费它——是否启用多 lane 由 Session.StreamLanes 决定。
 const CapStreamLanes = "stream_lanes"
 
-// toolCapabilities 两端通告的能力集，share 与 help 共用一份，避免两处各写一列表后漂移。
+// CapDeskCursor 是握手能力集里的一个非工具能力位：通告"接收端的前端页面懂独立光标帧
+// （魔数 RATC）"。被控端（share）据此决定桌面流里发不发 RATC。
+//
+// **它不在静态能力表里**：RATC 的消费方是页面脚本，而页面归 GUI（webui）进程所有；
+// cli 只是被 GUI 拉起的子进程，二者独立构建、可独立替换。若 cli 无条件通告，就会出现
+// 「磁盘上的 cli 已是新版、跑着的 webui 还是旧页面」——新 cli 替旧页面表态，share 发 RATC，
+// 旧页面 deskParseBinaryFrame 遇到不认识的魔数直接终止整条流（黑屏）。
+// 所以只有真正携带该页面的进程显式声明（见 FrontendCapabilities）时才把它并入通告。
+const CapDeskCursor = "desk_cursor"
+
+// toolCapabilities 两端通告的**静态**能力集，share 与 help 共用一份，避免两处各写一列表
+// 后漂移。与前端页面相关的能力（如 CapDeskCursor）不在这里，由调用方显式追加，
+// 见 ToolCapabilitiesWith。
 var toolCapabilities = []string{"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep", "process_list", "process_kill", "tail_log", "screen_capture", "input", "pty_open", "pty_write", "pty_resize", "pty_close", CapStreamLanes}
 
 // HasCapability 报告能力集里是否包含某个能力位（如 CapStreamLanes）。
@@ -191,10 +203,24 @@ func HasCapability(caps []string, want string) bool {
 	return false
 }
 
-// ToolCapabilities 返回能力集副本。
+// ToolCapabilities 返回静态能力集副本（不含前端页面相关能力）。
 func ToolCapabilities() []string {
 	out := make([]string, len(toolCapabilities))
 	copy(out, toolCapabilities)
+	return out
+}
+
+// ToolCapabilitiesWith 返回在静态能力集之后追加 extra 的能力集副本。extra 里只保留
+// 未知/可追加的位，重复项忽略，保持"最后一个多出来"不改变既有条目的顺序。
+func ToolCapabilitiesWith(extra ...string) []string {
+	out := make([]string, 0, len(toolCapabilities)+len(extra))
+	out = append(out, toolCapabilities...)
+	for _, e := range extra {
+		if e == "" || HasCapability(out, e) {
+			continue
+		}
+		out = append(out, e)
+	}
 	return out
 }
 
@@ -226,12 +252,12 @@ func supportedDownTo(minProto string) []string {
 	return out
 }
 
-// helloWithAnchor 按指定的兼容锚点造一条 Hello。
-func helloWithAnchor(anchor, minProto string) Hello {
+// helloWithAnchor 按指定的兼容锚点与前端能力集造一条 Hello。
+func helloWithAnchor(anchor, minProto string, frontendCaps []string) Hello {
 	return Hello{
 		Version:      anchor,
 		Versions:     supportedDownTo(minProto),
-		Capabilities: ToolCapabilities(),
+		Capabilities: ToolCapabilitiesWith(frontendCaps...),
 		NonceB64:     NewNonceB64(),
 	}
 }
@@ -248,8 +274,11 @@ func helloWithAnchor(anchor, minProto string) Hello {
 // 新版都能通过；0.0.x 会回一条 Accept:false，再由 NewFallbackHello 重试一轮。
 // 反过来（一上来就填 "1"）会把 1.0.0 挡在门外：一个本意放宽兼容的开关反而打断当前
 // 已发布版本，那是最糟的结果。
-func NewHello(minProto string) Hello {
-	return helloWithAnchor(ToolProtocolVersion, minProto)
+//
+// frontendCaps 是可选的、由**持有前端页面的进程**声明的能力位（如 CapDeskCursor）。
+// 不传即只有静态能力集——旧页面 / 命令行 help 都走这条，行为一字不变。
+func NewHello(minProto string, frontendCaps ...string) Hello {
+	return helloWithAnchor(ToolProtocolVersion, minProto, frontendCaps)
 }
 
 // NewFallbackHello 生成被拒后的兼容重试 Hello，Version 填 minProto 当锚点。
@@ -257,11 +286,11 @@ func NewHello(minProto string) Hello {
 // 只在开了兼容模式（minProto 低于最高版本）时才用得上：0.0.x 的 share 只看这个字段，
 // 填 "1" 才过得了它的相等比对。这是 TLS 1.3 legacy_version 的同款手法，区别是我们把它
 // 放在第二轮——第一轮要留给"版本更高但同样只认相等"的 1.0.0。
-func NewFallbackHello(minProto string) Hello {
+func NewFallbackHello(minProto string, frontendCaps ...string) Hello {
 	if minProto == "" {
 		minProto = DefaultMinProto
 	}
-	return helloWithAnchor(minProto, minProto)
+	return helloWithAnchor(minProto, minProto, frontendCaps)
 }
 
 // ShouldRetryWithFallbackAnchor 报告一次被拒的握手是否值得用兼容锚点重试。

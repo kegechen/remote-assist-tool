@@ -2,7 +2,7 @@
 
 - 日期：2026-12-09（v4 定稿 2026-12-10）
 - 状态：**v4 已定稿，进入执行**（§8 防休眠、§10 隐私屏**暂缓**：三条阻断未解决前不做；其余按 §20 目标推进）
-- 变更记录：v1→v2：§8 默认开、§10 重写（仅遮挡/Win+Mac）、§5.3/§6mac/§12 不做。v2→v3：修 defer LIFO 方向与副作用、隐私屏 fail-open 改 Job Object、健康判据改子进程自检、防休眠改本机输入判据、光标坐标系与 lane、解码退避、限流覆盖范围、分期与拍板口径（详见 §19）。v3→v4：按用户决定 §8/§10 暂缓，范围收敛为 §20 目标清单。
+- 变更记录：v1→v2：§8 默认开、§10 重写（仅遮挡/Win+Mac）、§5.3/§6mac/§12 不做。v2→v3：修 defer LIFO 方向与副作用、隐私屏 fail-open 改 Job Object、健康判据改子进程自检、防休眠改本机输入判据、光标坐标系与 lane、解码退避、限流覆盖范围、分期与拍板口径（详见 §19）。v3→v4：按用户决定 §8/§10 暂缓，范围收敛为 §20 目标清单。v4→v5（G9/G10 复审后修订）：前端能力改走环境变量 `REMOTE_FRONTEND_CAPS`（避免旧 cli 遇未注册旗标 ExitOnError，H2）；GUI 重排层显式识别 `RATC` 透传（H1）；每轮流开始同时清 `cursorSw/Sh`（S2）。
 - 关联：本方案覆盖能力的调研记录（含 file:line 证据）
 - 方案定位：本方案只沉淀设计思路，**不复制任何第三方源码**。
 
@@ -330,35 +330,41 @@ defer func() {
 
 **采用"能力协商 + 独立光标帧"**，不用帧头塞字段（放不下坐标+热点+形状）：
 
-1. **能力位**：`internal/proto/handshake.go` 的 `toolCapabilities` 增加 `CapDeskCursor = "desk_cursor"`（与 `CapStreamLanes` 同为非工具能力位）。`proto.Session` 增加 `DeskCursor bool`，由 `share.go:1828` 与 `help_mcp.go:258` 两处 `HasCapability` 填充（与 `StreamLanes` 完全同构）。
-   - **注意**："已有测试保障"不成立 —— 现有 `handshake_test.go` 对能力集没有任何断言，改错不会变红。所以 §14 里必须**同时**补 `toolCapabilities` 的字面量断言（含 `stream_lanes`），这是本项的前置。
+1. **能力位**：`internal/proto/handshake.go` 新增 `CapDeskCursor = "desk_cursor"`。`proto.Session` 增加 `DeskCursor bool`，share 侧用 `HasCapability(hello.Capabilities, CapDeskCursor)` 填充。
+   - **它不能放进静态 `toolCapabilities` 表**（复审阻断 B1）：消费 `RATC` 的是页面脚本，页面归 GUI/webui 进程所有，而 help 的 cli 只是 GUI 拉起的子进程，两者独立构建、可独立替换。cli 无条件通告会让「新 cli + 旧页面」错配时新 cli 替旧页面表态，share 发出旧页面不认识的 `RATC`、旧页面 `deskParseBinaryFrame` 见到未知魔数直接终止整条流（黑屏）。
+   - 正确做法：只有**持有页面的进程**能声明该能力。GUI 拉起 help 时经环境变量 `REMOTE_FRONTEND_CAPS=desk_cursor` 传入（`Config.FrontendCapabilities` → `HelpMode.frontendCaps` → `proto.NewHello(minProto, caps...)`），cli 仅在收到声明时才用 `ToolCapabilitiesWith` 把它并入 hello。命令行 help / 未声明时一字不变。**用环境变量而非命令行旗标**：`flag.ExitOnError` 遇到旧 cli 不认识的旗标会直接 `os.Exit(2)`，于是「新 GUI + 旧 cli」（自升级只换 cli，二者可独立替换）一旦带新旗标就每次启动即退出、连接整体不可用；环境变量旧 cli 读不到按空处理，行为与改造前一致。
+   - `toolCapabilities` 的字面量断言（§14）要**确保不含** `desk_cursor`，并另加一条「显式声明后才出现」的用例。
 2. **能力传到工具层**：现在 `d.reg.Dispatch(ctx, &req, sink)`（`agent.go:429`）只传 ctx，工具拿不到 `Session`。新增 `proto.SessionContext(ctx)` / `proto.WithSession(ctx, sess)`，在 `handleReq` 里把当前会话放进 ctx，推流工具据此决定发不发 `RATC`。用 ctx 而不是包级变量，是因为推流是长调用、绑定在本会话的 ctx 上，多会话交错时天然不串。
 3. **帧格式**：新魔数 `RATC`，复用现有 `[4B 大端长度][body]` 外框与同一 chunked HTTP 流：
 
    ```
    偏移 0-3   "RATC"
    4         版本(1)
-   5         flags（bit0=可见，bit1=含形状）
+   5         flags（bit0=可见；bit1=含形状，v1 不允许置位，解码端见到即拒）
    6-7       保留
    8-11      display（u32，显示器序号，与画面帧的 Displays 口径一致）
    12-13     seq（u16，单调递增，前端丢弃非单调帧）
    14-17     x（i32，**该显示器本地物理像素**，原点=该屏左上角）
    18-21     y（i32）
-   22-23     热点 x（i16）
-   24-25     热点 y（i16）
-   26-27     形状宽
-   28-29     形状高
-   30...     形状 ARGB（预乘，仅 flags.bit1 置位时；30 起 4 字节对齐）
+   22-23     热点 x（i16，P2 用）
+   24-25     热点 y（i16，P2 用）
+   26-27     该显示器物理宽（u16）
+   28-29     该显示器物理高（u16）
    ```
+
+   v1 整帧恒 30 字节、**不带形状**。形状留给 v2：真要做时升版本号并重排帧头，不复用 v1 的保留字段（同一版本号两套格式 = 解码端必然错配）。v1 解码器遇到置了 bit1 的帧直接拒绝。
 
    后端**只在 help 通告了 `desk_cursor` 能力时**发送该帧；否则完全不发，旧客户端行为不变。
 
-   **两个必须遵守的约束**（均为评审指出）：
+   **三个必须遵守的约束**（均为评审指出）：
    - **坐标用显示器本地坐标，不用虚拟桌面坐标**。前端 canvas 只对应所选显示器（`assets.go:2511`，尺寸来自帧头的 `CanvasW/H`），用虚拟桌面坐标在副屏或原点非 0 时会整体偏移。帧里带 `display` 让前端把光标画到正确的 canvas 上。
-   - **光标帧不能参与多 lane 轮转**。`agent.go:576-589` 对 desktop 流做 lane 0/1 交替，两条 lane 到达顺序任意，旧光标帧可能晚于新帧到达，指针会回跳。做法：光标帧**固定走 lane 0**；或前端用 `seq` 丢弃非单调帧（两件都做最稳）。
-4. **GUI 重排层**：`desktop_stream_order.go` 已对非 `RATF` 包原样透传（`frameSeqOf` 返回 false → 放行），无需改。
+   - **坐标要按 画布/物理 比例换算**（复审阻断 B2）。`x` 是物理像素，画布却可能被缩放（`max_width` / 自动降档 / 窗口非全屏时都小于物理宽）。前端必须用 `x*画布宽/物理宽` 映射，否则窗口比屏幕小时指针恒被夹到右下角。物理宽高由光标帧自带（26-29 字节）——光标帧可能先于首个画面帧到达，那时前端还拿不到帧头的 `screen_width/height`。
+   - **光标帧不能参与多 lane 轮转**。`agent.go:576-589` 对 desktop 流做 lane 0/1 交替，两条 lane 到达顺序任意，旧光标帧可能晚于新帧到达，指针会回跳。做法：前端用 `seq` 丢弃非单调帧（u16 回绕/重开流按"远小=新纪元"收下）。
+4. **GUI 重排层**：`desktop_stream_order.go` 对 `RATC` **显式识别并原样透传**（`push` 首行 `isCursorFrame` 直接返回，不进入按 Seq 重排）。不能依赖旧的隐式路径（`frameSeqOf` 因长度/魔数不符对 30 字节 RATC 返回 false → 放行）——那是「解析失败兜底」，日后有人改动帧头长度或 `frameSeqOf` 判据，光标帧就会悄悄走进重排逻辑被打乱。光标帧与 `RATF` 是两套序号、互不依赖，透传无需等缺口、不受迟到/重复判定影响。
+
+   > 复审阻断 H1：旧实现虽因隐式兜底而事实上正确，但门是「意外打开」的。显式化后语义清晰、有测试锁定（`TestReorderPassesCursorThroughVerbatim`）。
 5. **前端**：`deskRunBinaryStream` 里在 `deskParseBinaryFrame` 之前先判魔数；`RATC` 走独立分支 → 校验 `display` 与当前 canvas 一致后存 `desk.cursor`；`drawImage` 之后按 `CanvasW/ScreenW`（物理像素）与 CSS 缩放映射，用 `ctx.drawImage`（形状）或 `ctx.fill`（无形状时画简单箭头）叠画。
-   - 光标帧**不走"最新覆盖"的 mailbox**，单独一个小队列（或标记为不可覆盖）：画面拥塞时整帧丢弃的策略不该把光标一起丢掉，否则指针会僵住。
+   - 光标帧**不走画面帧"最新覆盖"的 mailbox 槽**，而是单独的游标槽（`desktopLatestMailbox.putCursor`）：画面帧/心跳走 `put` 只覆盖画面槽，不会顶掉光标；光标槽自身"最新覆盖"（旧位置被新位置覆盖无害），也不会反过来顶掉待发画面帧（保 P 帧参考链）。
 6. **后端实现分期**：
    - **P1（Windows 坐标）**：读已到手的 `fi.ptrX/ptrY/ptrVisible`，纯光标移动时也要发一帧 `RATC`（否则光标不动画面就不动，前端光标就卡住）。成本最低，收益最大。
    - **P2（Windows 形状）**：补 `IDXGIOutputDuplication::GetFramePointerShape`（vtable 11，只在 `AcquireNextFrame` 后、`ReleaseFrame` 前有效，大小在 `shapeSize`），按形状哈希缓存、变化时再发。
@@ -366,15 +372,27 @@ defer func() {
 
 **注意**：光标帧不应参与 `seqGap` 统计（画面帧与光标帧 seq 独立）。
 
+### 实现结果（P1）
+
+- 能力位 `CapDeskCursor`（`proto/handshake.go`，**不进静态表**）、`Session.DeskCursor`、`proto.WithSession`/`SessionContext`（`proto/session_context.go`）。通告方：GUI 经 `helpSpawnEnv` 设环境变量 `REMOTE_FRONTEND_CAPS=desk_cursor` → `Config.FrontendCapabilities` → `HelpMode.frontendCaps` → `proto.NewHello(minProto, caps...)` → `ToolCapabilitiesWith`。share 在 `buildHelloAck` 读 `hello.Capabilities` 填 `DeskCursor`——**这是唯一有效的门控点**；help 侧 `sessionFromAck` 也填同名位，但 help 不跑 desktop_stream，本侧无人读取（只为两端字段语义对称、便于排障，已在代码注释写明）。
+- 帧编解码在 `tools/desktop_cursor.go`（纯函数，`EncodeDesktopCursorFrame` / `DecodeDesktopCursorFrame` / `IsDesktopCursorFrame`），v1 整帧 30 字节、不带形状，带物理宽高。
+- 采样：`desktop_dxgi_windows.go` 的 `noteCursor` 在 `AcquireNextFrame` 后（含 `lastPresent==0` 的纯光标移动分支）记录 `ptrX/ptrY/ptrVisible`；`dxgiCursorSample` 返回采样连同该显示器物理尺寸，供 `DesktopOps.Cursor` 读取。
+- 发送：`desktop_stream.go` 的 `maybeCursor` 在**静止分支与每个画面帧之后**各调一次，只在坐标/可见性/尺寸变化时投递；用 `mb.putCursor` 走独立游标槽，不被画面帧顶掉、也不顶掉画面帧。`cursorSeq` 在整次 `Run` 内单调递增，不每轮重置。
+- 前端：`deskIsCursorFrame` 分流 → `deskTakeCursor`（`seq` 单调，带 u16 回绕/新纪元处理；记下显示器物理尺寸 `cursorSw/Sh`）→ `deskDrawCursor`（物理坐标乘 `画布宽/物理宽` 换算，两条绘制路径之后叠画箭头，`visible=false` 或 `display` 与所选显示器不符时不画）。每轮流开始（`deskRunBinaryStream` 循环头）清空 `desk.curSeq/desk.cursor/desk.cursorSw/desk.cursorSh`——否则新流从小 seq 起算会被旧游标全当陈旧帧丢弃，指针冻结；`cursorSw/Sh` 也必须清，免得上一轮流来自不同分辨率显示器时，本轮光标帧未带物理尺寸（`cw==0`）会拿旧流的物理宽做换算（复审应修 S2）。
+
 ### 兼容性
 
 - 新 agent + 旧 help：旧 help 不通告能力 → agent 不发 → 完全不变（**关键安全点**）。
 - 新 help + 旧 agent：旧 agent 不发 → 前端 `desk.cursor` 为空 → 不画（canvas 保持 `cursor:default`，"指针不可见"现状不变，但也不恶化）。
+- **新 GUI + 旧 cli**（自升级只替换 cli、GUI 资源不随之更新，二者可各自更新）：页面能力必须经**环境变量** `REMOTE_FRONTEND_CAPS` 传递，不能用命令行旗标——`flag.ExitOnError` 遇到旧 cli 不认识的旗标会 `os.Exit(2)`，导致每次连接子进程即退出、连接功能整体不可用（比黑屏更严重，复审阻断 H2）。环境变量旧 cli 读不到就按空处理，行为与改造前一致。
 
 ### 验收
 
-- `internal/proto`：`desk_cursor` 能力串进金标准测试（§14）。
-- 前端：模拟器/单测覆盖 `RATC` 解析边界（长度、越界、坐标夹取）。
+- `internal/proto`：`toolCapabilities` 字面量断言**不含** `desk_cursor`，并覆盖 `ToolCapabilitiesWith` 显式追加后才出现（§14）。
+- `internal/client`：`buildHelloAck` 仅在 hello 通告 `desk_cursor` 时开 `Session.DeskCursor`；`HelpMode` 的 `frontendCaps` 经 `Config.FrontendCapabilities` 生效。
+- `internal/gui`：`helpSpawnEnv` 必设 `REMOTE_FRONTEND_CAPS=desk_cursor`（走环境变量，不经命令行旗标）；命令行参数里**不得**出现能力旗标（旧 cli 会 ExitOnError）；`NewMCPClientEnv` 把该变量落到子进程 `cmd.Env`，真子进程环境里可见（`TestFrontendCapsEnvReachesChild`）。
+- `internal/gui` 重排：`TestReorderPassesCursorThroughVerbatim` 锁定 `RATC` 帧无条件逐字节透传、不扰动画面帧重排（复审阻断 H1）。
+- 前端：模拟器/单测覆盖 `RATC` 解析边界（长度、越界），**坐标缩放**（物理坐标 > 画布宽时按比例缩进），**跨流 seq 复位**，后台标签页看门狗顺延。
 - 真机：Windows 远端只移动鼠标不动画面 → 本地指针跟随；拖动窗口时指针形状变化。
 - **坐标回归**：让被控端主屏不在原点（或抓第二块屏），确认指针位置不偏移。
 - **多 lane 回归**：开启双 lane 后快速移动鼠标，确认指针不回跳。
@@ -389,7 +407,7 @@ defer func() {
 
 - **`forceIDR` 是空参数**：`ffmpegVideoEncoder.Encode(rgba, _ bool)`（`video_encoder_ffmpeg.go:776`）直接丢弃。
 - 实际 IDR 来源只有两个：编码器启动/`Reconfigure` 重启、GOP 周期 `-g fps*2`（30fps → 2s）。
-- 前端一旦解码报错：`badCodecs.add(cName)` + `closeVdec()` + `onChange()` → **重开整条流**，且该 codec 本会话永久禁用（`badCodecs` 声明在 `assets.go:2425`，错误回调在 `2546`，`onChange` 定义在 `2427`）。
+- 前端一旦解码报错：`badCodecs.add(cName)` + `closeVdec()` + `onChange()` → **重开整条流**，且该 codec 本会话永久禁用（`badCodecs` 声明在 `deskRunBinaryStream` 开头，错误回调与 `onChange` 也在同一函数内）。
 - 列出 4 层改动才能做到真正的"请求 IDR"；且 ffmpeg 是**子进程**（`exec.Command`），stdin 被 rawvideo 占用，**没有运行时强制 IDR 的通道** —— 只能 `Reconfigure` 重启编码器（有 3.5–6s 首帧等待）或调小 GOP。
 
 ### 设计（拆成两步，先做便宜的那步）
@@ -398,11 +416,13 @@ defer func() {
 把"解码错误 → 换 codec + 重开整条流"改成：
 
 1. `closeVdec()`；
-2. 重建 VideoDecoder，`awaitingKey=true`，在收到 `DESK_FLAG_KEY` 帧之前丢弃所有 delta（现有逻辑已支持，`assets.go:2530-2531`）；
+2. 重建 VideoDecoder，在收到 `DESK_FLAG_KEY` 帧之前丢弃所有 delta（沿用 `vdecConfigured` 分支既有的"未配好只吃关键帧"逻辑）；
 3. 不重开流、不加入 `badCodecs`；
-4. 若 2×GOP（4s）内仍未等到关键帧，才回退到现有"重开整条流"。
+4. 退避后重建并喂进一个关键帧，另起 4s 看门狗：到点仍没出画才记一次失败（计数→退避→到阈值判废换 codec），**不是**"到点就重开整条流"。
 
-**必须加退避**（评审指出）：同一 codec 反复失败时不能每 4s 就重建一次解码器（会形成"重建→失败→重建"的循环，CPU 与画面都废掉）。做法：记录连续失败次数，按 1→2→4→8s 指数退避；连续失败 3 次即判定该 codec 在本流不可用，**这时才**加入 `badCodecs` 并走原有"换 codec / 降 JPEG"路径。成功解出关键帧即清零计数。
+**必须加退避**（评审指出）：同一 codec 反复失败时不能立刻反复重建解码器（会形成"重建→失败→重建"的循环，CPU 与画面都废掉）。做法：记录连续失败次数，按 1s→2s 退避；连续失败 3 次即判定该 codec 在本流不可用，**这时才**加入 `badCodecs` 并走原有"换 codec / 降 JPEG"路径。成功出画即清零计数。
+
+> 退避表最终取 1→2 两档而非最初的 1→2→4→8：GOP 是 2s，看门狗窗口 4s，第 3 次失败已经该换 codec，4s/8s 这两档永远走不到；砍掉后与"2s 内恢复"的验收口径一致。
 
 这一步把"一次解码抖动 = 黑屏数秒 + 本会话禁用 codec"降为"≤2s 内自愈"，同时不会因为持续坏流而死循环。
 
@@ -846,8 +866,8 @@ Step A 纯前端（随 GUI 发布，与 agent 无版本耦合）。Step B 新增
 
 | 目标 | 内容 | 主要改动点 | 验收 | 规模 |
 |---|---|---|---|---|
-| **G9** 解码自愈 | 解码错误 → 重建解码器等关键帧（不重开流、不禁用 codec）；1→2→4→8s 退避，连续 3 次才换 codec | `internal/gui/assets/assets.go` | 模拟解码错误：流不断、2s 内恢复、codec 未被禁用；持续坏流不死循环 | M |
-| **G10** Windows 光标坐标 | `CapDeskCursor` + `Session.DeskCursor` + ctx 传会话；`RATC` 帧（display/seq/显示器本地坐标）；固定 lane 0；前端叠画 | `proto/handshake.go`、`agent/agent.go`、`tools/desktop_stream.go`、`gui/assets.go` | 只移动鼠标不动画面指针跟随；副屏不偏移；双 lane 不回跳 | M |
+| **G9** 解码自愈 | 解码错误 → 重建解码器等关键帧（不重开流、不禁用 codec）；1s→2s 退避 + 4s 看门狗兜底静止画面，连续 3 次才换 codec | `internal/gui/assets/assets.go` | 模拟解码错误：流不断、2s 内恢复、codec 未被禁用；持续坏流不死循环 | M |
+| **G10** Windows 光标坐标 | `CapDeskCursor`（前端进程显式声明，非静态表）+ `Session.DeskCursor` + ctx 传会话；`RATC` 帧（display/seq/显示器本地坐标 + 物理宽高）；光标帧走独立游标槽（不被画面帧顶掉、也不顶掉画面帧）；前端按 `seq` 丢旧帧、按 画布/物理 比例换算后叠画 | `proto/handshake.go`、`proto/session.go`、`proto/session_context.go`、`client/client.go`、`client/help*.go`、`cmd/remote/main.go`、`gui/server.go`、`agent/agent.go`、`tools/desktop_stream.go`、`tools/desktop_cursor.go`、`tools/desktop_dxgi_windows.go`、`gui/assets.go` | 只移动鼠标不动画面指针跟随；副屏不偏移；窗口小于屏幕时指针不贴角；双 lane 不回跳；新 cli+旧页面不黑屏 | M |
 
 ### 三期：能力扩展
 

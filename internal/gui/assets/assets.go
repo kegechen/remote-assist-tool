@@ -2068,7 +2068,8 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // 画面：循环调用 screen_capture（请求-应答，串行，不堆积）；操控：鼠标/键盘事件排队，
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
 const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
-  sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:''};
+  sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:'',
+  cursor:null,curSeq:0,cursorSw:0,cursorSh:0};
 function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false);if(typeof deskKeysRender==='function')deskKeysRender()}
 $('#btnDesk').onclick=()=>openDesk();
 // 刷新/重连：有画面时保留最后一帧，只在胶囊提示「恢复中」；首帧到达后回到 live
@@ -2210,6 +2211,76 @@ function deskParseBinaryFrame(u8){
   const payload=u8.subarray(DESK_BIN_HDR);
   if(payload.byteLength>DESK_MAX_B64)return{bad:'对端返回的画面数据过大，已拒绝显示'};
   return{codec,flags,displays,canvas_w,canvas_h,x,y,w,h,screen_width,screen_height,proc_ms,reserved,seq,payload};
+}
+// 解码自愈的退避表与恢复看门狗窗口。DESK_DEC_RECOVER_MS 取 2×GOP：后端 -g fps*2（30fps→2s），
+// 重建解码器后最多要等一个新 GOP 才有下一个 IDR（静止画面下更是只能等看门狗兜底）。
+const DESK_DEC_BACKOFF=[1000,2000],DESK_DEC_RECOVER_MS=4000;
+// deskDecodeBackoff：连续失败次数 → 下次允许重建前的等待毫秒数；返回 -1 表示该 codec 判废，
+// 调用方应把它加入 badCodecs 并走"换 codec / 降 JPEG"的原有路径。纯函数，边界可单独验证。
+// 1→2s 两档、第 3 次放弃：再多档也与验收目标（2s 内恢复）不符，且第 3 次已该换 codec。
+function deskDecodeBackoff(fails){
+  if(!(fails>0))return 0;
+  if(fails>DESK_DEC_BACKOFF.length)return -1;
+  return DESK_DEC_BACKOFF[fails-1];
+}
+// 光标帧（RATC）。与画面帧共用 [4B 长度][body] 外框，但魔数不同、坐标是显示器本地
+// 物理像素。v1 只带坐标、可见位与显示器物理尺寸，不带形状。前端叠画在画面之上，指针才能跟着鼠标动。
+const DESK_CURSOR_LEN=30,DESK_CURSOR_VISIBLE=1;
+// deskIsCursorFrame 只判魔数：长度不够由 deskTakeCursor 里再挡。
+function deskIsCursorFrame(u8){return !!u8&&u8.byteLength>=4&&u8[0]===82&&u8[1]===65&&u8[2]===84&&u8[3]===67}
+// deskTakeCursor 解析并记下光标采样。坏帧只丢弃这一帧，绝不影响画面流。
+// seq 单调：双 lane 下旧光标帧可能晚到，非单调的直接丢，指针不会回跳。
+function deskTakeCursor(u8){
+  if(u8.byteLength<DESK_CURSOR_LEN)return;
+  if(u8[4]!==1)return;
+  const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
+  const disp=dv.getUint32(8,false),seq=dv.getUint16(12,false);
+  // 丢弃旧帧/重放帧，防止双 lane 乱序让指针回跳。seq 是 u16：既会在长时间会话里溢出回绕，
+  // 也会在每次重开流时被后端从 0 重新计数，因此"远小于游标"一律按新纪元收下，
+  // 只挡真正落后一点的旧帧（差值小于半圈）。
+  if(desk.curSeq&&seq<=desk.curSeq&&desk.curSeq-seq<0x8000)return;
+  desk.curSeq=seq;
+  desk.cursor={display:disp,visible:(u8[5]&DESK_CURSOR_VISIBLE)!==0,x:dv.getInt32(14,false),y:dv.getInt32(18,false)};
+  // 光标帧自带该显示器物理尺寸：可能先于首个画面帧到达，那时 desk.sw/sh 还是旧流的，
+  // 用它做坐标换算才不会被夹到画布边角。
+  const cw=dv.getUint16(26,false),ch=dv.getUint16(28,false);
+  if(cw)desk.cursorSw=cw;
+  if(ch)desk.cursorSh=ch;
+  deskDrawCursor();
+}
+// deskDrawCursor 把当前指针位置叠画到画面画布上。坐标是显示器本地物理像素；画布可能被
+// 缩放（max_width / 自动降档 / 窗口非全屏时都小于物理宽），所以必须先按 画布/物理 比例
+// 换算，否则窗口比屏幕小时指针恒被夹到右下角。
+function deskDrawCursor(){
+  const c=desk.cursor,sel=+($('#deskDisp')||{}).value||0;
+  // 不可见（系统隐藏了指针，比如全屏播放或指针在捕获窗口外）就不画；
+  // display 与当前所选显示器不一致也不画——坐标口径不同，硬画会错位。
+  // 从可见转不可见时，画面上可能残留上一帧的箭头：它会被下一次画面重绘整帧覆盖；
+  // 静止画面下指针隐藏本身很少见，残留短暂可接受，不做额外的清屏重取。
+  if(!c||!c.visible||c.display!==sel)return;
+  const cv=$('#deskCv');if(!cv||!cv.width||!cv.height)return;
+  const ctx=cv.getContext('2d');if(!ctx)return;
+  // 物理坐标 → 画布坐标。光标帧先到、画面帧后到时 desk.sw/sh 可能还是上一条流的旧值，
+  // 所以优先用光标帧自己携带、按显示器记下的物理尺寸（cursorSw/Sh）。缺省按无缩放处理。
+  const dw=desk.cursorSw>0?desk.cursorSw:desk.sw,dh=desk.cursorSh>0?desk.cursorSh:desk.sh;
+  const sx=dw>0?cv.width/dw:1,sy=dh>0?cv.height/dh:1;
+  const px=c.x*sx,py=c.y*sy;
+  // 简单箭头指针：不依赖远端形状（P1 不做形状），任何 codec 路径都能叠画。
+  const s=Math.max(12,Math.min(cv.width,cv.height)*0.024);
+  const x=Math.min(cv.width-s,Math.max(0,px)),y=Math.min(cv.height-s,Math.max(0,py));
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(x,y);
+  ctx.lineTo(x,y+s);
+  ctx.lineTo(x+s*0.28,y+s*0.72);
+  ctx.lineTo(x+s*0.52,y+s*0.94);
+  ctx.lineTo(x+s*0.68,y+s*0.86);
+  ctx.lineTo(x+s*0.44,y+s*0.64);
+  ctx.lineTo(x+s,y+s*0.64);
+  ctx.closePath();
+  ctx.fillStyle='#fff';ctx.fill();
+  ctx.lineWidth=Math.max(1,s*0.09);ctx.strokeStyle='#000';ctx.stroke();
+  ctx.restore();
 }
 // deskLevelNext：根据一个窗口的实测帧率算下一档推流画质。纯函数，边界可单独验证。
 // 降档分两级（极慢时一步到底）；升档一次一级，两者都要求连续两个窗口同向才动，
@@ -2425,6 +2496,36 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   const badCodecs=new Set();
   const closeVdec=()=>{if(vdec){try{vdec.close()}catch{}vdec=null;vdecConfigured=false;vdecCodec=0}};
   const onChange=()=>{restart=true;if(curCtl)curCtl.abort()};
+  // 解码自愈：单个解码器出错不再立刻重开整条流（旧行为：黑屏数秒 + 该 codec 本会话永久禁用）。
+  // 改为关掉解码器、等下一个关键帧重建，cfg 之前丢掉所有 delta（下面 vdecConfigured 分支本来就
+  // 要求关键帧）。连续失败按 deskDecodeBackoff 退避（1s→2s），第 3 次才回落到换 codec / 降 JPEG。
+  // 看门狗只在「退避后重建、已经喂进一个关键帧」时起：此时正常解码器必出一帧 output，
+  // DESK_DEC_RECOVER_MS 内还没出画才算「没恢复」，记一次失败。不能从失败那一刻就起——
+  // 画面静止时后端只发 36 字节心跳、本身就不产生新帧，提前起表会把「静止」误判成「解码器仍坏」，
+  // 用户在静止画面上偶发一次抖动就会被连记三次失败、把好 codec 判废。
+  let decFails=0,decReadyAt=0,decWatchTimer=0,decNeedWatch=false;
+  const clearDecWatch=()=>{if(decWatchTimer){clearTimeout(decWatchTimer);decWatchTimer=0}};
+  const armDecWatch=(cName)=>{
+    clearDecWatch();
+    decWatchTimer=setTimeout(()=>{
+      decWatchTimer=0;
+      if(my!==desk.loopId||ac.signal.aborted||restart)return;
+      // 后台标签页/最小化窗口：浏览器会节流定时器并推迟 WebCodecs 输出，到点没出画不代表
+      // 解码器坏了。跳过一次（不记失败），等回到前台后由下一个关键帧重建或下一次输出清零。
+      // 用严格比较：document.hidden 在浏览器里一定是 boolean，非浏览器/桩环境别被 truthy 值骗到。
+      if(document.hidden===true){armDecWatch(cName);return}
+      desDecFail(cName); // 喂了关键帧仍没出画：记一次失败（到阈值会走换 codec 路径）
+    },DESK_DEC_RECOVER_MS);
+  };
+  function desDecFail(cName){
+    closeVdec();
+    clearDecWatch();
+    decFails++;
+    const delay=deskDecodeBackoff(decFails);
+    if(delay<0){badCodecs.add(cName);onChange();return}
+    decReadyAt=performance.now()+delay;
+    decNeedWatch=true; // 退避后重建解码器并喂进关键帧时再起看门狗
+  }
   // 链路档位：0 好 / 1 慢 / 2 很慢。推流是服务端持续发包，慢链上不降质就会把上行
   // 打满——屏幕数据占满发送缓冲，键鼠回包被排在后面，表现就是「鼠标拖不动、打字没反应」。
   // 手动选了画质就不再自动调档；好档保持原有的 85，只在跑不满帧率时逐级降。
@@ -2455,6 +2556,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
       closeVdec();
       desk.lastSeq=0;desk.seqGot=0;desk.seqGap=0;
+      // 新流的 cursorSeq 从 0 重新计数。若不清游标，旧流已到几百/几千的 curSeq 会把
+      // 新流从小数开始的 seq 全部当"陈旧帧"丢掉，鼠标不动时指针会永久冻结在旧位置。
+      desk.curSeq=0;desk.cursor=null;desk.cursorSw=0;desk.cursorSh=0;
       // 新一次开流改用新档位，帧率窗口重新起算（重启本身不算一次「仍然差/仍然好」）
       // lastFrameAt 置 0：等新流真的画出第一帧才开始计帧率（否则重连的编码协商期会被算成「慢」）。
       statT0=performance.now();desk.drawnWin=0;upStreak=0;downStreak=0;lastFrameAt=0;
@@ -2504,6 +2608,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
             if(buf.byteLength<4+frameLen)break;
             const frameBytes=buf.subarray(4,4+frameLen);
             buf=buf.subarray(4+frameLen);
+            // 光标帧（RATC）与画面帧（RATF）共用外框但魔数不同：先分流，别让光标帧掉进
+            // deskParseBinaryFrame 被当成坏画面帧而终止整条流。
+            if(deskIsCursorFrame(frameBytes)){deskTakeCursor(frameBytes);continue}
             const f=deskParseBinaryFrame(frameBytes);
             if(f.bad)return{fallback:false,error:f.bad};
             deskFrameMeta(f);
@@ -2529,31 +2636,51 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 }
                 if(!vdecConfigured||vdecCodec!==f.codec){
                   if(!isKey)continue;
+                  if(performance.now()<decReadyAt)continue; // 退避窗口内先不重建，等时间到再看下一个关键帧
                   closeVdec();
                   try{
-                    vdec=new VideoDecoder({
+                    // 解码器实例比较：error 回调是异步的，触发时 vdec 可能已指向重建后的新实例，
+                    // 直接 closeVdec() 会误关新解码器。只处理"自己这个实例"的错误。
+                    const self=new VideoDecoder({
                       output:vf=>{
+                        // output 与 error 走同一个 codec task source：解码器 A 先解出一帧、
+                        // 紧接着报 error，error 回调已经重建出 B 之后，A 那个已入队的 output
+                        // 仍可能被调度执行。若这里不校验 vdec===self，就会把 B 的失败计数与
+                        // 看门狗一起清掉——导致连续失败永远累不到阈值（该换 codec 换不掉），
+                        // 或退避窗口被清零变成「重建→失败→立刻重建」。close() 撤不掉已入队的
+                        // output task，所以只能在这里挡住。
+                        if(vdec!==self){vf.close();return}
                         if(my===desk.loopId){
+                          // 成功出画即清零失败计数与看门狗：一次抖动已经自愈，不该再计入阈值。
+                          decFails=0;decReadyAt=0;decNeedWatch=false;clearDecWatch();
                           const cw=vf.displayWidth||f.canvas_w||cv.width,ch=vf.displayHeight||f.canvas_h||cv.height;
                           if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;deskLayout()}
                           ctx.drawImage(vf,0,0,cw,ch);
+                          deskDrawCursor(); // 叠画指针：视频帧输出是异步的，重画一次才不会把指针盖掉
                           desk.hasFrame=true;
                           desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
                           if($('#desk-view').dataset.s!=='live')deskState('live','已连接（'+curMode+'）');
                         }
                         vf.close();
                       },
-                      error:()=>{badCodecs.add(cName);closeVdec();onChange()}
+                      error:()=>{
+                        // 已被换代或已被别的失败路径关掉：这是过期的回调，不能重复计数。
+                        if(vdec!==self)return;
+                        desDecFail(cName);
+                      }
                     });
+                    vdec=self;
                     const hwDec=(isH265?desk.dec.h265:desk.dec.h264)==='hw';
                     vdec.configure({codec:isH265?(desk.h265Codec||'hev1.1.6.L93.B0'):'avc1.42E01F',optimizeForLatency:true,hardwareAcceleration:hwDec?'prefer-hardware':'no-preference'});
                     vdecConfigured=true;vdecCodec=f.codec;
-                  }catch{badCodecs.add(cName);closeVdec();onChange();break}
+                  }catch{desDecFail(cName);break}
                 }
                 if(vdec&&vdec.state==='configured'){
                   tsUs+=33333;
                   try{vdec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:tsUs,data:f.payload}))}
-                  catch{badCodecs.add(cName);closeVdec();onChange();break}
+                  catch{desDecFail(cName);break}
+                  // 退避后的重建：关键帧已喂进去，正常必出一帧 output；到时没出画才算没恢复。
+                  if(isKey&&decNeedWatch){decNeedWatch=false;armDecWatch(cName)}
                 }
               }else if(f.codec===DESK_CODEC_JPEG){
                 curMode='JPEG';
@@ -2565,6 +2692,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 if(f.flags&DESK_FLAG_DELTA){ctx.drawImage(bmp,f.x,f.y,f.w||bmp.width,f.h||bmp.height)}
                 else{ctx.drawImage(bmp,0,0,cw,ch)}
                 bmp.close();
+                deskDrawCursor(); // 画面重画后要补叠指针（增量帧会覆盖指针所在区域）
                 desk.hasFrame=true;
                 deskRecFeedJPEG(cv);
                 desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
@@ -2613,6 +2741,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
         if(curCtl===ctl)curCtl=null;
         try{const p=reader.cancel();if(p&&p.catch)p.catch(()=>{})}catch{}
       }
+      // 本轮流已结束：退避看门狗若还在跑，到点会 desDecFail 去 abort 下一轮刚建立的流。
+      // 解码失败计数随流一起清——新一轮会重新协商 codec，旧计数不该拖累它。
+      clearDecWatch();decFails=0;decReadyAt=0;decNeedWatch=false;
       if(!restart&&!ctl.signal.aborted){
         if(ac.signal.aborted||my!==desk.loopId||!connected||activeTab!=='desk')break;
         await new Promise(r=>setTimeout(r,500));
@@ -2620,6 +2751,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     }
     return{fallback:false,error:null};
   }finally{
+    clearDecWatch();
     closeVdec();
     document.removeEventListener('fullscreenchange',onFs);
     ctrls.forEach(el=>el.removeEventListener('change',onChange));

@@ -155,6 +155,12 @@ type dxgiDisplay struct {
 	moveBuf                   []dxgiMoveRect
 	retryAt                   time.Time
 	lastErr                   error
+	// 最近一次 AcquireNextFrame 交付的光标采样（显示器本地物理像素）。
+	// 纯光标移动（lastPresent==0）也会更新，所以"光标动了但画面没动"也能上报。
+	// rect 是显示器物理矩形，其宽高随采样一起带给前端做坐标换算（见 DesktopCursor.ScreenW/H）。
+	cursorX, cursorY int32
+	cursorVisible    bool
+	cursorKnown      bool
 }
 
 var (
@@ -542,6 +548,36 @@ func (d *dxgiDisplay) grabHint() (*image.RGBA, *image.RGBA, image.Rectangle, err
 
 const dxFirstFrameBudget = 200 * time.Millisecond
 
+// noteCursor 记录一次 DXGI 光标采样。ptrX/ptrY 是相对该 output（显示器）左上角的物理像素；
+// ptrVisible=0 表示系统正在隐藏光标（例如鼠标在隐藏区或捕获态）。
+func (d *dxgiDisplay) noteCursor(x, y, visible int32) {
+	// 负坐标（多显示器时指针在左/上方的屏外）按 0 夹取，前端再做一次夹取——这里不做有损
+	// 截断，只挡掉明显越界的值，避免被控端传一个荒谬坐标把前端画到画布外。
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	d.cursorX, d.cursorY = x, y
+	d.cursorVisible = visible != 0
+	d.cursorKnown = true
+}
+
+// dxgiCursorSample 返回该显示器最近一次光标采样，连同该显示器的物理尺寸（w,h）。
+// ok=false 表示还没拿到过任何采样（新连接首帧前），推流据此不发光标帧，避免前端把不存在
+// 的指针画在 (0,0)。w,h 供前端把物理坐标换算到缩放后的画布——光标帧可能先于首个画面帧
+// 到达，那时前端还拿不到帧头里的 screen_width/height。
+func dxgiCursorSample(display int) (x, y int32, visible bool, w, h int, ok bool) {
+	dxgiMu.Lock()
+	defer dxgiMu.Unlock()
+	d := dxgiDisplays[display]
+	if d == nil || !d.cursorKnown {
+		return 0, 0, false, 0, 0, false
+	}
+	return d.cursorX, d.cursorY, d.cursorVisible, d.rect.Dx(), d.rect.Dy(), true
+}
+
 // grabOnce 取一次；again=true 表示拿到的是无画面的光标更新且还没有缓存，应重试。
 func (d *dxgiDisplay) grabOnce(deadline time.Time) (img, prev *image.RGBA, dirty image.Rectangle, err error, again bool) {
 	sc := &dxScratch
@@ -561,6 +597,9 @@ func (d *dxgiDisplay) grabOnce(deadline time.Time) (img, prev *image.RGBA, dirty
 		return nil, nil, image.Rectangle{}, hrErr("AcquireNextFrame", hr), false
 	}
 	if sc.fi.lastPresent == 0 {
+		// 只有光标更新（画面本身没变）：先把这次光标采样记下来，供桌面推流发独立光标帧。
+		// 这是"指针跟随"能工作的关键——纯移动鼠标时画面不动，不会有画面帧来承载光标。
+		d.noteCursor(sc.fi.ptrX, sc.fi.ptrY, sc.fi.ptrVisible)
 		dxTrack(sc.out1).release()
 		d.dup.call(14)
 		if d.last != nil {
@@ -572,6 +611,9 @@ func (d *dxgiDisplay) grabOnce(deadline time.Time) (img, prev *image.RGBA, dirty
 		}
 		return nil, nil, image.Rectangle{}, nil, true
 	}
+	// 画面帧同样带着光标采样（ptrX/ptrY 相对该 output）。与画面内容一起更新，
+	// 前端就不会出现"画面已变、指针还停在旧位置"。
+	d.noteCursor(sc.fi.ptrX, sc.fi.ptrY, sc.fi.ptrVisible)
 	res := dxTrack(sc.out1)
 	frameHeld := true
 	defer func() {

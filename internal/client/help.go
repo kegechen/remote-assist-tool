@@ -28,6 +28,8 @@ type HelpMode struct {
 	listenAddr string
 	mcpStdio   bool
 	minProto   string // 可接受的最低工具协议版本，空串视作 proto.DefaultMinProto
+	// frontendCaps 是持有前端页面的进程声明的流能力位（并入 tool hello），见 Config.FrontendCapabilities。
+	frontendCaps []string
 
 	// nodes 非 nil 表示自动模式（UseNodeList）：按协助码首位找节点。defaultAddr 是没有能用的列表时连的地址。
 	nodes       *helpNodes
@@ -53,10 +55,11 @@ type HelpMode struct {
 func NewHelpMode(cfg *Config, code, listenAddr string) *HelpMode {
 	redactCode(normalizeCode(code)) // 错误信息里可能带回来（spec 6.8）
 	return &HelpMode{
-		client:     NewClient(cfg),
-		code:       normalizeCode(code),
-		listenAddr: listenAddr,
-		minProto:   cfg.MinProto,
+		client:       NewClient(cfg),
+		code:         normalizeCode(code),
+		listenAddr:   listenAddr,
+		minProto:     cfg.MinProto,
+		frontendCaps: cfg.FrontendCapabilities,
 	}
 }
 
@@ -64,10 +67,11 @@ func NewHelpMode(cfg *Config, code, listenAddr string) *HelpMode {
 func NewHelpModeMCP(cfg *Config, code string) *HelpMode {
 	redactCode(normalizeCode(code))
 	return &HelpMode{
-		client:   NewClient(cfg),
-		code:     normalizeCode(code),
-		mcpStdio: true,
-		minProto: cfg.MinProto,
+		client:       NewClient(cfg),
+		code:         normalizeCode(code),
+		mcpStdio:     true,
+		minProto:     cfg.MinProto,
+		frontendCaps: cfg.FrontendCapabilities,
 	}
 }
 
