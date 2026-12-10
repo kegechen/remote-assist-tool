@@ -2246,7 +2246,9 @@ function deskTakeCursor(u8){
   const cur={display:disp,visible:(u8[5]&DESK_CURSOR_VISIBLE)!==0,x:dv.getInt32(14,false),y:dv.getInt32(18,false)};
   // v2：解析形状段。任何不自洽（长宽为 0、长度不符、超上限）都丢弃形状只留坐标，
   // 绝不越界读；坏形状退化为画默认箭头。
-  if(ver===2&&(u8[5]&DESK_CURSOR_HAS_SHAPE)){
+  // v2 形状段在偏移 30 读 4 字节长度，帧长不足 34 时 DataView 会抛 RangeError 冒泡出去、
+  // 终止整条桌面流（黑屏）。对端不可信，长度不够就只丢这一帧形状、保留坐标。
+  if(ver===2&&(u8[5]&DESK_CURSOR_HAS_SHAPE)&&u8.byteLength>=DESK_CURSOR_V2_HDR){
     const sw=u8[6],sh=u8[7],slen=dv.getUint32(30,false);
     if(sw>0&&sh>0&&slen===sw*sh*4&&slen<=DESK_CURSOR_MAX_SHAPE&&DESK_CURSOR_V2_HDR+slen<=u8.byteLength){
       // 复制一份像素（而非 u8.buffer 的视图）：u8 是流缓冲的 subarray，其底层大 buffer

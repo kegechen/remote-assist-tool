@@ -274,6 +274,20 @@ need(lastImg.x === 99.5 && lastImg.y === 99.5, 'v2 形状应按 hotX/hotY 对齐
 need(lastImg.w === 1 && lastImg.h === 1, 'v2 形状应按缩放绘制，实际 ' + lastImg.w + 'x' + lastImg.h + '，期望 1x1');
 need(lastMove.x === beforeShape, 'v2 有形状时不应走默认箭头路径');
 
+// 回归：v2 帧长 30~33 字节（恰好够 v1 长度、不够 v2 头的 34）且带 HAS_SHAPE 标志时，
+// 绝不能因 DataView 越界抛异常而终止整条流。构造一个这样的短帧，喂进去后流必须继续
+// 出货（后续正常光标帧仍被处理），且光标坐标不受影响（坏帧只丢这一帧）。
+{
+  const shortV2 = cursorFrameV2(0, 20, 300, 300, true, 1280, 720, 2, 2, 1, 1).slice(0, 32);
+  desk.curSeq = 0;
+  s0.push(shortV2);
+  await sleep(30);
+  // 短帧不应把整条流终止：再推一帧正常光标，仍应被解析。
+  s0.push(cursorFrame(0, 21, 111, 222, true, 1280, 720));
+  await sleep(30);
+  need(desk.cursor && desk.cursor.x === 111 && desk.cursor.y === 222, 'v2 短帧后流应继续，后续光标帧应被处理，实际 ' + JSON.stringify(desk.cursor));
+}
+
 desk.loopId++;
 say('cursor=' + JSON.stringify(desk.cursor) + ' draws=' + draws.n);
 if (fail) process.exit(1);

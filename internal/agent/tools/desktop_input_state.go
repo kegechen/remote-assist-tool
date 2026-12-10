@@ -127,7 +127,9 @@ func canonicalModifier(lower string) string {
 	case "meta", "metaleft", "metaright", "command", "commandright", "os", "super":
 		return "Meta"
 	case "altgraph":
-		return "AltGraph"
+		// 各平台键表都不认 "AltGraph"（Windows namedKeys、macOS macKeyCodes、X11
+		// x11NamedKeys 均无此名），按下后收尾永远抬不起来。归一到 Alt，正常抬键。
+		return "Alt"
 	}
 	return lower
 }

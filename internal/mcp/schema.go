@@ -33,6 +33,29 @@ type Annotations struct {
 
 func boolPtr(b bool) *bool { return &b }
 
+// cloneAnnotations 深拷贝一份注解，含各 *bool 字段指向的值。这样调用方拿到的
+// Schema 与全局 toolAnnotations 表完全解耦：直接改字段（如 *a.ReadOnlyHint=false）
+// 也不会污染后续请求。指针字段 nil 时保持 nil。
+func cloneAnnotations(a *Annotations) *Annotations {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	c.ReadOnlyHint = cloneBool(a.ReadOnlyHint)
+	c.DestructiveHint = cloneBool(a.DestructiveHint)
+	c.IdempotentHint = cloneBool(a.IdempotentHint)
+	c.OpenWorldHint = cloneBool(a.OpenWorldHint)
+	return &c
+}
+
+func cloneBool(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 // toolAnnotations 按工具声明的注解。只写与 MCP 规范缺省值不同的位：
 // 规范默认 destructiveHint=true、readOnlyHint=false，也就是说"什么都不写"等价于
 // "有副作用、非只读"。因此：
@@ -127,7 +150,7 @@ func receiptNote(name string) string {
 func AllSchemas() []Schema {
 	out := baseSchemas()
 	for i := range out {
-		out[i].Annotations = toolAnnotations[out[i].Name]
+		out[i].Annotations = cloneAnnotations(toolAnnotations[out[i].Name])
 		out[i].Description += receiptNote(out[i].Name)
 	}
 	return out

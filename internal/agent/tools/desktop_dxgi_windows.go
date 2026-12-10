@@ -50,9 +50,11 @@ const (
 	dxAcquireTimeoutMs = 20 // 无变化时最多等这么久再返回缓存帧
 
 	// GetFramePointerShape 返回的形状类型
-	dxShapeMonochrome  = 1
-	dxShapeColor       = 2
-	dxShapeMaskedColor = 3
+	dxShapeMonochrome = 1
+	dxShapeColor      = 2
+	// DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR 在 SDK 头文件里是 0x4，与 MONOCHROME(1)/
+	// COLOR(2) 并不连号；写成 3 会让真实掩码彩色光标落入 default 被丢弃、退化为默认箭头。
+	dxShapeMaskedColor = 4
 )
 
 // 可调参数（测试可改）。
@@ -330,6 +332,12 @@ func (d *dxgiDisplay) close() {
 	d.device.release()
 	d.staging, d.dup, d.ctx, d.device = comObj{}, comObj{}, comObj{}, comObj{}
 	d.dirtyBuf, d.moveBuf = nil, nil
+	// 光标/形状状态也必须复位：分辨率或布局变化触发的 close→重建之间，若沿用旧 rect
+	// 的尺寸和旧坐标发帧，前端会按错误比例叠画光标。
+	d.rect = image.Rectangle{}
+	d.cursorKnown = false
+	d.shapePix = nil
+	d.shapeHash = 0
 }
 
 // dxgiReleaseAll 释放所有显示器的 COM 对象与缓存帧（空闲回收调用）。
@@ -632,10 +640,19 @@ func dxgiCursorShape(display int) (CursorShapeInfo, bool) {
 // 形状过大（>desktopCursorMaxShapeBytes）或类型未知时清空缓存（推流退回无形状），
 // 绝不因为形状异常影响坐标上报。
 func (d *dxgiDisplay) noteShape(shapeSize uint32) {
-	if shapeSize == 0 || shapeSize > desktopCursorMaxShapeBytes {
+	if shapeSize == 0 {
+		// 0 表示形状未变化：保留上一份缓存，等解码端继续复用。
 		return
 	}
-	// 形状缓冲复用：容量够就不重新分配。留 16 字节余量给可能的元数据对齐。
+	if shapeSize > desktopCursorMaxShapeBytes {
+		// 形状过大（如 256×256 彩色 > 64KiB）：清空缓存让前端退回默认箭头，
+		// 不能保留旧形状——否则光标切到超大形状后会一直显示上一个形状。
+		d.shapeHash = 0
+		d.shapePix = nil
+		return
+	}
+	// 形状缓冲复用：容量够就复用。make([]byte, shapeSize) 保证 len==cap==shapeSize，
+	// 下面的 slice 与 &buf[0] 都在缓冲内，不会越界。
 	if uint32(cap(d.shapeRaw)) < shapeSize {
 		d.shapeRaw = make([]byte, shapeSize)
 	}

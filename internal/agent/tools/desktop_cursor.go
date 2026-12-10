@@ -150,8 +150,8 @@ func EncodeDesktopCursorFrame(c DesktopCursor) []byte {
 //	28-29  显示器物理高（u16）
 //	30-33  shapeLen（u32，其后紧跟 shapeLen 字节 RGBA 位图，行优先、无行内填充）
 //
-// 形状宽/高 >255 会被夹到 255——正常光标远小于此，无需 16 位。形状过大（shapeLen 超上限
-// 或长宽与 shapeLen 不自洽）时退回 v1 帧，保证坐标这一核心能力始终可用。
+// 形状宽/高须 <=255（正常光标远小于此，无需 16 位）。任一条件不满足（宽高 >255、shapeLen
+// 超上限、长宽与 shapeLen 不自洽、像素为空）都整帧退回 v1，保证坐标这一核心能力始终可用。
 func EncodeDesktopCursorFrameV2(c DesktopCursor) []byte {
 	shapeOK := c.Shape != nil && c.ShapeW > 0 && c.ShapeH > 0 &&
 		len(c.Shape) == c.ShapeW*c.ShapeH*4 && len(c.Shape) <= desktopCursorMaxShapeBytes &&

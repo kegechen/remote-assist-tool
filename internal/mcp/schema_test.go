@@ -93,6 +93,28 @@ func TestAnnotationHints(t *testing.T) {
 	}
 }
 
+// TestAnnotationsDeepCopied 确认 AllSchemas 返回的是注解的独立副本：改动其中一份
+// 的字段（含 *bool 指向的值）不影响下一次调用，避免调用方无意间污染全局注解表。
+func TestAnnotationsDeepCopied(t *testing.T) {
+	mutate := func() {
+		for _, s := range AllSchemas() {
+			if s.Annotations == nil {
+				continue
+			}
+			if s.Annotations.ReadOnlyHint != nil {
+				*s.Annotations.ReadOnlyHint = !*s.Annotations.ReadOnlyHint
+			}
+			s.Annotations.Title = "MUTATED"
+		}
+	}
+	mutate()
+	for _, s := range AllSchemas() {
+		if s.Annotations != nil && s.Annotations.Title == "MUTATED" {
+			t.Errorf("%s 的注解被上一次调用污染了（Title=MUTATED）", s.Name)
+		}
+	}
+}
+
 // TestReceiptNoteAttached 确认回执语义确实拼进了描述（而不是只存在于注释里）。
 func TestReceiptNoteAttached(t *testing.T) {
 	want := map[string]string{

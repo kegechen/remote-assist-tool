@@ -142,6 +142,31 @@ func TestDecodePointerShapeColor(t *testing.T) {
 	}
 }
 
+// 掩码彩色光标（MASKED_COLOR）：类型常量在 SDK 头文件里是 0x4（与 MONOCHROME/COLOR 不连号）。
+// 用真实值构造，验证它走 32bpp 分支且 alpha=0 的像素按异或做反色，而不是落入 default 被丢弃。
+func TestDecodePointerShapeMaskedColor(t *testing.T) {
+	if dxShapeMaskedColor != 4 {
+		t.Fatalf("dxShapeMaskedColor=%d，DXGI 头文件规定 MASKED_COLOR=0x4", dxShapeMaskedColor)
+	}
+	// 2x1：像素0 A=255（不反色，R=10,G=20,B=30）；像素1 A=0（异或反色）。
+	buf := make([]byte, 2*1*4)
+	buf[0], buf[1], buf[2], buf[3] = 30, 20, 10, 0xff
+	buf[4], buf[5], buf[6], buf[7] = 0x00, 0x00, 0xFF, 0x00 // BGRA=(0,0,255,0) → 反色前 R=255
+	info := dxPointerShapeInfo{shapeType: 4, width: 2, height: 1, pitch: 8}
+	pix, w, h, ok := decodePointerShape(info, buf, uint32(len(buf)))
+	if !ok || w != 2 || h != 1 || len(pix) != 8 {
+		t.Fatalf("掩码彩色解码失败: ok=%v w=%d h=%d len=%d", ok, w, h, len(pix))
+	}
+	// 像素0 不反色：R=10,G=20,B=30,A=255。
+	if pix[0] != 10 || pix[1] != 20 || pix[2] != 30 || pix[3] != 0xff {
+		t.Fatalf("像素0 应保持原色 [10 20 30 255]，实际 %v", pix[0:4])
+	}
+	// 像素1 alpha=0 异或反色：R=255→0, G=0→255, B=0→255。
+	if pix[4] != 0 || pix[5] != 255 || pix[6] != 255 || pix[7] != 0xff {
+		t.Fatalf("像素1 应反色为 [0 255 255 255]，实际 %v", pix[4:8])
+	}
+}
+
 // 单色光标：MS 文档规定缓冲区是 AND 掩码在前、XOR 掩码在后，各 Height/2 行，
 // 结构体 Height 是总高（2× 单张）。这里 width=8、总 Height=2（实际 1 行），Pitch=4。
 func TestDecodePointerShapeMono(t *testing.T) {

@@ -1178,14 +1178,16 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 	//     恰恰是本项要治的场景。没接入过（纯 SSH 轮次）时 busyMarked 为 false：那是真
 	//     没注入过，别去和别人的注入抢锁。等锁上限 5 秒，拿不到就放弃——不能为了抬键
 	//     把收尾拖住、逼主循环延迟重连。
-	//  2) 再决定 P2P 去留。先用只读的 p2pResumableNow 求值（holdP2PForResume 有置位
-	//     副作用，不能当查询用）；它内部还会持锁复核一次，判据与这里一致。
+	//  2) 再决定 P2P 去留。交给 holdP2PForResume：它内部先做只读判据、再持锁复核一次，
+	//     返回 true 才算真正保留成功。不能拿只读判据单独当结论——判据与加锁之间隧道可能断。
 	defer func() {
 		if busyMarked {
 			tools.ReleaseAllInputs()
 		}
-		if s.p2pResumableNow(err) {
-			s.holdP2PForResume(err)
+		// 以 holdP2PForResume 的返回值为准：它在加锁后会再复核一次，若判据与加锁之间隧道
+		// 刚好断掉，会返回 false。此时不能起看门狗、更不能跳过 endP2PSession，否则 P2P
+		// manager/tunnel 要拖到下一轮 beginP2PSession 才回收。
+		if s.holdP2PForResume(err) {
 			// 保留期内隧道还通着，不会有下一轮收尾来兜底。协助端若已崩溃，
 			// 这个看门狗负责把仍按住的键抬起来（见 startResumeInputWatchdog）。
 			s.startResumeInputWatchdog()
