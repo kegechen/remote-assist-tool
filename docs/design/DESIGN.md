@@ -77,6 +77,9 @@ remote-assist-tool/
 
 ### 3.1 消息类型
 
+线上取值以 `internal/proto/message.go` 的 `Msg*` 常量为准（`internal/proto/wire_golden_test.go`
+逐条钉死了字符串，改名会让测试变红）。下表是各类型的用途与流向。
+
 | 类型 | 方向 | 说明 |
 |------|------|------|
 | RegisterRequest | Share → Relay | 被协助端注册 |
@@ -85,10 +88,22 @@ remote-assist-tool/
 | JoinResponse | Relay → Help | 加入结果 |
 | TunnelData | Bidirectional | 隧道数据透传 |
 | Heartbeat | Bidirectional | 心跳保活 |
+| Error | Relay → Client | 错误/终止通知（`proto.ErrorMessage`，若干 `ErrCode*` 有跨端语义） |
+| SessionReady | Relay → Help | 配对完成，可开始工具通道握手 |
 | PeerAddrAdvertise | Client → Relay | 通告 P2P 地址 |
 | PeerAddrReady | Relay → Client | 对等端地址就绪 |
 | P2PTestPacket | Bidirectional | P2P 打洞测试包（含协助码派生的 HMAC，见 `internal/proto/punch.go`）|
 | P2PConnected | Client → Relay | 报告 P2P 连接建立 |
+| ToolHello | Bidirectional | 工具通道版本与能力协商（`proto.Hello`） |
+| ToolHelloAck | Bidirectional | 协商结果（`proto.HelloAck`，`Accept` 决定是否继续） |
+| ToolReq | Help → Share | 工具调用请求（`proto.ToolReq`，args 为 AEAD 密文） |
+| ToolResp | Share → Help | 工具调用应答（`proto.ToolResp`） |
+| ToolStream | Share → Help | 流式输出帧（`proto.StreamChunk`，可带 lane） |
+| ToolCancel | Help → Share | 取消在途调用 |
+| P2PResumeAck | Share → Help | 续会话确认，**只能走 P2P 隧道**，绝不能发给 relay（未知类型会让旧 relay 断连） |
+
+新增消息类型前必须确认：relay 对不认识的消息类型会**直接断开连接**（`handleMessage` 的
+default 分支），因此任何需要经 relay 传递的新类型都必须先发布支持它的 relay。
 
 ### 3.1.1 工具通道协议版本
 
