@@ -6,7 +6,9 @@
 
 运行 `scripts\build.bat`（Windows）或 `scripts/build.sh`（Linux/macOS），产物位于 `bin/`：
 
-- `remote-assist-relay-<os>-<arch>`：relay 服务端；
+- `remote-assist-relay-<os>-<arch>`：relay 服务端。正式发布时由独立仓库
+  [kegechen/remote-assist-relay](https://github.com/kegechen/remote-assist-relay) 构建，
+  从它的 Release 下载；下面的本地构建脚本产出的是同一种产物，供自测用；
 - `remote-assist-cli-<os>-<arch>`：share/help 客户端；
 - Windows 文件名带 `.exe` 后缀。
 

@@ -4,6 +4,9 @@ English | [简体中文](README.zh-CN.md)
 
 ![demo](docs/images/demo.gif)
 
+> Relay server binaries live in a separate repository:
+> [kegechen/remote-assist-relay](https://github.com/kegechen/remote-assist-relay) — download the relay from there.
+
 A command-line remote assistance tool: it sets up a secure tunnel through a relay server (or LAN direct connection / NAT-traversing P2P). It supports classic SSH remote assistance, and also lets a local **AI agent debug a remote machine directly through an MCP tool channel** — Claude Code, Codex, Doubao, or any other agent that supports MCP.
 
 ## Features
@@ -264,8 +267,10 @@ It works out of the box, but self-hosting is recommended in two cases:
 - **Cannot connect or it is slow**: access to overseas servers is unstable from some networks;
 - **You want to control the trust boundary yourself**: the relay can derive the session key of the tool channel (see [Security Features](#security-features)), so sensitive environments should use only their own relay.
 
-Self-hosting is simple: download the `remote-assist-relay-<os>-<arch>` for your platform from the [GitHub Release](https://github.com/kegechen/remote-assist-tool/releases/latest)
-(amd64 and arm64 for Windows / Linux / macOS are available), run it on a machine reachable from both ends,
+Self-hosting is simple: download the `remote-assist-relay-<os>-<arch>` for your platform from the
+[relay repository's releases](https://github.com/kegechen/remote-assist-relay/releases/latest)
+(amd64 and arm64 for Windows / Linux / macOS are available; relay binaries now ship from
+[kegechen/remote-assist-relay](https://github.com/kegechen/remote-assist-relay)), run it on a machine reachable from both ends,
 and open TCP 8443; on both ends use `--server <host>:8443`, or set the environment variable `REMOTE_RELAY_SERVER=<host>:8443` to point to it.
 When both ends are on the same LAN, it is easier to just use `remote share --standalone`, which needs no separate relay.
 To join the official node list so that automatic mode can select your relay, follow the [deployment guide](docs/DEPLOYMENT.md#节点模式加入节点列表) (Chinese).
