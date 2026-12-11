@@ -57,7 +57,6 @@ jobs:
           ldflags="-X github.com/remote-assist/tool/internal/version.Version=$RELEASE_TAG"
           suf="${GOOS}-${GOARCH}${ext}"
           go build -ldflags "$ldflags" -o "dist/remote-assist-cli-${suf}" ./cmd/remote
-          go build -ldflags "$ldflags" -o "dist/remote-assist-relay-${suf}" ./cmd/relay
           go build -ldflags "$ldflags" -o "dist/remote-assist-webui-${suf}" ./cmd/gui
         shell: bash
 
@@ -137,9 +136,21 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           mkdir -p dist
-          # 只取二进制产物；不带上 SHA256SUMS 自己（重跑时它已经在 release 上了）
-          gh release download "$RELEASE_TAG" --dir dist --pattern 'remote-assist-*'
+          # 只取本仓编的 cli 与 webui；relay 已迁到 kegechen/remote-assist-relay，不在本仓
+          # release 里。glob 用 remote-assist-* 也只命中这两类，不含 SHA256SUMS 自身。
+          gh release download "$RELEASE_TAG" --dir dist --pattern 'remote-assist-cli-*' --pattern 'remote-assist-webui-*'
           cd dist
+          # 白名单式下载：新增产物若不以 cli/webui 开头，gh 匹配 0 个也不报错、会静默漏进
+          # 清单。正式发版时用数量断言兜住——12 个矩阵产物 + 1 个 legacy cli = 13。改了
+          # 产物清单就要同步改 --pattern 和这里的数字。workflow_dispatch 补发时 release
+          # 内容不受本 workflow 控制，跳过断言。
+          if [ "${GITHUB_EVENT_NAME:-}" = "release" ]; then
+            n=$(find . -maxdepth 1 -name 'remote-assist-*' -type f | wc -l)
+            if [ "$n" -ne 13 ]; then
+              echo "预期 13 个产物，实际 $n 个；检查 --pattern 是否与产物命名一致" >&2
+              exit 1
+            fi
+          fi
           # sha256sum 的输出格式是 "<hash>  <文件名>"，install.sh 按这个格式解析
           sha256sum remote-assist-* > SHA256SUMS
           cat SHA256SUMS
@@ -151,8 +162,7 @@ jobs:
   # sha 优先，防止 tag 在派发与检出之间被移动。
   #
   # 本 job 必须放在矩阵之外、只跑一次；放在 build 矩阵腿里会派发 6 次，互相覆盖 release。
-  # 目前本仓仍在编 relay 作为过渡（产物同时出现在两个 release 里），等空仓首次构建验证通过
-  # 再把上面 build 矩阵里的 `./cmd/relay` 那行删掉。
+  # 本仓 release 只含 cli 与 webui，不再编 relay；relay 产物只在 relay 仓的 release 里。
   #
   # RELAY_DISPATCH_TOKEN 需要能对 kegechen/remote-assist-relay 写 contents。用 GITHUB_TOKEN
   # 不行：它只对自己的仓库有权限，跨仓 dispatch 会被拒。
@@ -170,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${RELAY_DISPATCH_TOKEN:-}" ]; then
-            echo "未配置 RELAY_DISPATCH_TOKEN，跳过 relay 派发（relay 产物仍由本仓构建）"
+            echo "未配置 RELAY_DISPATCH_TOKEN，跳过 relay 派发（本仓已不构建 relay，relay 产物将缺失）"
             exit 0
           fi
           # --input - 从 stdin 收 JSON：tag 里的引号不会破坏命令行。
