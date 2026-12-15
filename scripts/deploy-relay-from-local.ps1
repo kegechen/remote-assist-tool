@@ -54,6 +54,7 @@ param(
     [switch]$SkipTailscale,
     [switch]$SkipDashboard,
     [string]$TsHostname,
+    [switch]$Upgrade,
     [switch]$DryRun,
     [switch]$KeepWorkDir
 )
@@ -70,7 +71,21 @@ if ($PSVersionTable.PSVersion.Major -lt 7 -and -not $env:RAT_DEPLOY_REEXEC) {
         try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
         try { & chcp.com 65001 | Out-Null } catch { }
         $env:RAT_DEPLOY_REEXEC = '1'
-        & $pwsh.Source -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @PSBoundParameters
+        # 不能直接把 @PSBoundParameters 传给外部 exe：PS 5.1 会把 [string[]]（如 -AdvertiseStun）
+        # 拆成 '-AdvertiseStun:a' 'b'，让后一项变成位置参数导致绑定失败。手动构造参数数组透传。
+        $forwardArgs = @()
+        foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+            $k = $kv.Key
+            $v = $kv.Value
+            if ($v -is [System.Management.Automation.SwitchParameter]) {
+                if ($v.IsPresent) { $forwardArgs += "-$k" }
+            } elseif ($v -is [System.Array]) {
+                $forwardArgs += @("-$k", ($v -join ','))
+            } else {
+                $forwardArgs += @("-$k", "$v")
+            }
+        }
+        & $pwsh.Source -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @forwardArgs
         exit $LASTEXITCODE
     }
     # 没有 pwsh：至少让本进程的输出按 UTF-8 写。
@@ -101,66 +116,119 @@ function Run-Checked($exe, $exeArgs, $what) {
     if ($LASTEXITCODE -ne 0) { Die "$what 失败（退出码 $LASTEXITCODE）" }
 }
 
-# ssh.exe 往 stderr 写字时，PowerShell 5.1 在 StrictMode 下会把它当终止错误；探测时临时放宽。
-function Probe-SSH($target) {
+# PS 5.1 在 $ErrorActionPreference='Stop' 下，外部命令配合 2>$null/2>&1 只要写 stderr 就会抛
+# NativeCommandError 中止脚本。统一通过此 helper 临时放宽并按 $LASTEXITCODE 返回状态与 stdout。
+function Invoke-NativeQuiet($exe, $exeArgs) {
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & ssh @sshArgs $target 'echo ssh-ok' 2>&1 | Out-Null
+        $out = & $exe @exeArgs 2>$null
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $old
     }
-    if ($code -ne 0) { Die "连不上 $target（需要先配好免密登录，端口 $Port）" }
+    return @{ Code = $code; Output = $out }
+}
+
+# 校验关键参数：禁空白、引号及前导 '-'（防止 PS 5.1 向 ssh.exe 传参时双引号破坏引号边界或被当成 ssh 选项）。
+function Assert-SafeToken($name, $val) {
+    if (-not $val) { return }
+    if ($val -match '[\s"''`]' -or $val.StartsWith('-')) {
+        Die "$name 不能包含空白/引号或以 '-' 开头：$val"
+    }
 }
 
 # ---------- 交互补全 ----------
 if (-not $TargetHost) { $TargetHost = Ask '服务器 IP 或域名' }
 if (-not $TargetHost) { Die '需要服务器 IP 或域名' }
-if (-not $RelayHost) { $RelayHost = $TargetHost }
+$sshHost = $TargetHost.Trim('[', ']')
+$scpHost = if ($sshHost -match ':') { "[$sshHost]" } else { $sshHost }
+if (-not $RelayHost) { $RelayHost = $scpHost }
 if (-not $NodeName) {
     $defaultName = ($TargetHost -replace '\.', '-') -replace '[^A-Za-z0-9-]', '-'
     $NodeName = Ask '节点名（会向用户公开展示）' $defaultName
 }
+Assert-SafeToken 'User' $User
+Assert-SafeToken 'TargetHost' $TargetHost
+Assert-SafeToken 'RelayHost' $RelayHost
+Assert-SafeToken 'NodeName' $NodeName
+Assert-SafeToken 'Operator' $Operator
+Assert-SafeToken 'Region' $Region
+Assert-SafeToken 'TsHostname' $TsHostname
 
-$sshTarget = "$User@$TargetHost"
+$sshTarget = "$User@$sshHost"
+$scpTarget = "$User@$scpHost"
 $sshArgs = @('-p', "$Port", '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new')
 
-Info "检查免密 SSH：$sshTarget"
-Probe-SSH $sshTarget
+# ---------- DryRun 提前返回（不下载、不上传、不索取明文 Tailscale auth key） ----------
+if ($DryRun) {
+    Info "dry-run：目标 $sshTarget（端口 $Port），节点名 $NodeName，对外地址 $RelayHost"
+    Info "relay 版本：$RelayVersion（仓库 $RelayRepo），看板：$(if ($SkipDashboard) { '跳过' } else { "$DashboardVersion（$DashboardRepo）" })"
+    Info "选项：WithQuic=$WithQuic WithStun=$WithStun SkipTailscale=$SkipTailscale Upgrade=$Upgrade AdvertiseStun=$($AdvertiseStun -join ',')"
+    Info 'dry-run 模式不下载、不上传文件、不修改远端服务器。'
+    exit 0
+}
+
+Info "检查免密 SSH 并探测远端架构：$sshTarget"
+$probe = Invoke-NativeQuiet 'ssh' ($sshArgs + @('--', $sshTarget, 'uname -m'))
+if ($probe.Code -ne 0) { Die "连不上 $sshTarget（需要先配好免密登录，端口 $Port）" }
+$remoteMachine = ("$($probe.Output)").Trim()
+$remoteArch = switch ($remoteMachine) {
+    'x86_64'  { 'amd64' }
+    'amd64'   { 'amd64' }
+    'aarch64' { 'arm64' }
+    'arm64'   { 'arm64' }
+    default   { Die "不支持的远端 CPU 架构：$remoteMachine（仅支持 x86_64/aarch64）" }
+}
+Info "远端架构：$remoteMachine -> linux-$remoteArch"
 
 # ---------- 下载通道 ----------
-# 优先级：-Proxy 显式 > 本机 127.0.0.1:20808 > Windows 系统代理 > 直连。
+# 优先级：-Proxy 显式 > Windows 系统代理 / gh proxy-url.txt > 本机 127.0.0.1:20808 > 直连。
 # gh 走 HTTPS_PROXY/HTTP_PROXY（环境变量优先级高于 gh 自己的配置），curl 显式 -x。
+function Parse-WinInetProxy([string]$raw) {
+    if (-not $raw) { return '' }
+    $raw = $raw.Trim()
+    if (-not $raw) { return '' }
+    if ($raw -match '=') {
+        # 分协议格式：http=127.0.0.1:7890;https=127.0.0.1:7890
+        $picked = ''
+        foreach ($part in ($raw -split ';')) {
+            if ($part -match '^\s*https=(.+)$') { $picked = $Matches[1].Trim(); break }
+            if (-not $picked -and $part -match '^\s*http=(.+)$') { $picked = $Matches[1].Trim() }
+        }
+        $raw = $picked
+    }
+    if (-not $raw) { return '' }
+    if ($raw -notmatch '^[a-zA-Z]+://') { $raw = "http://$raw" }
+    return $raw
+}
+
 $proxyUrlFile = Join-Path $env:USERPROFILE 'AppData\Local\gh\proxy-url.txt'
 if ($NoProxy) {
     $Proxy = ''
     Info '下载通道：按 -NoProxy 直连'
 } elseif (-not $Proxy) {
-    if (Test-NetConnection -ComputerName 127.0.0.1 -Port 20808 -InformationLevel Quiet -WarningAction SilentlyContinue) {
+    $sysProxy = ''
+    if (Test-Path -LiteralPath $proxyUrlFile) {
+        $rawFile = Get-Content -LiteralPath $proxyUrlFile -Raw -ErrorAction SilentlyContinue
+        if ($rawFile) { $sysProxy = "$rawFile".Trim() }
+    }
+    if (-not $sysProxy) {
+        try {
+            $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
+            if ($reg.ProxyEnable -eq 1 -and $reg.ProxyServer) {
+                $sysProxy = Parse-WinInetProxy ([string]$reg.ProxyServer)
+            }
+        } catch { }
+    }
+    if ($sysProxy) {
+        $Proxy = $sysProxy
+        Info "下载通道：系统代理 $Proxy"
+    } elseif (Test-NetConnection -ComputerName 127.0.0.1 -Port 20808 -InformationLevel Quiet -WarningAction SilentlyContinue) {
         $Proxy = 'http://127.0.0.1:20808'
         Info '下载通道：本机代理 127.0.0.1:20808'
     } else {
-        # 先读 gh 从系统代理学到的值（只有系统代理是能用的时 gh 才会写这个文件），再退回 WinINET。
-        $sysProxy = ''
-        if (Test-Path -LiteralPath $proxyUrlFile) {
-            $sysProxy = (Get-Content -LiteralPath $proxyUrlFile -Raw).Trim()
-        }
-        if (-not $sysProxy) {
-            try {
-                $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
-                if ($reg.ProxyEnable -eq 1 -and $reg.ProxyServer) {
-                    $sysProxy = $reg.ProxyServer
-                    if ($sysProxy -notmatch '^[a-zA-Z]+://') { $sysProxy = "http://$sysProxy" }
-                }
-            } catch { }
-        }
-        if ($sysProxy) {
-            $Proxy = $sysProxy
-            Info "下载通道：系统代理 $Proxy"
-        } else {
-            Info '下载通道：直连（没有探到代理）'
-        }
+        Info '下载通道：直连（没有探到代理）'
     }
 } else {
     Info "下载通道：-Proxy $Proxy"
@@ -171,8 +239,8 @@ function Set-DownloadProxy($on) {
         $env:HTTPS_PROXY = $Proxy
         $env:HTTP_PROXY = $Proxy
     } else {
-        # 直连时把继承来的代理变量也清掉，否则 gh 仍会走系统代理。
-        Remove-Item Env:HTTPS_PROXY, Env:HTTP_PROXY -ErrorAction SilentlyContinue
+        # 直连时把大小写代理变量与 ALL_PROXY 一并清掉，否则 gh/curl 仍会继承环境代理。
+        Remove-Item Env:HTTPS_PROXY, Env:HTTP_PROXY, Env:https_proxy, Env:http_proxy, Env:ALL_PROXY, Env:all_proxy -ErrorAction SilentlyContinue
     }
 }
 
@@ -183,24 +251,18 @@ Set-DownloadProxy ($Proxy -ne '')
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     Die '本机没有 gh：先 winget install GitHub.cli，再 gh auth login'
 }
-& gh auth status 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) { Die 'gh 还没登录，先运行 gh auth login' }
+$ghAuth = Invoke-NativeQuiet 'gh' @('auth', 'status')
+if ($ghAuth.Code -ne 0) { Die 'gh 还没登录，先运行 gh auth login' }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("rat-deploy-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 Info "临时目录：$work"
 
-$remoteDir = '/tmp/rat-deploy'
-$remoteRelay = "$remoteDir/relay"
-$remoteDash = "$remoteDir/relay-dashboard"
-$remoteScript = "$remoteDir/deploy-relay-linux.sh"
-$remoteKey = "$remoteDir/ts-authkey"
-
 function Get-ReleaseTag($repo, $version) {
     if ($version -and $version -ne 'latest') { return $version }
-    $tag = & gh api "repos/$repo/releases/latest" --jq '.tag_name' 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $tag) { return '' }
-    return "$tag".Trim()
+    $res = Invoke-NativeQuiet 'gh' @('api', "repos/$repo/releases/latest", '--jq', '.tag_name')
+    if ($res.Code -ne 0 -or -not $res.Output) { return '' }
+    return ("$($res.Output)").Trim()
 }
 
 # 从加速站直取二进制。返回 $true 表示下好了且哈希与 SHA256SUMS 一致。
@@ -226,8 +288,8 @@ function Get-AssetFromMirror($repo, $version, $asset, $want) {
     $ok = $false
     try {
         # 进度条会污染本机输出（被重定向时全是回车），静默下载、只在失败时给结论。
-        & curl.exe @curlArgs 2>&1 | Out-Null
-        $ok = ($LASTEXITCODE -eq 0)
+        $res = Invoke-NativeQuiet 'curl.exe' $curlArgs
+        $ok = ($res.Code -eq 0)
     } catch {
         Warn "加速站请求出错：$($_.Exception.Message)"
     }
@@ -268,11 +330,11 @@ function Get-Sum($repo, $version, $asset) {
     $dl += @('--repo', $repo, '--pattern', 'SHA256SUMS', '--dir', $dir, '--clobber')
     Run-Checked 'gh' $dl "下载 $repo $version SHA256SUMS"
 
-    $pattern = '^([0-9a-f]{64})\s+\*?' + [regex]::Escape($asset) + '$'
+    $pattern = '(?i)^([0-9a-f]{64})\s+\*?' + [regex]::Escape($asset) + '$'
     $hit = Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS') |
         Where-Object { $_ -match $pattern } | Select-Object -First 1
     if (-not $hit) { Die "$asset 不在 SHA256SUMS 里" }
-    return ($hit -split '\s+')[0]
+    return (($hit -split '\s+')[0]).ToLowerInvariant()
 }
 
 # 不用 Get-FileHash：有的机器上 Utility 模块坏了会报“无法识别”。直接用 .NET 读文件算。
@@ -292,8 +354,16 @@ function Verify-File($path, $want, $label) {
     Info "校验通过：$label"
 }
 
-$relayAsset = 'remote-assist-relay-linux-amd64'
-$dashAsset = 'relay-dashboard-linux-amd64'
+$relayAsset = "remote-assist-relay-linux-$remoteArch"
+$dashAsset = "relay-dashboard-linux-$remoteArch"
+
+# 下载前统一解析并钉死具体 tag，避免 latest 在取 SHA256SUMS 与取二进制之间发生发版切换。
+$resolvedRelayVer = Get-ReleaseTag $RelayRepo $RelayVersion
+if ($resolvedRelayVer) { $RelayVersion = $resolvedRelayVer }
+if (-not $SkipDashboard) {
+    $resolvedDashVer = Get-ReleaseTag $DashboardRepo $DashboardVersion
+    if ($resolvedDashVer) { $DashboardVersion = $resolvedDashVer }
+}
 
 # 先取 SHA256SUMS（小文件，一律从 GitHub 取），加速站下的二进制才有东西可比。
 $relaySum = Get-Sum $RelayRepo $RelayVersion $relayAsset
@@ -311,54 +381,10 @@ if (-not $SkipDashboard) {
     Verify-File $dashPath $dashSum $dashAsset
 }
 
-# ---------- 上传 ----------
+# ---------- 上传与执行（统一 try/finally 保证异常或中断时清理远端/本地临时文件） ----------
 $scriptPath = Join-Path $PSScriptRoot 'deploy-relay-linux.sh'
 if (-not (Test-Path -LiteralPath $scriptPath)) { Die "找不到 $scriptPath（与本脚本放在同一目录）" }
-
-Info "上传到服务器 $remoteDir"
-Run-Checked 'ssh' ($sshArgs + @($sshTarget, "mkdir -p $remoteDir")) '创建远端目录'
-$scpArgs = @('-P', "$Port", '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new')
-Run-Checked 'scp' ($scpArgs + @($relayPath, "${sshTarget}:$remoteRelay")) '上传 relay'
-if ($dashPath) {
-    Run-Checked 'scp' ($scpArgs + @($dashPath, "${sshTarget}:$remoteDash")) '上传看板'
-}
-Run-Checked 'scp' ($scpArgs + @($scriptPath, "${sshTarget}:$remoteScript")) '上传部署脚本'
-
-# ---------- Tailscale auth key（可选，经 0600 文件传，不上命令行） ----------
-$authKeyFile = $null
-if (-not $SkipTailscale) {
-    $tsKey = AskSecret 'Tailscale auth key（留空则服务器打印网页授权链接，回车继续）'
-    if ($tsKey) {
-        if ($tsKey -notmatch '^[A-Za-z0-9_-]+$') { Die 'auth key 含意外字符' }
-        $authKeyFile = Join-Path $work 'ts-authkey'
-        Set-Content -LiteralPath $authKeyFile -Value $tsKey -NoNewline -Encoding ascii
-        Run-Checked 'scp' ($scpArgs + @($authKeyFile, "${sshTarget}:$remoteKey")) '上传 auth key'
-    }
-}
-
-# ---------- 组装远端命令 ----------
-$remoteArgs = @(
-    '--host', $RelayHost,
-    '--node-name', $NodeName,
-    '--operator', $Operator,
-    '--relay-bin', $remoteRelay,
-    '--relay-sha256', $relaySum
-)
-if ($SkipDashboard) {
-    $remoteArgs += '--skip-dashboard'
-} else {
-    $remoteArgs += @('--dashboard-bin', $remoteDash, '--dashboard-sha256', $dashSum)
-}
-if ($Region) { $remoteArgs += @('--region', $Region) }
-if ($WithQuic) { $remoteArgs += '--with-quic' }
-if ($WithStun) { $remoteArgs += '--with-stun' }
-if ($AdvertiseStun) { $remoteArgs += @('--advertise-stun', ($AdvertiseStun -join ',')) }
-if ($SkipTailscale) { $remoteArgs += '--skip-tailscale' }
-if ($TsHostname) { $remoteArgs += @('--ts-hostname', $TsHostname) }
-if ($authKeyFile) { $remoteArgs += @('--ts-authkey-file', $remoteKey) }
-if ($DryRun) { $remoteArgs += '--dry-run' }
-# 服务器若自己要从 GitHub 取 relay（没传 --relay-bin 时不会走这条），带上加速站。
-if ($GhMirror) { $remoteArgs += @('--gh-mirror', $GhMirror) }
+$scriptSum = Get-FileSha256 $scriptPath
 
 # 参数单引号转义（POSIX）。用 char 拼装，避免 PowerShell 里 '' 的歧义。
 function Quote-Sh([string]$s) {
@@ -366,25 +392,100 @@ function Quote-Sh([string]$s) {
     $esc = $q + '\' + $q + $q
     return $q + $s.Replace($q, $esc) + $q
 }
-$quoted = (($remoteArgs | ForEach-Object { Quote-Sh $_ }) -join ' ')
-# 经 stdin 交给远端 sh 执行：不用在命令行上再套一层引号；tailscale 的登录链接仍走 -t。
-$remoteCmd = "if [ `$(id -u) -eq 0 ]; then bash $remoteScript $quoted; else sudo bash $remoteScript $quoted; fi"
-# sudo 可能要求密码：改用 -t 后无法再把 stdin 当脚本，这里提示一次。
-if ($User -ne 'root') { Warn '非 root 用户：若 sudo 需要密码，请在提示时输入；也可改用 root。' }
 
-Info '开始在服务器上部署（可能持续数分钟）'
-# -t 申请终端：交互式 tailscale up 的登录链接能实时显示在本机。
-# ssh 往 stderr 写字时 PowerShell 5.1 会报 NativeCommandError，这里临时放宽并按退出码判断。
-$ErrorActionPreference = 'Continue'
-& ssh @sshArgs -t $sshTarget $remoteCmd
-$code = $LASTEXITCODE
-$ErrorActionPreference = 'Stop'
+$remoteDir = ''
+$code = 1
+try {
+    # 在远端用 mktemp -d 创建独占 0700 目录（显式模板 /tmp/rat-deploy.XXXXXX，不受 $TMPDIR 影响）。
+    $mkRes = Invoke-NativeQuiet 'ssh' ($sshArgs + @('--', $sshTarget, 'umask 077 && mktemp -d /tmp/rat-deploy.XXXXXX'))
+    if ($mkRes.Code -ne 0 -or -not $mkRes.Output) { Die '创建远端临时目录失败' }
+    $remoteDir = ("$($mkRes.Output)").Trim()
+    if ($remoteDir -notmatch '^/tmp/rat-deploy\.[A-Za-z0-9]{6}$') {
+        $remoteDir = ''
+        Die "远端 mktemp 返回异常路径，中止执行"
+    }
+    $remoteRelay = "$remoteDir/relay"
+    $remoteDash = "$remoteDir/relay-dashboard"
+    $remoteScript = "$remoteDir/deploy-relay-linux.sh"
+    $remoteKey = "$remoteDir/ts-authkey"
 
-# 清理远端临时文件（auth key 尤其要删）
-if ($remoteDir -eq '/tmp/rat-deploy') {
-    & ssh @sshArgs $sshTarget "rm -rf $remoteDir" 2>&1 | Out-Null
+    Info "上传到服务器 $remoteDir（0700 独占目录）"
+    $scpArgs = @('-P', "$Port", '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new')
+    Run-Checked 'scp' ($scpArgs + @('--', $relayPath, "${scpTarget}:$remoteRelay")) '上传 relay'
+    if ($dashPath) {
+        Run-Checked 'scp' ($scpArgs + @('--', $dashPath, "${scpTarget}:$remoteDash")) '上传看板'
+    }
+    Run-Checked 'scp' ($scpArgs + @('--', $scriptPath, "${scpTarget}:$remoteScript")) '上传部署脚本'
+
+    # ---------- Tailscale auth key（可选，经 ssh 管道以 0600 落盘，不在本机落盘、不上命令行） ----------
+    $hasAuthKey = $false
+    if (-not $SkipTailscale) {
+        $tsKey = AskSecret 'Tailscale auth key（留空则服务器打印网页授权链接，回车继续）'
+        if ($tsKey) {
+            if ($tsKey -notmatch '^[A-Za-z0-9_-]+$') { Die 'auth key 含意外字符' }
+            $old = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $tsKey | & ssh @sshArgs $sshTarget "umask 077 && install -m 0600 /dev/stdin $(Quote-Sh $remoteKey)" 2>$null | Out-Null
+                $keyCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $old
+            }
+            if ($keyCode -ne 0) { Die "上传 auth key 失败（退出码 $keyCode）" }
+            $hasAuthKey = $true
+        }
+    }
+
+    # ---------- 组装远端命令 ----------
+    $remoteArgs = @(
+        '--host', $RelayHost,
+        '--node-name', $NodeName,
+        '--operator', $Operator,
+        '--relay-bin', $remoteRelay,
+        '--relay-sha256', $relaySum
+    )
+    if ($SkipDashboard) {
+        $remoteArgs += '--skip-dashboard'
+    } else {
+        $remoteArgs += @('--dashboard-bin', $remoteDash, '--dashboard-sha256', $dashSum)
+    }
+    if ($Region) { $remoteArgs += @('--region', $Region) }
+    if ($WithQuic) { $remoteArgs += '--with-quic' }
+    if ($WithStun) { $remoteArgs += '--with-stun' }
+    if ($AdvertiseStun) { $remoteArgs += @('--advertise-stun', ($AdvertiseStun -join ',')) }
+    if ($SkipTailscale) { $remoteArgs += '--skip-tailscale' }
+    if ($TsHostname) { $remoteArgs += @('--ts-hostname', $TsHostname) }
+    if ($hasAuthKey) { $remoteArgs += @('--ts-authkey-file', $remoteKey) }
+    if ($Upgrade) { $remoteArgs += '--upgrade' }
+    if ($DryRun) { $remoteArgs += '--dry-run' }
+    # 服务器若自己要从 GitHub 取 relay（没传 --relay-bin 时不会走这条），带上加速站。
+    if ($GhMirror) { $remoteArgs += @('--gh-mirror', $GhMirror) }
+
+    $quoted = (($remoteArgs | ForEach-Object { Quote-Sh $_ }) -join ' ')
+    # 执行前先核对远端脚本的 SHA-256 与本机一致，防止任何窗口期篡改。
+    $verifyAndRun = "printf '%s  %s\n' $(Quote-Sh $scriptSum) $(Quote-Sh $remoteScript) | sha256sum -c - >/dev/null && if [ `$(id -u) -eq 0 ]; then bash $(Quote-Sh $remoteScript) $quoted; else sudo bash $(Quote-Sh $remoteScript) $quoted; fi"
+    if ($User -ne 'root') { Warn '非 root 用户：若 sudo 需要密码，请在提示时输入；也可改用 root。' }
+
+    Info '开始在服务器上部署（可能持续数分钟）'
+    # -t 申请终端：交互式 tailscale up 的登录链接能实时显示在本机。
+    # ssh 往 stderr 写字时 PowerShell 5.1 会报 NativeCommandError，这里临时放宽并按退出码判断。
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & ssh @sshArgs -t $sshTarget $verifyAndRun
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $old
+    }
+} finally {
+    # 无论成功、失败还是 Ctrl+C 中断，必定清理远端临时目录（含 auth key）与本机临时目录。
+    if ($remoteDir -match '^/tmp/rat-deploy\.[A-Za-z0-9]{6}$') {
+        $null = Invoke-NativeQuiet 'ssh' ($sshArgs + @($sshTarget, "rm -rf $(Quote-Sh $remoteDir)"))
+    }
+    if (-not $KeepWorkDir -and (Test-Path -LiteralPath $work)) {
+        Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+    }
 }
-if (-not $KeepWorkDir) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 
 if ($code -ne 0) { Die "服务器端部署退出码 $code（见上方输出）" }
 Info '完成。请按上方汇总在本机签发节点证书，并上传到节点列表管理页。'

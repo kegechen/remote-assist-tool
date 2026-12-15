@@ -2,7 +2,7 @@ name: Build and Upload Release Assets
 
 on:
   release:
-    types: [created]
+    types: [published]
   # 手动补发：只编 legacy 版 cli（Win7/8/2008R2/2012 用）传到一个已有 release，并重算 SHA256SUMS。
   # 常规矩阵不跑（产物已在 release 上，重编会覆盖成另一次构建的字节）。
   workflow_dispatch:
@@ -11,8 +11,14 @@ on:
         description: '要补发 legacy 版 cli 的已有 release tag，如 v1.2.1'
         required: true
 
+# 最小权限：顶层只给只读，仅在需要上传/修改 Release 资产的 job 上声明 contents: write。
 permissions:
-  contents: write
+  contents: read
+
+# 同一个 tag 同时触发 release 与 workflow_dispatch 时串行排队，避免资产与 SHA256SUMS 并发覆盖。
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
 
 # 所有 action 一律钉到 commit SHA 而不是 v4/v5 这类可变标签。可变标签是会移动的
 # 指针：上游仓库（或拿到其写权限的人）把 v4 重新指向另一个 commit，这里下一次发布
@@ -22,6 +28,8 @@ permissions:
 jobs:
   build:
     if: github.event_name == 'release'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
 
     strategy:
@@ -49,6 +57,11 @@ jobs:
           # 它只是变量的值，shell 不会再解析一遍，下面用双引号包住即可。
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "非法的 RELEASE_TAG: $RELEASE_TAG" >&2
+            exit 1
+          fi
           mkdir -p dist
           ext=""
           if [ "$GOOS" = "windows" ]; then
@@ -72,6 +85,8 @@ jobs:
   # 在新版 Go 上恢复了 Win7 支持的工具链，源码和依赖都不用动。它是第三方工具链，所以
   # 版本和 SHA256 都钉死，只用来编这一个产物，正常产物仍走官方 Go。
   build-legacy:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: 0
@@ -96,7 +111,7 @@ jobs:
           echo "${GO_W7_SHA256}  $RUNNER_TEMP/$pkg" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/gow7"
           tar -xzf "$RUNNER_TEMP/$pkg" -C "$RUNNER_TEMP/gow7"
-          gobin="$(find "$RUNNER_TEMP/gow7" -path '*/bin/go' -type f | head -n1)"
+          read -r gobin < <(find "$RUNNER_TEMP/gow7" -path '*/bin/go' -type f)
           test -n "$gobin"
           dirname "$gobin" >> "$GITHUB_PATH"
         shell: bash
@@ -104,6 +119,10 @@ jobs:
       - name: Build windows/amd64 legacy cli (Win7+)
         run: |
           set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "非法的 RELEASE_TAG: $RELEASE_TAG" >&2
+            exit 1
+          fi
           go version
           mkdir -p dist
           ldflags="-X github.com/remote-assist/tool/internal/version.Version=$RELEASE_TAG"
@@ -127,6 +146,8 @@ jobs:
     needs: [build, build-legacy]
     # 手动补发时 build 被跳过；!failure() 把跳过当成通过，任一真失败仍会拦住
     if: ${{ !cancelled() && !failure() }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: 生成并上传 SHA256SUMS
@@ -135,19 +156,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           # 只取本仓编的 cli 与 webui；relay 已迁到 kegechen/remote-assist-relay，不在本仓
           # release 里。glob 用 remote-assist-* 也只命中这两类，不含 SHA256SUMS 自身。
           gh release download "$RELEASE_TAG" --dir dist --pattern 'remote-assist-cli-*' --pattern 'remote-assist-webui-*'
           cd dist
-          # 白名单式下载：新增产物若不以 cli/webui 开头，gh 匹配 0 个也不报错、会静默漏进
-          # 清单。正式发版时用数量断言兜住——12 个矩阵产物 + 1 个 legacy cli = 13。改了
-          # 产物清单就要同步改 --pattern 和这里的数字。workflow_dispatch 补发时 release
-          # 内容不受本 workflow 控制，跳过断言。
+          # 正式发版时同时校验两个维度：
+          #  1) 本地下载的 cli+webui 数量 == 13（12 个矩阵产物 + 1 个 legacy cli）；
+          #  2) Release 上除 SHA256SUMS 外的实际资产总数 == 本地下载数，真正防止新增非 cli/webui
+          #     命名产物时因白名单不命中而静默漏出 SHA256SUMS。
           if [ "${GITHUB_EVENT_NAME:-}" = "release" ]; then
             n=$(find . -maxdepth 1 -name 'remote-assist-*' -type f | wc -l)
-            if [ "$n" -ne 13 ]; then
-              echo "预期 13 个产物，实际 $n 个；检查 --pattern 是否与产物命名一致" >&2
+            total=$(gh release view "$RELEASE_TAG" --json assets --jq '[.assets[].name | select(. != "SHA256SUMS")] | length')
+            if [ "$n" -ne 13 ] || [ "$total" -ne "$n" ]; then
+              echo "预期 13 个产物且与 Release 资产一致，实际下载 $n 个、Release 非校验和资产 $total 个；检查 --pattern 是否遗漏新产物" >&2
               exit 1
             fi
           fi
@@ -180,7 +203,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${RELAY_DISPATCH_TOKEN:-}" ]; then
-            echo "未配置 RELAY_DISPATCH_TOKEN，跳过 relay 派发（本仓已不构建 relay，relay 产物将缺失）"
+            echo "::warning::未配置 RELAY_DISPATCH_TOKEN，跳过 relay 派发（本仓已不构建 relay，relay 产物将缺失）"
             exit 0
           fi
           # --input - 从 stdin 收 JSON：tag 里的引号不会破坏命令行。

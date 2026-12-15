@@ -58,6 +58,7 @@ TCP_ADDR=""
 QUIC_ADDR=""
 
 TS_AUTHKEY="${TS_AUTHKEY:-}"
+TS_AUTHKEY_FILE=""
 TS_HOSTNAME=""
 SKIP_TAILSCALE=0
 SKIP_DASHBOARD=0
@@ -140,35 +141,47 @@ usage() {
 EOF
 }
 
+# ---------- 架构探测 ----------
+detect_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64)   printf 'amd64' ;;
+        aarch64|arm64)  printf 'arm64' ;;
+        *) fail "不支持的 CPU 架构: $(uname -m)（仅支持 x86_64/aarch64）" ;;
+    esac
+}
+ARCH="$(detect_arch)"
+
 # ---------- 参数 ----------
+need_arg() { [ $# -ge 2 ] || fail "参数 $1 缺少取值"; }
 while [ $# -gt 0 ]; do
     case "$1" in
-        --node-name) NODE_NAME="$2"; shift 2 ;;
-        --operator) OPERATOR="$2"; shift 2 ;;
-        --region) REGION="$2"; shift 2 ;;
-        --host) HOST_ONLY="$2"; shift 2 ;;
-        --tcp) TCP_ADDR="$2"; shift 2 ;;
-        --quic) QUIC_ADDR="$2"; shift 2 ;;
+        --node-name) need_arg "$@"; NODE_NAME="$2"; shift 2 ;;
+        --operator) need_arg "$@"; OPERATOR="$2"; shift 2 ;;
+        --region) need_arg "$@"; REGION="$2"; shift 2 ;;
+        --host) need_arg "$@"; HOST_ONLY="$2"; shift 2 ;;
+        --tcp) need_arg "$@"; TCP_ADDR="$2"; shift 2 ;;
+        --quic) need_arg "$@"; QUIC_ADDR="$2"; shift 2 ;;
         --with-quic) QUIC_LISTEN=":8443"; shift ;;
         --with-stun) STUN_LISTEN=":3478"; shift ;;
-        --advertise-stun) ADVERTISE_STUN="$2"; shift 2 ;;
-        --ts-authkey) TS_AUTHKEY="$2"; shift 2 ;;
+        --advertise-stun) need_arg "$@"; ADVERTISE_STUN="$2"; shift 2 ;;
+        --ts-authkey) need_arg "$@"; TS_AUTHKEY="$2"; shift 2 ;;
         --ts-authkey-file)
+            need_arg "$@"
             [ -r "$2" ] || fail "读不到 auth key 文件 $2"
-            TS_AUTHKEY="$(tr -d '\r\n' < "$2")"
+            TS_AUTHKEY_FILE="$2"
             shift 2
             ;;
-        --ts-hostname) TS_HOSTNAME="$2"; shift 2 ;;
+        --ts-hostname) need_arg "$@"; TS_HOSTNAME="$2"; shift 2 ;;
         --skip-tailscale|--no-tailscale) SKIP_TAILSCALE=1; shift ;;
         --skip-dashboard) SKIP_DASHBOARD=1; shift ;;
-        --relay-version) RELAY_VERSION="$2"; shift 2 ;;
-        --dashboard-version) DASHBOARD_VERSION="$2"; shift 2 ;;
-        --directory-url) DIRECTORY_URL="$2"; shift 2 ;;
-        --gh-mirror) GH_MIRROR="$2"; shift 2 ;;
-        --relay-bin) RELAY_BINARY="$2"; shift 2 ;;
-        --relay-sha256) RELAY_SHA256="$2"; shift 2 ;;
-        --dashboard-bin) DASHBOARD_BINARY="$2"; shift 2 ;;
-        --dashboard-sha256) DASHBOARD_SHA256="$2"; shift 2 ;;
+        --relay-version) need_arg "$@"; RELAY_VERSION="$2"; shift 2 ;;
+        --dashboard-version) need_arg "$@"; DASHBOARD_VERSION="$2"; shift 2 ;;
+        --directory-url) need_arg "$@"; DIRECTORY_URL="$2"; shift 2 ;;
+        --gh-mirror) need_arg "$@"; GH_MIRROR="$2"; shift 2 ;;
+        --relay-bin) need_arg "$@"; RELAY_BINARY="$2"; shift 2 ;;
+        --relay-sha256) need_arg "$@"; RELAY_SHA256="$2"; shift 2 ;;
+        --dashboard-bin) need_arg "$@"; DASHBOARD_BINARY="$2"; shift 2 ;;
+        --dashboard-sha256) need_arg "$@"; DASHBOARD_SHA256="$2"; shift 2 ;;
         --upgrade) FORCE_UPGRADE=1; shift ;;
         --insecure-local-bin) INSECURE_LOCAL_BIN=1; shift ;;
         --apply-ufw) APPLY_UFW=1; shift ;;
@@ -188,13 +201,42 @@ check_exec_value() {
             fail "${name} 不能包含空白、引号、% \$ \` 或反斜杠（会破坏 systemd unit）: ${v}" ;;
     esac
 }
+[ -n "$DIRECTORY_URL" ] || fail "--directory-url 不能为空"
+case "$DIRECTORY_URL" in
+    https://*|http://*) ;;
+    *) fail "--directory-url 必须是 http(s):// URL: $DIRECTORY_URL" ;;
+esac
 check_exec_value "--directory-url" "$DIRECTORY_URL"
 check_exec_value "--advertise-stun" "$ADVERTISE_STUN"
 
 [ -n "$NODE_NAME" ] || NODE_NAME="$(hostname | cut -d. -f1)"
-case "$NODE_NAME$OPERATOR$REGION" in
-    *" "*) fail "节点名/运营者/地区不能包含空格" ;;
-esac
+check_no_space_or_glob() {
+    local name="$1" v="$2"
+    case "$v" in
+        *[[:space:]]*|*'*'*|*'?'*|*'['*|*']'*)
+            fail "${name} 不能包含空白或通配符: ${v}" ;;
+    esac
+}
+check_no_space_or_glob "节点名/运营者/地区" "$NODE_NAME$OPERATOR$REGION"
+if [ -n "$TS_HOSTNAME" ]; then
+    case "$TS_HOSTNAME" in
+        *[[:space:]]*|-*) fail "--ts-hostname 不能包含空白或以 - 开头: ${TS_HOSTNAME}" ;;
+    esac
+fi
+check_addr_list() {
+    local name="$1" v="$2"
+    # --tcp / --quic 允许 IPv6 的方括号 [addr]:port，但禁止空白与 * ? 通配符。
+    case "$v" in
+        *[[:space:]]*|*'*'*|*'?'*)
+            fail "${name} 不能包含空白或通配符: ${v}" ;;
+    esac
+}
+if [ -n "$TCP_ADDR" ]; then
+    check_addr_list "--tcp" "$TCP_ADDR"
+fi
+if [ -n "$QUIC_ADDR" ]; then
+    check_addr_list "--quic" "$QUIC_ADDR"
+fi
 [ -z "$HOST_ONLY" ] || {
     [ -z "$TCP_ADDR" ] || fail "--host 与 --tcp 只能给一个"
     case "$HOST_ONLY" in
@@ -239,8 +281,9 @@ EOF
     fi
 fi
 
-# 看板仓库是私有的，服务器上匿名下载必然 404：没有本地二进制就直接说清楚。
-if [ "$SKIP_DASHBOARD" -eq 0 ] && [ -z "$DASHBOARD_BINARY" ]; then
+# 看板仓库是私有的，服务器上匿名下载必然 404：首次安装或 --upgrade 时没有本地二进制才拦截；
+# 已装看板且不强制升级时允许直接重跑（如 Tailscale 授权后重跑补 tailnet 监听/UFW 规则）。
+if [ "$SKIP_DASHBOARD" -eq 0 ] && [ -z "$DASHBOARD_BINARY" ] && { [ ! -x "$DASHBOARD_DIR/relay-dashboard" ] || [ "$FORCE_UPGRADE" -eq 1 ]; }; then
     fail "看板仓库是私有的，服务器上无法匿名下载。请用 --dashboard-bin 传入本机已下载的看板二进制（Windows 下直接运行 scripts/deploy-relay-from-local.ps1），或用 --skip-dashboard 只部署 relay"
 fi
 if [ "$SKIP_DASHBOARD" -eq 1 ] && [ -n "$DASHBOARD_BINARY" ]; then
@@ -262,6 +305,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 [ "$(id -u)" -eq 0 ] || fail "需要 root 运行（当前 uid $(id -u)）"
+
+# 独占临时目录（0700 root:root），所有下载文件、校验清单、unit 临时文件与 authkey 临时文件
+# 均放于此，退出/中断由 trap 统一清理，杜绝 /tmp 路径预测与临时文件泄漏。
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 # ---------- 依赖 ----------
 info "安装基础依赖"
@@ -291,7 +339,8 @@ resolve_tag() {
     fi
     loc=""
     if command -v curl >/dev/null 2>&1; then
-        loc=$(curl -fsSL -o /dev/null -w '%{redirect_url}' \
+        # 不能加 -L：跟随到最终 200 页面时 %{redirect_url} 恒为空；只读 302 的 Location。
+        loc=$(curl -fsS -o /dev/null -w '%{redirect_url}' \
             --connect-timeout 10 --max-time 30 "$url" 2>/dev/null || true)
     fi
     case "$loc" in
@@ -301,8 +350,8 @@ resolve_tag() {
 }
 
 download() {
-    local src="$1" dst="$2"
-    if [ -n "$GH_PROXY" ]; then
+    local src="$1" dst="$2" allow_proxy="${3:-1}"
+    if [ "$allow_proxy" -eq 1 ] && [ -n "$GH_PROXY" ]; then
         src="${GH_PROXY}${src}"
     fi
     curl -fL --retry 3 --connect-timeout 10 --max-time 600 \
@@ -321,25 +370,31 @@ download_asset() {
     fi
     if [ "$use_mirror" -eq 1 ] && [ -n "$GH_MIRROR" ]; then
         info "加速站下载 ${asset}（${GH_MIRROR}）"
-        if download "$(mirror_url "$url")" "$dst"; then
+        # 已加 GH_MIRROR 前缀时不再叠拼 GH_PROXY，避免拼出双前缀非法 URL。
+        if download "$(mirror_url "$url")" "$dst" 0; then
             return 0
         fi
         warn "加速站下载失败，回退 GitHub 直连"
         rm -f "$dst"
     fi
-    download "$url" "$dst"
+    download "$url" "$dst" 1
+}
+
+# 计算文件小写 SHA-256：走 stdin 重定向，避开 GNU sha256sum 对含反斜杠路径输出行首 '\'。
+file_sha256() {
+    sha256sum < "$1" | awk '{print tolower($1)}'
 }
 
 # 校验 SHA256SUMS：$1=本地文件，$2=SHA256SUMS，$3=Release 里的资产名。
 # 失败返回 1 而不是 exit：调用方的 if ! 才能统一清理临时文件。
 verify_sum() {
     local file="$1" sums="$2" base="$3" want got
-    want=$(awk -v f="$base" '$2 == f || $2 == "*" f { print $1; exit }' "$sums")
-    if [ -z "$want" ]; then
-        warn "$base 不在 SHA256SUMS 里"
+    want=$(tr -d '\r' < "$sums" | awk -v f="$base" '$2 == f || $2 == "*" f { print tolower($1); exit }')
+    if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
+        warn "$base 不在 SHA256SUMS 里或哈希格式非法"
         return 1
     fi
-    got=$(sha256sum "$file" | awk '{print $1}')
+    got=$(file_sha256 "$file")
     if [ "$got" != "$want" ]; then
         warn "$base 校验失败（期望 $want，实际 $got）"
         return 1
@@ -391,7 +446,9 @@ install_binary() {
                 fail "本地二进制 $src 没有给 SHA-256；确认来源可信时加 --insecure-local-bin 跳过校验"
             warn "本地二进制 $src 未校验 SHA-256（--insecure-local-bin）"
         else
-            got="$(sha256sum "$src" | awk '{print $1}')"
+            want="$(printf '%s' "$want" | tr -d '\r\n' | tr '[:upper:]' '[:lower:]')"
+            [[ "$want" =~ ^[0-9a-f]{64}$ ]] || fail "调用方给的 SHA-256 格式非法: $want"
+            got="$(file_sha256 "$src")"
             [ "$got" = "$want" ] || fail "本地二进制 $src 的 SHA-256 与调用方给的不一致（期望 $want，实际 $got）"
             info "$asset 校验通过"
         fi
@@ -401,26 +458,30 @@ install_binary() {
         fi
         return 0
     fi
-    tmp="$(mktemp)"
+    tmp="$(mktemp "$TMP_DIR/bin.XXXXXX")"
+    local sums
+    sums="$(mktemp "$TMP_DIR/sums.XXXXXX")"
     tag="$pinned"
     [ -n "$tag" ] || tag="$(resolve_tag "$repo")"
     # 二进制走加速站（公共仓库），SHA256SUMS 是小文件、始终从 GitHub 取，避免加速站缓存过期。
     if ! { info "下载 ${asset}（${tag:-latest}）" &&
         download_asset "$repo" "$tag" "$asset" "$tmp" 1 &&
-        download_asset "$repo" "$tag" "SHA256SUMS" "$tmp.sums" 0 &&
-        verify_sum "$tmp" "$tmp.sums" "$asset"; }; then
-        rm -f "$tmp" "$tmp.sums"
+        download_asset "$repo" "$tag" "SHA256SUMS" "$sums" 0 &&
+        verify_sum "$tmp" "$sums" "$asset"; }; then
+        rm -f "$tmp" "$sums"
         fail "安装 ${asset} 失败"
     fi
     if replace_binary "$tmp" "$dest"; then
         LAST_BINARY_CHANGED=1
         info "已安装 $dest"
     fi
-    rm -f "$tmp" "$tmp.sums"
+    rm -f "$tmp" "$sums"
 }
 
 mkdir -p "$RELAY_DIR" "$DASHBOARD_DIR" "$CERTS_DIR" "$STATE_DIR" "$AUDIT_DIR" \
     "$DASHBOARD_DATA_DIR" /var/lib/relay
+chown root:root "$RELAY_DIR" "$DASHBOARD_DIR"
+chmod 0755 "$RELAY_DIR" "$DASHBOARD_DIR"
 chmod 0700 "$CERTS_DIR" "$STATE_DIR" "$DASHBOARD_DATA_DIR"
 
 fix_binary() {
@@ -429,18 +490,16 @@ fix_binary() {
 
 # 先下载、校验、装好程序，再碰服务：校验失败时线上服务完全不受影响。
 # （relay 的程序与各级父目录必须 root 所有、组与其他人不可写，看板升级助手会核对这条链。）
-install_binary "$RELAY_REPO" "remote-assist-relay-linux-amd64" "$RELAY_DIR/relay" "$RELAY_VERSION" \
+install_binary "$RELAY_REPO" "remote-assist-relay-linux-${ARCH}" "$RELAY_DIR/relay" "$RELAY_VERSION" \
     "$RELAY_BINARY" "$RELAY_SHA256"
 RELAY_BINARY_CHANGED=$LAST_BINARY_CHANGED
 DASHBOARD_BINARY_CHANGED=0
 if [ "$SKIP_DASHBOARD" -eq 0 ]; then
-    install_binary "$DASHBOARD_REPO" "relay-dashboard-linux-amd64" "$DASHBOARD_DIR/relay-dashboard" "$DASHBOARD_VERSION" \
+    install_binary "$DASHBOARD_REPO" "relay-dashboard-linux-${ARCH}" "$DASHBOARD_DIR/relay-dashboard" "$DASHBOARD_VERSION" \
         "$DASHBOARD_BINARY" "$DASHBOARD_SHA256"
     DASHBOARD_BINARY_CHANGED=$LAST_BINARY_CHANGED
 fi
 
-chown root:root "$RELAY_DIR" "$DASHBOARD_DIR"
-chmod 0755 "$RELAY_DIR" "$DASHBOARD_DIR"
 fix_binary "$RELAY_DIR/relay"
 [ "$SKIP_DASHBOARD" -eq 1 ] || fix_binary "$DASHBOARD_DIR/relay-dashboard"
 
@@ -455,6 +514,23 @@ if [ -n "$ADVERTISE_STUN" ]; then
     fi
 fi
 
+# 创建专用低权限系统账号运行公网监听的 relay.service（监听端口均 >1024，无需 root）。
+RELAY_USER="relay"
+if ! id -u "$RELAY_USER" >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "$RELAY_USER"
+fi
+
+# 老节点从 User=root 降权迁移到 User=relay 时，必须先停掉旧 root 进程再 chown：
+# 否则旧进程在随后的 systemctl restart 优雅关停时，会通过新建 0600 临时文件 + rename
+# 把 blocklist.json / ext-events/meta.json 改回 root:root (0600)，新 relay 进程启动立刻权限不足。
+if systemctl is-active --quiet relay.service 2>/dev/null; then
+    _cur_relay_user="$(systemctl show -p User --value relay.service 2>/dev/null || true)"
+    if [ "$_cur_relay_user" != "$RELAY_USER" ]; then
+        info "检测到旧 relay.service 以 ${_cur_relay_user:-root} 运行，先停服再迁移目录属主至 ${RELAY_USER}"
+        systemctl stop relay.service
+    fi
+fi
+
 # ---------- TLS 证书（绝不覆盖） ----------
 if [ -f "$CERTS_DIR/server.crt" ] && [ -f "$CERTS_DIR/server.key" ]; then
     info "复用已有 TLS 证书 $CERTS_DIR/server.crt"
@@ -462,6 +538,8 @@ else
     info "生成自签 TLS 证书（节点列表按指纹认节点，之后不要删掉重新生成）"
     "$RELAY_DIR/relay" --gen-certs --certs-dir "$CERTS_DIR"
 fi
+chown -R "${RELAY_USER}:${RELAY_USER}" "$CERTS_DIR" "$STATE_DIR" "$AUDIT_DIR" /var/lib/relay
+chmod 0600 "$CERTS_DIR/server.key"
 CERT_FP=""
 if command -v openssl >/dev/null 2>&1; then
     CERT_FP=$(openssl x509 -in "$CERTS_DIR/server.crt" -noout -fingerprint -sha256 \
@@ -489,7 +567,7 @@ fi
 # $2=1 表示二进制刚被替换过，必须重启才能跑上新程序。
 install_unit() {
     local name="$1" force="${2:-0}" tmp
-    tmp="$(mktemp)"
+    tmp="$(mktemp "$TMP_DIR/unit.XXXXXX")"
     cat >"$tmp"
     if ! cmp -s "$tmp" "/etc/systemd/system/${name}" || [ "$force" -eq 1 ]; then
         if [ "$force" -eq 1 ] && cmp -s "$tmp" "/etc/systemd/system/${name}" 2>/dev/null; then
@@ -518,12 +596,19 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+User=${RELAY_USER}
+Group=${RELAY_USER}
 WorkingDirectory=${RELAY_DIR}
 ExecStart=${RELAY_DIR}/relay ${RELAY_ARGS}
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/relay /var/log/relay
 
 [Install]
 WantedBy=multi-user.target
@@ -537,6 +622,8 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 [ -s "${STATE_DIR}/ext-api.key" ] || fail "relay 未生成 ${STATE_DIR}/ext-api.key，查看 journalctl -u relay"
+# 升级已有节点时 ext-api.key 早已存在：再等 2 秒确认 Type=simple 进程稳定存活，不把崩溃重启循环判成功。
+sleep 2
 systemctl is-active --quiet relay.service || fail "relay 启动失败，查看 journalctl -u relay -n 100"
 info "relay 已运行：TCP ${RELAY_LISTEN}"
 
@@ -556,20 +643,32 @@ if [ "$SKIP_TAILSCALE" -eq 0 ]; then
     systemctl enable --now tailscaled >/dev/null 2>&1 || true
 
     TS_LOG="/var/log/relay-tailscale-up.log"
+    install -m 0600 /dev/null "$TS_LOG"
     if [ -z "$(tailscale_ip)" ]; then
         info "加入 Tailscale"
-        TS_ARGS=""
+        TS_ARGS=()
         if [ -n "$TS_HOSTNAME" ]; then
-            TS_ARGS="--hostname $TS_HOSTNAME"
+            TS_ARGS=(--hostname "$TS_HOSTNAME")
         fi
-        if [ -n "$TS_AUTHKEY" ]; then
-            info "使用 auth key 自动加入 Tailscale（不回显 key）"
-            # shellcheck disable=SC2086 # TS_ARGS 是有意按词拆开的可选参数
-            tailscale up --authkey "$TS_AUTHKEY" $TS_ARGS || fail "tailscale up 失败"
+        # auth key 始终经 0600 文件以 --auth-key="file:<path>" 传入，避免暴露在 /proc/<pid>/cmdline。
+        if [ -z "$TS_AUTHKEY_FILE" ] && [ -n "$TS_AUTHKEY" ]; then
+            TS_AUTHKEY_FILE="$(mktemp "$TMP_DIR/ts-authkey.XXXXXX")"
+            chmod 0600 "$TS_AUTHKEY_FILE"
+            printf '%s' "$TS_AUTHKEY" >"$TS_AUTHKEY_FILE"
+        elif [ -n "$TS_AUTHKEY_FILE" ]; then
+            # 清理可能的 \r\n 后写到受保护的临时文件，确保 tailscale file: 读取稳定。
+            _ts_clean="$(mktemp "$TMP_DIR/ts-authkey.XXXXXX")"
+            chmod 0600 "$_ts_clean"
+            tr -d '\r\n' <"$TS_AUTHKEY_FILE" >"$_ts_clean"
+            TS_AUTHKEY_FILE="$_ts_clean"
+        fi
+        if [ -n "$TS_AUTHKEY_FILE" ] && [ -s "$TS_AUTHKEY_FILE" ]; then
+            info "使用 auth key 自动加入 Tailscale（经文件传入，不进命令行）"
+            tailscale up --auth-key="file:${TS_AUTHKEY_FILE}" "${TS_ARGS[@]}" || fail "tailscale up 失败"
         else
             # 不加 --timeout：登录链接打印后要在这里等用户完成授权（最多 5 分钟）。
-            # shellcheck disable=SC2086
-            tailscale up $TS_ARGS >"$TS_LOG" 2>&1 &
+            tailscale up "${TS_ARGS[@]}" >"$TS_LOG" 2>&1 &
+            ts_pid=$!
             shown=""
             for _ in $(seq 1 60); do
                 if [ -n "$(tailscale_ip)" ]; then
@@ -582,6 +681,9 @@ if [ "$SKIP_TAILSCALE" -eq 0 ]; then
                 fi
                 sleep 5
             done
+            if [ -z "$(tailscale_ip)" ] && kill -0 "$ts_pid" 2>/dev/null; then
+                kill "$ts_pid" 2>/dev/null || true
+            fi
         fi
     fi
     TAILNET_IP="$(tailscale_ip)"
@@ -602,11 +704,17 @@ fi
 DASHBOARD_LISTENER_SUMMARY="${WEB_LISTEN}"
 
 if [ "$SKIP_DASHBOARD" -eq 0 ]; then
+    DASH_AFTER="network-online.target relay.service"
+    DASH_WANTS="relay.service"
+    if [ -n "$TAILNET_IP" ]; then
+        DASH_AFTER="${DASH_AFTER} tailscaled.service"
+        DASH_WANTS="${DASH_WANTS} tailscaled.service"
+    fi
     install_unit relay-dashboard.service "$DASHBOARD_BINARY_CHANGED" <<EOF
 [Unit]
 Description=Remote Assist Dashboard
-After=network-online.target relay.service
-Wants=relay.service
+After=${DASH_AFTER}
+Wants=${DASH_WANTS}
 
 [Service]
 Type=simple
@@ -614,6 +722,8 @@ User=root
 ExecStart=${DASHBOARD_DIR}/relay-dashboard --relay-ext-url http://${EXT_LISTEN} --relay-ext-key-file ${STATE_DIR}/ext-api.key --data-dir ${DASHBOARD_DATA_DIR} --web-listen ${WEB_LISTEN} --web-cred-file ${DASHBOARD_CRED_FILE} --analytics-db ${DASHBOARD_ANALYTICS_DB} --relay-unit relay.service --web-upgrade
 Restart=on-failure
 RestartSec=3
+PrivateTmp=true
+ProtectHome=true
 
 [Install]
 WantedBy=multi-user.target
@@ -651,11 +761,25 @@ if [ -f "$NODE_REQUEST" ]; then
         "") ;;
         *) warn "现有申请里的节点名不是 ${NODE_NAME}：如要改节点名，删掉 $NODE_REQUEST 后重跑" ;;
     esac
-    # 地址逐个比对：JSON 里是一个数组，多地址时整体子串匹配永远不中。
+    # 提取 JSON 字符串数组片段（匹配到 `"]` 而非单个 `]`，兼容 IPv6 地址里的 `]` 如 "[2001:db8::1]:8443"）。
+    extract_json_arr() {
+        local json="$1" field="$2"
+        awk -v key="\"${field}\":[" '
+            {
+                i = index($0, key)
+                if (i == 0) exit
+                s = substr($0, i + length(key))
+                if (substr(s, 1, 1) == "]") exit
+                j = index(s, "\"]")
+                if (j > 0) print substr(s, 1, j)
+            }
+        ' <<< "$json"
+    }
     if [ -n "$req_text" ]; then
+        tcp_seg="$(extract_json_arr "$req_text" "tcp")"
         printf '%s\n' "$TCP_ADDR" | tr ',' '\n' | while IFS= read -r want_addr; do
             [ -n "$want_addr" ] || continue
-            case "$req_text" in
+            case "$tcp_seg" in
                 *"\"${want_addr}\""*) ;;
                 *) warn "现有申请里没有 TCP 地址 ${want_addr}：如要改地址，删掉 $NODE_REQUEST 后重跑" ;;
             esac
@@ -667,34 +791,35 @@ if [ -f "$NODE_REQUEST" ]; then
         *) warn "现有申请里的运营者不是 ${OPERATOR}" ;;
     esac
     if [ -n "$QUIC_ADDR" ] && [ -n "$req_text" ]; then
+        quic_seg="$(extract_json_arr "$req_text" "quic")"
         printf '%s\n' "$QUIC_ADDR" | tr ',' '\n' | while IFS= read -r want_addr; do
             [ -n "$want_addr" ] || continue
-            case "$req_text" in
+            case "$quic_seg" in
                 *"\"${want_addr}\""*) ;;
-                *) warn "现有申请里没有 QUIC 地址 ${want_addr}" ;;
+                *) warn "现有申请里没有 QUIC 地址 ${want_addr}：如要启用/修改 QUIC 地址，删掉 $NODE_REQUEST 后重跑" ;;
             esac
         done
     fi
 else
     info "生成节点入网申请（不含任何秘密）"
-    REQ_ARGS=""
+    REQ_ARGS=()
     if [ -n "$REGION" ]; then
-        REQ_ARGS="$REQ_ARGS --region $REGION"
+        REQ_ARGS+=(--region "$REGION")
     fi
     if [ -n "$QUIC_ADDR" ]; then
-        REQ_ARGS="$REQ_ARGS --quic $QUIC_ADDR"
+        REQ_ARGS+=(--quic "$QUIC_ADDR")
     fi
-    # shellcheck disable=SC2086 # REQ_ARGS 是有意按词拆开的可选参数
     "$RELAY_DIR/relay" node-request \
         --certs-dir "$CERTS_DIR" \
         --name "$NODE_NAME" --operator "$OPERATOR" \
-        --tcp "$TCP_ADDR" $REQ_ARGS \
+        --tcp "$TCP_ADDR" "${REQ_ARGS[@]}" \
         --out "$NODE_REQUEST"
 fi
 
 # ---------- 防火墙清单 ----------
 if [ "$APPLY_UFW" -eq 1 ]; then
-    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q 'Status: active'; then
+    ufw_status="$(LC_ALL=C ufw status 2>/dev/null || true)"
+    if command -v ufw >/dev/null 2>&1 && printf '%s\n' "$ufw_status" | grep -q 'Status: active'; then
         info "按参数添加 ufw 规则"
         ufw allow 22/tcp
         ufw allow 8443/tcp
@@ -704,12 +829,16 @@ if [ "$APPLY_UFW" -eq 1 ]; then
         if [ -n "$STUN_LISTEN" ]; then
             ufw allow 3478/udp
         fi
-        ufw allow 41641/udp
-        # 接口不存在时 ufw 会返回非零，set -e 会把已完成的部署判成失败。
-        if ip link show tailscale0 >/dev/null 2>&1; then
-            ufw allow in on tailscale0 to any port "$WEB_PORT" proto tcp
-        else
-            warn "tailscale0 尚未建立，跳过看板规则；Tailscale 加入后重跑本脚本会补上"
+        if [ "$SKIP_TAILSCALE" -eq 0 ]; then
+            ufw allow 41641/udp
+            if [ "$SKIP_DASHBOARD" -eq 0 ]; then
+                # 接口不存在时 ufw 会返回非零，set -e 会把已完成的部署判成失败。
+                if ip link show tailscale0 >/dev/null 2>&1; then
+                    ufw allow in on tailscale0 to any port "$WEB_PORT" proto tcp
+                else
+                    warn "tailscale0 尚未建立，跳过看板规则；Tailscale 加入后重跑本脚本会补上"
+                fi
+            fi
         fi
     else
         warn "ufw 未启用或未安装，跳过（不会主动 enable，避免锁死 SSH）"
