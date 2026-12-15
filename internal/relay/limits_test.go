@@ -88,3 +88,15 @@ func TestP2PSamplingDoesNotPolluteRejectCounter(t *testing.T) {
 		t.Fatalf("拒绝采样污染了 P2P 计数: p2p=%d reject=%d", srv.p2pSampleCtr, srv.logSampleCtr)
 	}
 }
+
+func TestValidateLimitsRejectWindowUpperBound(t *testing.T) {
+	l := DefaultLimits()
+	l.RejectWindowSeconds = 7 * 24 * 3600
+	if err := ValidateLimits(l); err != nil {
+		t.Fatalf("7 天边界应合法: %v", err)
+	}
+	l.RejectWindowSeconds = 7*24*3600 + 1
+	if err := ValidateLimits(l); err == nil {
+		t.Fatal("超过 7 天的 reject_window_seconds 应被拒绝")
+	}
+}

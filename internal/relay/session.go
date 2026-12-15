@@ -223,12 +223,6 @@ type SessionManager struct {
 	sticky bool
 	maxAge time.Duration
 
-	// eventIPKey 把原始来源 IP 归一成会话事件里的 ShareIP 口径（见 Server.limitKey）。
-	// 创建会话时由调用方传入已归一的值；复用会话时新 share 的地址要经这里归一，
-	// 否则同一条会话的事件流里来源口径会先 /64、后原始地址地来回跳。
-	// nil 表示原样返回（默认，未开启 IPv6 聚合时）。由 NewServer 在 Start 前装配，此后只读。
-	eventIPKey func(string) string
-
 	// countTraffic 为 true 时，之后新建的会话各分配一组中转流量计数器（见 EnableTrafficCounters）。
 	countTraffic bool
 
@@ -247,12 +241,20 @@ type SessionManager struct {
 	closing bool
 }
 
-// eventIPKeyOrRaw 按会话事件的来源口径归一新 share 的地址；未装配归一函数时原样返回。
-func (sm *SessionManager) eventIPKeyOrRaw(ip string) string {
-	if sm.eventIPKey == nil {
-		return ip
+// rawClientIP 提取连接的可观测真实来源 IP（不含端口、不做 /64 限流归并），
+// 使会话事件的 ShareIP/HelpIP 与 SessionView / ConnEventData 保持同一裸 IP 口径。
+// 优先使用连接建立时缓存的 remoteIP；为空时回退 clientHost（测试未预填 remoteIP 场景）；
+// 仍为空再使用 fallback。
+func rawClientIP(c *ClientConn, fallback string) string {
+	if c != nil {
+		if c.remoteIP != "" {
+			return c.remoteIP
+		}
+		if h := clientHost(c); h != "" {
+			return h
+		}
 	}
-	return sm.eventIPKey(ip)
+	return fallback
 }
 
 // pastMaxAgeLocked 码是否已超过绝对寿命上限（仅 sticky 且 maxAge>0 时可能为真）。调用方须持 sm.mu。
@@ -408,7 +410,7 @@ func (sm *SessionManager) createSessionOptAt(code string, share *ClientConn, ttl
 		// 事件里只出现指纹、不出现明文。
 		eventRevision: 1,
 		codeFP:        logger.CodeFingerprint(code),
-		eventShareIP:  shareIP,
+		eventShareIP:  rawClientIP(share, shareIP),
 	}
 	if share != nil {
 		session.eventShareHost = share.Host
@@ -586,10 +588,9 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	session.ShareSTUN, session.ShareSTUNMs = "", 0
 	session.HelpSTUN, session.HelpSTUNMs = "", 0
 	session.SharePublicGuessed, session.HelpPublicGuessed = false, false
-	// share 换代：上一代数据面与配对时段作废；会话事件里的 share 身份换成新连接。
+	// share 换代：上一代数据面与配对时段作废；会话事件里的 share 身份换成新连接（保持真实来源 IP）。
 	span := deactivateDataPlaneLocked(session, "share_replaced", time.Now().Unix())
-	// 与创建时同一口径：创建事件里的 ShareIP 可能是 /64 计费键，复用事件不能退回原始地址。
-	session.eventShareIP = sm.eventIPKeyOrRaw(newShare.remoteIP)
+	session.eventShareIP = rawClientIP(newShare, "")
 	session.eventShareHost = newShare.Host
 	session.eventShareVersion = newShare.Version
 	session.advertEvents = 0
@@ -721,7 +722,7 @@ func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessi
 	session.HelpPublicGuessed = false
 	// help 换代：上一代数据面与配对时段作废；会话事件里的 help 身份换成新连接。
 	span := deactivateDataPlaneLocked(session, "help_gone", time.Now().Unix())
-	session.eventHelpIP = help.remoteIP
+	session.eventHelpIP = rawClientIP(help, "")
 	session.eventHelpHost = help.Host
 	session.eventHelpVersion = help.Version
 	session.eventJoinCount++

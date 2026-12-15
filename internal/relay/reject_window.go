@@ -62,11 +62,22 @@ func (w *rejectWindow) note(reason string) (crossed bool, count int) {
 	now := w.now()
 
 	b := w.counters[reason]
-	if b == nil || now.Sub(b.windowStart) >= w.window {
+	expired := b != nil && (now.Sub(b.windowStart) >= w.window || now.Sub(b.windowStart) < 0)
+	if b == nil || expired {
 		if b == nil && len(w.counters) >= maxRejectReasons {
-			// 原因种类已达上限：新原因直接忽略（不计数、不告警），也不写到其他原因的桶上，
-			// 保证 map 有界且各原因计数互不污染。
-			return false, 0
+			// 先回收已过期桶（含时钟回拨桶），防止历史低频原因长期占满槽位导致新原因永久丢弃。
+			for k, cur := range w.counters {
+				d := now.Sub(cur.windowStart)
+				if d >= w.window || d < 0 {
+					delete(w.counters, k)
+					delete(w.alarmed, k)
+				}
+			}
+			if len(w.counters) >= maxRejectReasons {
+				// 当前有效原因种类仍达上限：新原因直接忽略（不计数、不告警），也不写到其他原因的桶上，
+				// 保证 map 有界且各原因计数互不污染。
+				return false, 0
+			}
 		}
 		if b == nil {
 			b = &rejectBucket{}
@@ -85,15 +96,20 @@ func (w *rejectWindow) note(reason string) (crossed bool, count int) {
 	return false, b.count
 }
 
-// snapshot 返回当前各原因的窗口计数副本（供测试/排障读取）。
+// snapshot 返回当前有效窗口内各原因的计数副本（供测试/排障读取），跳过已过期桶。
 func (w *rejectWindow) snapshot() map[string]int {
 	if w == nil {
 		return nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	now := w.now()
 	out := make(map[string]int, len(w.counters))
 	for k, b := range w.counters {
+		d := now.Sub(b.windowStart)
+		if d >= w.window || d < 0 {
+			continue
+		}
 		out[k] = b.count
 	}
 	return out

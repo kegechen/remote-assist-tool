@@ -79,10 +79,21 @@ func TestLimitKeyKeepsSpecialPrefixes(t *testing.T) {
 // 等于把无关键合并），也不能拒绝。
 func TestLimitKeyFallsBackOnParseError(t *testing.T) {
 	s := &Server{config: &Config{AggregateIPv6Limits: true}}
-	for _, host := range []string{"", "not-an-ip", "host.example.com"} {
+	for _, host := range []string{"", "not-an-ip", "host.example.com", "[2001:db8:1:2::1]"} {
 		if got := s.limitKey(host); got != host {
 			t.Errorf("解析失败应回退原值，limitKey(%q)=%q", host, got)
 		}
+	}
+}
+
+// IPv4-mapped IPv6（::ffff:192.0.2.1）与原生 IPv4 落同一桶；带 zone 的链路本地地址剥 zone 后仍按单地址。
+func TestLimitKeyIPv4MappedAndZone(t *testing.T) {
+	s := &Server{config: &Config{AggregateIPv6Limits: true}}
+	if got := s.limitKey("::ffff:192.0.2.1"); got != "192.0.2.1" {
+		t.Errorf("IPv4-mapped IPv6 应归一为 IPv4，实际 %q", got)
+	}
+	if got := s.limitKey("fe80::1%eth0"); got != "fe80::1" {
+		t.Errorf("带 zone 的链路本地 IPv6 应按单地址 fe80::1 跟踪，实际 %q", got)
 	}
 }
 

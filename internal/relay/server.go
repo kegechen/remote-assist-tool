@@ -384,9 +384,8 @@ func NewServer(cfg *Config) (*Server, error) {
 	if srv.blocklistVerifyAfter <= 0 {
 		srv.blocklistVerifyAfter = defaultBlocklistVerifyAfter
 	}
-	// 会话事件的来源口径与限流键一致（见 limitKey）：开启 IPv6 聚合时复用会话产生的事件
-	// 也必须写成 /64，不能退回原始地址，否则同一条会话的事件流里口径会来回跳。
-	srv.sessions.eventIPKey = srv.limitKey
+	// 会话事件的 ShareIP / HelpIP 始终保持真实来源 IP（与 SessionView / ConnEventData 同一口径），
+	// 不与限流计费键（CreatorIP，开启 IPv6 聚合时为 /64）混用。
 	srv.updateInfoValue.Store(baseUpdate)
 	if srv.updateInfoFile != "" {
 		if err := srv.reloadUpdateInfoFile(); err != nil {
@@ -1491,6 +1490,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 				code = client.requestCode
 			} else if !errors.Is(err, ErrCodeTaken) {
 				client.setConnOutcome(relayext.ConnOutcomeFailed, "session_limit")
+				s.noteReject("session_limit")
 				s.sendError(client, "SESSION_LIMIT", err.Error())
 				return true
 			} else {
@@ -1517,6 +1517,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 		}
 		if err != nil {
 			client.setConnOutcome(relayext.ConnOutcomeFailed, "session_limit")
+			s.noteReject("session_limit")
 			s.sendError(client, "SESSION_LIMIT", err.Error())
 			return true
 		}
@@ -1613,8 +1614,14 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 	// 仍受 per-IP / 全局 join 限流约束，突发上限以内不断连，超出限流后回同样标记并断开，
 	// 防止暂停窗口内单连接高频刷请求。
 	if s.JoinsPaused() {
-		rateLimited := (!s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(s.limitKey(host))) ||
-			(s.joinLimiterGlobal != nil && !s.joinLimiterGlobal.Allow())
+		rateLimited := false
+		if !s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(s.limitKey(host)) {
+			rateLimited = true
+			s.noteReject("rate_limited_ip")
+		} else if s.joinLimiterGlobal != nil && !s.joinLimiterGlobal.Allow() {
+			rateLimited = true
+			s.noteReject("rate_limited_global")
+		}
 		s.rejectJoinWithMessage(client, code, joinsPausedReason, proto.ErrJoinUnavailable)
 		return rateLimited
 	}
@@ -1726,8 +1733,8 @@ func (s *Server) noteReject(reason string) {
 		return
 	}
 	if crossed, count := s.rejectWin.note(reason); crossed {
-		log.Printf("拒绝原因告警: reason=%q 在 %ds 窗口内累计 %d 次（阈值 %d），疑似异常/枚举/爆破；仅告警不封禁",
-			reason, s.limits.RejectWindowSeconds, count, s.limits.RejectReasonAlarmThreshold)
+		log.Printf("WARNING: 拒绝原因告警: reason=%q 在 %ds 窗口内累计 %d 次（阈值 %d），疑似异常/枚举/爆破；仅告警不封禁",
+			reason, int(s.rejectWin.window/time.Second), count, s.rejectWin.threshold)
 	}
 }
 

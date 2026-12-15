@@ -191,8 +191,12 @@ func (writer *eventLogWriter) run() {
 }
 
 func (writer *eventLogWriter) writeMessage(message string) {
-	lower := strings.ToLower(message)
+	lower := strings.ToLower(strings.TrimSpace(message))
 	switch {
+	// log.SetOutput 默认带 log.LstdFlags 时间戳前缀（"2026/12/15 11:00:00 WARNING: ..."），
+	// 用 Contains("warning:") 优先识别显式告警前缀，避免含 "failed" 的告警被误归为 Error。
+	case strings.Contains(lower, "warning:"):
+		_ = writer.eventLog.Warning(eventIDLogWarning, message)
 	case strings.Contains(lower, "error"), strings.Contains(lower, "failed"), strings.Contains(lower, "fatal"):
 		_ = writer.eventLog.Error(eventIDLogError, message)
 	case strings.Contains(lower, "warning"), strings.Contains(lower, "insecure"), strings.Contains(lower, "no-auth"):
