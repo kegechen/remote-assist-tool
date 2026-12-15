@@ -53,9 +53,13 @@ type relayOptions struct {
 	latestVersion       string
 	downloadURL         string
 	releasePage         string
-	updateSHA256        string
-	autoUpdate          bool
-	updateInfoFile      string
+	updateSHA256         string
+	autoUpdate           bool
+	updateInfoFile       string
+	clientUpdateSync     bool
+	clientUpdateAuto     bool
+	clientUpdateInterval time.Duration
+	clientUpdateSources  []string
 	minClientVersion    string
 	outdatedRelayLimit  time.Duration
 	outdatedCooldown    time.Duration
@@ -293,6 +297,10 @@ func newRelayConfig(opts relayOptions, limits relay.Limits, updateInfo proto.Upd
 		Limits:                limits,
 		Update:                updateInfo,
 		UpdateInfoFile:        opts.updateInfoFile,
+		ClientUpdateSync:      opts.clientUpdateSync,
+		ClientUpdateAuto:      opts.clientUpdateAuto,
+		ClientUpdateInterval:  opts.clientUpdateInterval,
+		ClientUpdateSources:   opts.clientUpdateSources,
 		MinClientVersion:      opts.minClientVersion,
 		OutdatedRelayLimit:    opts.outdatedRelayLimit,
 		OutdatedCooldown:      opts.outdatedCooldown,
@@ -359,6 +367,10 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	fs.StringVar(&opts.updateSHA256, "sha256", "", "SHA-256 of the published client binary for self-update (hex; required for clients to autoupdate)")
 	fs.BoolVar(&opts.autoUpdate, "auto-update", false, "Announce that clients may self-update: sends sha256 and an autoupdate flag so clients with --self-update enabled can download and switch on their own (default off)")
 	fs.StringVar(&opts.updateInfoFile, "update-info-file", "", "JSON upgrade announcement file to reload without restarting the relay")
+	fs.BoolVar(&opts.clientUpdateSync, "client-update-sync", false, "Automatically fetch the latest released client version and 6-platform SHA256SUMS from upstream sources")
+	fs.BoolVar(&opts.clientUpdateAuto, "client-update-auto", false, "With --client-update-sync, also announce auto_update=true once all 6 platform checksums are verified")
+	fs.DurationVar(&opts.clientUpdateInterval, "client-update-interval", 10*time.Minute, "How often --client-update-sync polls upstream sources (1m-24h)")
+	clientUpdateSourcesRaw := fs.String("client-update-sources", "", "Comma-separated https upstream sources for --client-update-sync (empty: built-in mirror fallback chain)")
 	fs.StringVar(&opts.minClientVersion, "min-client-version", "", "Minimum recommended client version (e.g. v1.3.0; empty: disabled). Older clients get a deprecation notice on startup and are capped on relayed sessions (P2P direct is unrestricted)")
 	fs.DurationVar(&opts.outdatedRelayLimit, "outdated-relay-limit", opts.outdatedRelayLimit, "Max single relayed session duration for clients older than --min-client-version")
 	fs.DurationVar(&opts.outdatedCooldown, "outdated-cooldown", opts.outdatedCooldown, "Cooldown before an outdated client can start another relayed session after hitting --outdated-relay-limit")
@@ -422,6 +434,10 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 		}
 	}
 	opts.advertiseSTUN = splitList(*advertiseSTUN)
+	opts.clientUpdateSources = splitList(*clientUpdateSourcesRaw)
+	if opts.clientUpdateSync && (opts.clientUpdateInterval < time.Minute || opts.clientUpdateInterval > 24*time.Hour) {
+		return relayOptions{}, fmt.Errorf("--client-update-interval must be between 1m and 24h")
+	}
 	if err := relay.ValidateAdvertiseSTUN(opts.advertiseSTUN); err != nil {
 		return relayOptions{}, fmt.Errorf("--advertise-stun: %w", err)
 	}

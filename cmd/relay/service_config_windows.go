@@ -67,9 +67,13 @@ type windowsServiceConfig struct {
 	DownloadURL      string `json:"download_url,omitempty"`
 	ReleasePage      string `json:"release_page,omitempty"`
 	// SHA256 / AutoUpdate 对应 --sha256 / --auto-update：客户端自升级用的校验和与能力位。
-	SHA256         string `json:"sha256,omitempty"`
-	AutoUpdate     bool   `json:"auto_update,omitempty"`
-	UpdateInfoFile string `json:"update_info_file,omitempty"`
+	SHA256               string `json:"sha256,omitempty"`
+	AutoUpdate           bool   `json:"auto_update,omitempty"`
+	UpdateInfoFile       string `json:"update_info_file,omitempty"`
+	ClientUpdateSync     bool   `json:"client_update_sync,omitempty"`
+	ClientUpdateAuto     bool   `json:"client_update_auto,omitempty"`
+	ClientUpdateInterval string `json:"client_update_interval,omitempty"`
+	ClientUpdateSources  string `json:"client_update_sources,omitempty"`
 	// AdvertiseSTUN 逗号分隔的 host:port，对应 --advertise-stun。
 	AdvertiseSTUN string `json:"advertise_stun,omitempty"`
 	// BlocklistEnabled / BlocklistDB 对应 --blocklist-enabled / --blocklist-db。旧配置里没有这两项时
@@ -239,6 +243,11 @@ func (cfg windowsServiceConfig) validate() error {
 	if cfg.AutoUpdate && sha == "" {
 		return errors.New("auto_update requires sha256")
 	}
+	if cfg.ClientUpdateInterval != "" {
+		if d, err := time.ParseDuration(cfg.ClientUpdateInterval); err != nil || d < time.Minute || d > 24*time.Hour {
+			return fmt.Errorf("client_update_interval must be between 1m and 24h: %q", cfg.ClientUpdateInterval)
+		}
+	}
 	// latest_version 为 none / 空时自升级字段不会随公告下发：与命令行同一个口径，
 	// 只告警不拒启（validate 失败会让服务起不来，代价远大于自升级不生效）。
 	// 告警在 relay 启动日志里打印，见 updateAnnouncementWarnings。
@@ -397,6 +406,18 @@ func (cfg windowsServiceConfig) relayArgs() []string {
 	}
 	if cfg.UpdateInfoFile != "" {
 		args = append(args, "--update-info-file", cfg.UpdateInfoFile)
+	}
+	if cfg.ClientUpdateSync {
+		args = append(args, "--client-update-sync")
+	}
+	if cfg.ClientUpdateAuto {
+		args = append(args, "--client-update-auto")
+	}
+	if cfg.ClientUpdateInterval != "" {
+		args = append(args, "--client-update-interval", cfg.ClientUpdateInterval)
+	}
+	if cfg.ClientUpdateSources != "" {
+		args = append(args, "--client-update-sources", cfg.ClientUpdateSources)
 	}
 	if cfg.AdvertiseSTUN != "" {
 		args = append(args, "--advertise-stun", cfg.AdvertiseSTUN)

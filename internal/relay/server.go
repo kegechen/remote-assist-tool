@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -170,6 +171,13 @@ type Config struct {
 	Update                 proto.UpdateInfo
 	UpdateInfoFile         string
 	UpdateInfoPollInterval time.Duration
+	// ClientUpdateSync 开启客户端版本自动拉取（无看板节点也可独立自动跟踪最新 Release 与 SHA256SUMS）。
+	ClientUpdateSync       bool
+	ClientUpdateAuto       bool          // 配合 ClientUpdateSync 默认开启 auto_update
+	ClientUpdateInterval   time.Duration // 自动拉取间隔（默认 10m）
+	ClientUpdateSources    []string      // 自定义上游拉取源列表（空=内置多源回退链）
+	clientUpdateHTTPClient *http.Client  // 仅测试注入
+	clientUpdateAllowHTTP  bool          // 仅测试注入：允许 httptest http:// 源
 	// MinClientVersion 最低推荐客户端版本（空=不启用低版本中继限时）。低于此版本的客户端
 	// 首次注册/连接会收到醒目升级提醒；不禁止 P2P，但走中继转发时单次限时 OutdatedRelayLimit
 	// （默认 30m），超时主动断开并记入 OutdatedCooldown 冷却。dev 构建默认放行。
@@ -265,6 +273,7 @@ type Server struct {
 	updateInfoPollInterval   time.Duration
 	updateInfoFileMu         sync.Mutex
 	updateInfoFileState      updateInfoFileState
+	clientUpdate             *clientUpdateManager
 	// reuse 复用令牌签名器（持有证明），NewServer 装配后只读。
 	reuse                *reuseSigner
 	outdatedCooldown     *outdatedCooldownTracker
@@ -392,6 +401,7 @@ func NewServer(cfg *Config) (*Server, error) {
 			log.Printf("update info file not loaded: %v (keeping configured announcement)", err)
 		}
 	}
+	srv.clientUpdate = newClientUpdateManager(srv, cfg)
 	// Help 去抖计时器真正清掉 Help 槽时，把 share 从「等隧道数据」里叫醒。
 	// 复用既有的 PEER_DISCONNECTED 码：share 端 waitAndHandleTunnel 已经认它
 	// （share.go 的 MsgError 分支 → ErrPeerDisconnected → Run 打印「协助码仍有效」
@@ -533,6 +543,7 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 	log.Printf("Relay limits: %s", s.limits.JSON())
 	go s.cleanupLoop(ctx)
 	go s.updateInfoLoop(ctx)
+	go s.clientUpdate.loop(ctx)
 	go s.directoryLoop(ctx)
 	// 向低版本中继计时协程发出「服务已启动」信号。必须在进入 Accept 循环前关闭：
 	// 之后才可能产生会话，watcher 因此在 shutdown 之前登记，不会与关停竞争。
@@ -1547,6 +1558,7 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 		HelpKept:    reuseResult != nil && reuseResult.KeptHelp != nil,
 		Directory:   view.forwardTo(client.directoryPos),
 	}
+	client.lastUpdateFingerprint = updateInfoFingerprint(resp.UpdateInfo)
 	if view.self != nil && client.directoryPos != nil {
 		resp.NodeStatus = view.self.Status
 	}
@@ -1702,6 +1714,7 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 		// 只在加入成功时下发：失败响应保持统一，不给枚举协助码的人多一个信号。
 		Directory: s.nodeView().forwardTo(client.directoryPos),
 	}
+	client.lastUpdateFingerprint = updateInfoFingerprint(resp.UpdateInfo)
 	msg, _ := proto.NewMessage(proto.MsgJoinResponse, resp)
 	sendMsg(client, msg)
 
@@ -1923,11 +1936,56 @@ func (s *Server) handleTunnelData(client *ClientConn, payload json.RawMessage) {
 	}
 }
 
-// sendHeartbeat 发送心跳
+// sendHeartbeat 发送心跳；当已注册连接的有效升级公告发生变化时，随本次心跳附带 UpdateInfo。
 func (s *Server) sendHeartbeat(client *ClientConn) {
 	resp := &proto.Heartbeat{Timestamp: time.Now().Unix()}
+	if client != nil && (client.Type == connStateShare || client.Type == connStateHelp) {
+		info := s.updateInfoFor(client.Version)
+		fp := updateInfoFingerprint(info)
+		if fp != client.lastUpdateFingerprint {
+			client.lastUpdateFingerprint = fp
+			if info.LatestVersion != "" {
+				infoCopy := info
+				resp.UpdateInfo = &infoCopy
+			}
+		}
+	}
 	msg, _ := proto.NewMessage(proto.MsgHeartbeat, resp)
 	sendMsg(client, msg)
+}
+
+// updateInfoFingerprint 生成 UpdateInfo 的稳定指纹，用于判断心跳是否需要增量推送新公告。
+func updateInfoFingerprint(info proto.UpdateInfo) string {
+	var b strings.Builder
+	b.WriteString(info.LatestVersion)
+	b.WriteByte('\x00')
+	b.WriteString(info.DownloadURL)
+	b.WriteByte('\x00')
+	b.WriteString(info.ReleasePage)
+	b.WriteByte('\x00')
+	b.WriteString(info.DeprecatedNotice)
+	b.WriteByte('\x00')
+	b.WriteString(info.SHA256)
+	b.WriteByte('\x00')
+	if info.AutoUpdate {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	if len(info.SHA256ByPlatform) > 0 {
+		keys := make([]string, 0, len(info.SHA256ByPlatform))
+		for k := range info.SHA256ByPlatform {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			b.WriteByte('\x00')
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(info.SHA256ByPlatform[k])
+		}
+	}
+	return b.String()
 }
 
 // sendError 发送错误

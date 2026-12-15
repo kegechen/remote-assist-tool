@@ -183,6 +183,10 @@ type Heartbeat struct {
 	// P2P 租约。指针区分「无上报能力」（nil，v1.4.0 之前的客户端心跳不带该字段）与「明确报告断开」（false）：
 	// 新 relay 只对非 nil 的值记账，nil 维持旧的推断语义；明确定断开时租约立即失效。
 	P2PAlive *bool `json:"p2p_alive,omitempty"`
+	// UpdateInfo 仅由 relay 在心跳回包里按需附带：当 relay 侧的有效升级公告相对该连接上次收到
+	// 的内容发生变化时下发，使长期在线的客户端无需等到重连即可感知新版本。未变化时为 nil（omitempty），
+	// 旧客户端收到会直接忽略未知字段，完全兼容。
+	UpdateInfo *UpdateInfo `json:"update_info,omitempty"`
 }
 
 // SessionReady 会话就绪通知

@@ -267,7 +267,7 @@ func TestHostServesSignedAPI(t *testing.T) {
 	}
 	c := newHostClient(t, h, cfg.KeyFile)
 	info := c.info()
-	wantCaps := []string{relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates, relayext.CapJoinsPause, relayext.CapEvents}
+	wantCaps := []string{relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates, relayext.CapJoinsPause, relayext.CapEvents, relayext.CapClientUpdate}
 	if strings.Join(info.Capabilities, ",") != strings.Join(wantCaps, ",") {
 		t.Errorf("capabilities = %v，应为 %v（黑名单关闭）", info.Capabilities, wantCaps)
 	}
@@ -326,7 +326,7 @@ func TestHostBlocklistCapability(t *testing.T) {
 	c := newHostClient(t, h, cfg.KeyFile)
 	info := c.info()
 	want := []string{relayext.CapStatus, relayext.CapSessions, relayext.CapCertificates,
-		relayext.CapBlocklist, relayext.CapBlocklistManage, relayext.CapJoinsPause, relayext.CapEvents}
+		relayext.CapBlocklist, relayext.CapBlocklistManage, relayext.CapJoinsPause, relayext.CapEvents, relayext.CapClientUpdate}
 	if strings.Join(info.Capabilities, ",") != strings.Join(want, ",") {
 		t.Fatalf("capabilities = %v，应为 %v", info.Capabilities, want)
 	}

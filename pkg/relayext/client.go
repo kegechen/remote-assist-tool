@@ -333,6 +333,36 @@ func (c *Client) Ack(ctx context.Context, logID string, seq uint64, opts ...Call
 	return out, err
 }
 
+// ClientUpdate GET /v1/client-update：读取客户端版本下发策略、生效公告与同步状态。
+func (c *Client) ClientUpdate(ctx context.Context, opts ...CallOption) (ClientUpdateStatus, error) {
+	var out ClientUpdateStatus
+	_, err := c.do(ctx, http.MethodGet, PathClientUpdate, nil, nil, 0, opts, &out)
+	return out, err
+}
+
+// SetClientUpdate POST /v1/client-update：更新客户端版本下发策略并立即同步生效。
+// 服务端可能需要遍历上游镜像源拉取 SHA256SUMS，因此放宽超时余量。
+func (c *Client) SetClientUpdate(ctx context.Context, req ClientUpdateRequest, opts ...CallOption) (ClientUpdateStatus, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return ClientUpdateStatus{}, err
+	}
+	var out ClientUpdateStatus
+	_, err = c.do(ctx, http.MethodPost, PathClientUpdate, nil, body, 35*time.Second, opts, &out)
+	return out, err
+}
+
+// SyncClientUpdate POST /v1/client-update/sync：立即从上游拉取一次最新版本或锁定版本的校验和。
+func (c *Client) SyncClientUpdate(ctx context.Context, req ClientUpdateSyncRequest, opts ...CallOption) (ClientUpdateStatus, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return ClientUpdateStatus{}, err
+	}
+	var out ClientUpdateStatus
+	_, err = c.do(ctx, http.MethodPost, PathClientUpdateSync, nil, body, 35*time.Second, opts, &out)
+	return out, err
+}
+
 // withTimeout 在 ctx 没有期限时加上默认期限（另加长轮询的 wait）。
 func (c *Client) withTimeout(ctx context.Context, wait time.Duration) (context.Context, context.CancelFunc) {
 	if _, ok := ctx.Deadline(); ok {

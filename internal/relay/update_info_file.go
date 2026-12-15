@@ -72,6 +72,9 @@ func (s *Server) logUpdateInfoFileError(err error) {
 }
 
 func (s *Server) reloadUpdateInfoFile() error {
+	if s.clientUpdate != nil && s.clientUpdate.isManaged() {
+		return nil
+	}
 	info, changed, err := s.readUpdateInfoFile()
 	if err != nil {
 		return err

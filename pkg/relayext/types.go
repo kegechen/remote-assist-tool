@@ -23,18 +23,22 @@ const (
 	PathJoinsResume       = "/v1/joins/resume"
 	PathEvents            = "/v1/events"
 	PathEventsAck         = "/v1/events/ack"
+	PathClientUpdate      = "/v1/client-update"
+	PathClientUpdateSync  = "/v1/client-update/sync"
 )
 
 // 能力名：Info.Capabilities 里列出 relay 支持的能力，调用方按能力决定功能开关。
 // GET /v1/info 不需要能力名，所有支持扩展接口的 relay 都有。
 const (
-	CapStatus          = "status"           // GET /v1/status
-	CapSessions        = "sessions"         // GET /v1/sessions
-	CapCertificates    = "certificates"     // GET /v1/certificates
-	CapBlocklist       = "blocklist"        // GET /v1/blocklist、/v1/blocklist/detail、/v1/blocklist/records
-	CapBlocklistManage = "blocklist.manage" // POST /v1/blocklist/{ban,unban,allow,disallow}
-	CapJoinsPause      = "joins.pause"      // GET /v1/joins、POST /v1/joins/pause、/v1/joins/resume
-	CapEvents          = "events"           // GET /v1/events、POST /v1/events/ack
+	CapStatus             = "status"               // GET /v1/status
+	CapSessions           = "sessions"             // GET /v1/sessions
+	CapCertificates       = "certificates"         // GET /v1/certificates
+	CapBlocklist          = "blocklist"            // GET /v1/blocklist、/v1/blocklist/detail、/v1/blocklist/records
+	CapBlocklistManage    = "blocklist.manage"     // POST /v1/blocklist/{ban,unban,allow,disallow}
+	CapJoinsPause         = "joins.pause"          // GET /v1/joins、POST /v1/joins/pause、/v1/joins/resume
+	CapEvents             = "events"               // GET /v1/events、POST /v1/events/ack
+	CapClientUpdate       = "client_update"        // GET /v1/client-update
+	CapClientUpdateManage = "client_update.manage" // POST /v1/client-update、/v1/client-update/sync
 )
 
 // 错误响应里的机器可读错误码（ErrorResponse.Code）。
@@ -229,4 +233,66 @@ type NodeCertificateState struct {
 type Certificates struct {
 	TLS  CertificateState     `json:"tls"`
 	Node NodeCertificateState `json:"node"`
+}
+
+// 客户端版本下发模式（ClientUpdateConfig.Mode）。
+const (
+	ClientUpdateModeAuto   = "auto"   // 定时从上游源拉取最新正式版与 6 平台 SHA256SUMS
+	ClientUpdateModePinned = "pinned" // 锁定指定正式版，按 tag 拉取并校验 6 平台 SHA256SUMS
+)
+
+// ClientUpdateConfig 是客户端版本下发策略配置（持久化于 state_dir/client-update.json）。
+type ClientUpdateConfig struct {
+	Enabled       bool     `json:"enabled"`
+	AutoUpdate    bool     `json:"auto_update"`
+	Mode          string   `json:"mode"`                     // auto | pinned
+	PinnedVersion string   `json:"pinned_version,omitempty"` // mode==pinned 时必填，如 v1.8.1
+	DownloadURL   string   `json:"download_url,omitempty"`   // 含 {version}/{os}/{arch}/{ext} 的 https 模板；空=默认
+	ReleasePage   string   `json:"release_page,omitempty"`   // 含 {version} 的 https 模板；空=默认
+	Sources       []string `json:"sources,omitempty"`        // 上游拉取源列表；空=内置多源回退链
+	IntervalSec   int      `json:"interval_sec,omitempty"`   // 自动拉取间隔秒数（60–86400）；0=默认 600
+}
+
+// ClientUpdateEffective 是 relay 当前实际向客户端下发的公告摘要。
+type ClientUpdateEffective struct {
+	LatestVersion string   `json:"latest_version,omitempty"`
+	DownloadURL   string   `json:"download_url,omitempty"`
+	ReleasePage   string   `json:"release_page,omitempty"`
+	AutoUpdate    bool     `json:"auto_update"`
+	Platforms     []string `json:"platforms,omitempty"` // 已就绪校验和的平台（已排序）
+}
+
+// ClientUpdateSyncState 是最近一次从上游源拉取客户端版本与校验和的状态。
+type ClientUpdateSyncState struct {
+	LastSyncAtMS    int64  `json:"last_sync_at_ms,omitempty"`
+	LastSuccessAtMS int64  `json:"last_success_at_ms,omitempty"`
+	LastSource      string `json:"last_source,omitempty"`
+	LastVersion     string `json:"last_version,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	InProgress      bool   `json:"in_progress"`
+}
+
+// ClientUpdateStatus 是 GET /v1/client-update 及写接口的响应。
+type ClientUpdateStatus struct {
+	// Managed 为 true 表示由动态策略接管；false 表示仍沿用启动参数或 --update-info-file。
+	Managed            bool                  `json:"managed"`
+	CanManage          bool                  `json:"can_manage"`
+	CannotManageReason string                `json:"cannot_manage_reason,omitempty"`
+	Config             ClientUpdateConfig    `json:"config"`
+	Effective          ClientUpdateEffective `json:"effective"`
+	Sync               ClientUpdateSyncState `json:"sync"`
+	DefaultSources     []string              `json:"default_sources,omitempty"`
+	DefaultDownloadURL string                `json:"default_download_url,omitempty"`
+	DefaultReleasePage string                `json:"default_release_page,omitempty"`
+}
+
+// ClientUpdateRequest 是 POST /v1/client-update 的请求体。
+type ClientUpdateRequest struct {
+	ClientUpdateConfig
+	Actor string `json:"actor,omitempty"`
+}
+
+// ClientUpdateSyncRequest 是 POST /v1/client-update/sync 的请求体。
+type ClientUpdateSyncRequest struct {
+	Actor string `json:"actor,omitempty"`
 }

@@ -50,7 +50,8 @@ type ShareMode struct {
 	serviceManaged bool
 	clientID       string
 	conflictHinted bool // 本轮冲突的醒目提示已打印过；注册成功后复位
-	updateHinted   bool // 新版本提示已打印过；重连再注册不重复刷屏
+	updateHinted      bool   // 新版本提示已打印过；重连再注册不重复刷屏
+	lastHintedVersion string // 最近一次打印过升级提示的版本号；心跳推来更新版本时允许再提示一次
 	// deprecatedHinted 低版本「即将停止服务」提醒已打印过。与 updateHinted 分开：
 	// 升级后 relay 不再下发 DeprecatedNotice，此时仍应能给出常规「有新版本」提示。
 	deprecatedHinted bool
@@ -1013,10 +1014,11 @@ func (s *ShareMode) register() error {
 		s.deprecatedHinted = true
 		s.printf("\n[警告] %s\n\n", resp.DeprecatedNotice)
 	}
-	if !s.updateHinted {
+	if !s.updateHinted || (resp.LatestVersion != "" && resp.LatestVersion != s.lastHintedVersion) {
 		downloadURL, releasePage := updateLinks(node, resp.UpdateInfo)
 		if n, ok := update.CheckSelf(version.Info(), resp.LatestVersion, downloadURL, releasePage); ok {
 			s.updateHinted = true
+			s.lastHintedVersion = resp.LatestVersion
 			s.printf("\n[提示] %s\n\n", n)
 		}
 	}
@@ -1476,6 +1478,7 @@ func (s *ShareMode) waitSessionReady(onToolHello func()) (*proto.SessionReady, e
 			}
 			return &ready, nil
 		case proto.MsgHeartbeat:
+			s.handleRelayHeartbeat(msg)
 			check = true
 		case proto.MsgToolHello:
 			// 会话重同步窗口（协助端重连 / session 切换）可能收到工具通道消息。
@@ -1857,7 +1860,7 @@ func (s *ShareMode) handleTunnel() error {
 				}
 			}
 		case proto.MsgHeartbeat:
-			// ignore
+			s.handleRelayHeartbeat(msg)
 		case proto.MsgError:
 			var errMsg proto.ErrorMessage
 			proto.DecodePayload(msg, &errMsg)
@@ -2079,8 +2082,36 @@ func desktopUseNotice(tool string) string {
 func (s *ShareMode) SetEnableDesktop(on bool) { s.enableDesktop = on }
 
 // SetSelfUpdate 注入自升级执行器（--self-update）；必须在 Run 之前调用。
-// 注入后每次注册响应里的 UpdateInfo 都交给它判断是否下载，IsIdle 用 s.Idle。
+// 注入后每次注册响应与心跳增量推送里的 UpdateInfo 都交给它判断是否下载，IsIdle 用 s.Idle。
 func (s *ShareMode) SetSelfUpdate(r *selfupdate.Runner) { s.selfUpdate = r }
+
+// handleRelayHeartbeat 处理来自 relay 的心跳回包：当 relay 附带了新的 UpdateInfo 时，
+// 同步更新升级提示并投递给自升级执行器（仅用于 relay 通道，绝不用于不可信的 P2P 隧道）。
+func (s *ShareMode) handleRelayHeartbeat(msg *proto.Message) {
+	if msg == nil || len(msg.Payload) == 0 {
+		return
+	}
+	var hb proto.Heartbeat
+	if err := proto.DecodePayload(msg, &hb); err != nil || hb.UpdateInfo == nil {
+		return
+	}
+	var node *directory.Node
+	if s.nodes != nil {
+		node = s.nodes.currentNode()
+	}
+	info := *hb.UpdateInfo
+	if info.LatestVersion != "" && info.LatestVersion != s.lastHintedVersion {
+		downloadURL, releasePage := updateLinks(node, info)
+		if n, ok := update.CheckSelf(version.Info(), info.LatestVersion, downloadURL, releasePage); ok {
+			s.updateHinted = true
+			s.lastHintedVersion = info.LatestVersion
+			s.printf("\n[提示] %s\n\n", n)
+		}
+	}
+	if s.selfUpdate != nil {
+		s.selfUpdate.Offered(selfUpdateInfo(node, info))
+	}
+}
 
 // Idle 报告当前是否没有协助会话在用：自升级只在空闲时切换。
 //

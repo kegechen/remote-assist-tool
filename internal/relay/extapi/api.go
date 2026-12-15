@@ -2,6 +2,8 @@ package extapi
 
 import (
 	"net/http"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/remote-assist/tool/internal/relay"
@@ -46,6 +48,8 @@ type apiOptions struct {
 	Blocklist BlocklistBackend
 	// Joins 是暂停新 join；nil = 不提供（能力列表不报，接口不存在）。
 	Joins JoinsBackend
+	// ClientUpdate 是客户端版本下发管理；nil = 不提供。
+	ClientUpdate ClientUpdateBackend
 	// Audit 写一条写操作审计；nil = writeAudit（ext_request，经 internal/logger）。
 	Audit func(auditRecord)
 }
@@ -54,12 +58,7 @@ type apiOptions struct {
 type api struct {
 	opt    apiOptions
 	caps   []string
-	routes map[string]route
-}
-
-type route struct {
-	method string
-	handle http.HandlerFunc
+	routes map[string]map[string]http.HandlerFunc
 }
 
 func newAPI(opt apiOptions) *api {
@@ -69,7 +68,7 @@ func newAPI(opt apiOptions) *api {
 	if opt.Audit == nil {
 		opt.Audit = writeAudit
 	}
-	a := &api{opt: opt, routes: make(map[string]route)}
+	a := &api{opt: opt, routes: make(map[string]map[string]http.HandlerFunc)}
 	// 能力按 /v1/info 示例的顺序列出，与注册的路由一一对应。
 	a.handle(http.MethodGet, relayext.PathInfo, a.handleInfo)
 	a.handle(http.MethodGet, relayext.PathStatus, a.handleStatus)
@@ -79,26 +78,40 @@ func newAPI(opt apiOptions) *api {
 	a.registerBlocklist()
 	a.registerJoins()
 	a.registerEvents()
+	a.registerClientUpdate()
 	return a
 }
 
 func (a *api) handle(method, path string, h http.HandlerFunc) {
-	a.routes[path] = route{method: method, handle: h}
+	a.handleMethod(method, path, h)
+}
+
+func (a *api) handleMethod(method, path string, h http.HandlerFunc) {
+	if a.routes[path] == nil {
+		a.routes[path] = make(map[string]http.HandlerFunc)
+	}
+	a.routes[path][method] = h
 }
 
 // ServeHTTP 按路径与方法分发。
 func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rt, ok := a.routes[r.URL.Path]
+	methods, ok := a.routes[r.URL.Path]
 	if !ok {
 		writeError(w, http.StatusNotFound, relayext.CodeNotFound, msgNotFound)
 		return
 	}
-	if r.Method != rt.method {
-		w.Header().Set("Allow", rt.method)
+	h, ok := methods[r.Method]
+	if !ok {
+		allow := make([]string, 0, len(methods))
+		for m := range methods {
+			allow = append(allow, m)
+		}
+		sort.Strings(allow)
+		w.Header().Set("Allow", strings.Join(allow, ", "))
 		writeError(w, http.StatusMethodNotAllowed, relayext.CodeInvalidArgument, msgMethodNotAllowed)
 		return
 	}
-	rt.handle(w, r)
+	h(w, r)
 }
 
 // handleInfo GET /v1/info：版本、能力、启动标识、启动时间、监听配置与事件日志状态。

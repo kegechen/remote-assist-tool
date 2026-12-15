@@ -168,15 +168,16 @@ func (h *Host) Open(ctx context.Context) error {
 
 	c := h.cfg
 	opt := apiOptions{
-		Backend:     h.srv,
-		Events:      l,
-		Version:     c.Events.Version,
-		BootID:      c.Events.BootID,
-		StartedAtMs: c.Events.StartedAtMs,
-		Listen:      c.ListenInfo,
-		NodeMode:    c.NodeMode,
-		Clock:       c.Events.Clock,
-		Joins:       h.srv,
+		Backend:      h.srv,
+		Events:       l,
+		Version:      c.Events.Version,
+		BootID:       c.Events.BootID,
+		StartedAtMs:  c.Events.StartedAtMs,
+		Listen:       c.ListenInfo,
+		NodeMode:     c.NodeMode,
+		Clock:        c.Events.Clock,
+		Joins:        h.srv,
+		ClientUpdate: h.srv,
 	}
 	if h.srv.Blocklist() != nil {
 		opt.Blocklist = h.srv
