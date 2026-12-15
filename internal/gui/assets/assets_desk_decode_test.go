@@ -75,12 +75,13 @@ globalThis.__setDeskTab = function () { activeTab = 'desk'; };
 	harness.WriteString(";\n")
 	harness.WriteString(driver)
 
-	f := filepath.Join(t.TempDir(), name)
+	tmpDir := t.TempDir()
+	f := filepath.Join(tmpDir, name)
 	if err := os.WriteFile(f, []byte(harness.String()), 0o600); err != nil {
 		t.Fatalf("写 harness 失败: %v", err)
 	}
 	cmd := exec.Command(node, f)
-	cmd.Env = append(os.Environ(), "TZ=UTC")
+	cmd.Env = append(os.Environ(), "TZ=UTC", "RA_TMP_DIR="+tmpDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("页面级验证失败:\n%s\n%v", string(out), err)
@@ -89,7 +90,7 @@ globalThis.__setDeskTab = function () { activeTab = 'desk'; };
 }
 
 const deskDecodeDriver = `
-const f = path.join(os.tmpdir(), 'ra_dec_' + process.pid + '.mjs');
+const f = path.join(process.env.RA_TMP_DIR || os.tmpdir(), 'ra_dec_' + process.pid + '.mjs');
 writeFileSync(f, SRC);
 try { await import(pathToFileURL(f).href); }
 catch (e) { say('FAIL: script 顶层执行失败 → ' + e.constructor.name + ': ' + e.message); process.exit(1); }
@@ -253,7 +254,7 @@ process.exit(0);
 `
 
 const deskDecodeWatchdogDriver = `
-const f = path.join(os.tmpdir(), 'ra_wd_' + process.pid + '.mjs');
+const f = path.join(process.env.RA_TMP_DIR || os.tmpdir(), 'ra_wd_' + process.pid + '.mjs');
 writeFileSync(f, SRC);
 try { await import(pathToFileURL(f).href); }
 catch (e) { say('FAIL: script 顶层执行失败 → ' + e.constructor.name + ': ' + e.message); process.exit(1); }
@@ -359,7 +360,7 @@ process.exit(0);
 // 后台→等过一个看门狗窗口（约 1.2s 缩短验证）→断言失败计数没有被推进（仍停在 1，
 // 即没有因为静止/后台再记一次失败而触发 2s 退避）。
 const deskDecodeWatchdogHiddenDriver = `
-const f = path.join(os.tmpdir(), 'ra_wdh_' + process.pid + '.mjs');
+const f = path.join(process.env.RA_TMP_DIR || os.tmpdir(), 'ra_wdh_' + process.pid + '.mjs');
 writeFileSync(f, SRC);
 try { await import(pathToFileURL(f).href); }
 catch (e) { say('FAIL: script 顶层执行失败 → ' + e.constructor.name + ': ' + e.message); process.exit(1); }

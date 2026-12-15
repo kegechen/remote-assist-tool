@@ -210,12 +210,14 @@ func (t *DesktopStreamTool) Name() string { return "desktop_stream" }
 // 顶掉会破坏参考链）。光标帧本身只表达"当前指针在哪"，旧位置被新位置覆盖是无害的，
 // 所以它用**最新覆盖、无需背压**的游标槽，与画面帧的"最新覆盖 + 丢帧置全帧"语义彻底分开。
 type desktopLatestMailbox struct {
-	mu      sync.Mutex
-	pending []byte // 画面帧 / 心跳
-	cursor  []byte // 至多一帧待发光标（RATC），新覆盖旧
-	notify  chan struct{}
-	space   chan struct{} // 画面槽腾空
-	closed  bool
+	mu             sync.Mutex
+	pending        []byte // 画面帧 / 心跳
+	cursor         []byte // 至多一帧待发光标（RATC），新覆盖旧
+	cursorHasShape bool   // 当前滞留在 cursor 槽的包是否携带新形状（未被 take 前不得被 KeepShape 覆盖）
+	lastWasCursor  bool   // 两槽均有数据时与画面帧 1:1 交替发送，防止弱网晃鼠标饿死画面
+	notify         chan struct{}
+	space          chan struct{} // 画面槽腾空
+	closed         bool
 }
 
 func newDesktopLatestMailbox() *desktopLatestMailbox {
@@ -245,18 +247,32 @@ func (m *desktopLatestMailbox) put(pkt []byte) (dropped bool) {
 // 它只是"指针现在在哪"，被更新的采样覆盖无害；也不占画面槽，因此绝不会顶掉待发的画面帧。
 // 返回 false 表示邮箱已关闭（流已结束），调用方不必更新"上次已发"记录。
 func (m *desktopLatestMailbox) putCursor(pkt []byte) bool {
+	return m.putCursorShape(pkt, false)
+}
+
+// putCursorShape 与 putCursor 相同，额外标记本包是否携带了新形状位图。
+func (m *desktopLatestMailbox) putCursorShape(pkt []byte, hasShape bool) bool {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return false
 	}
 	m.cursor = pkt
+	m.cursorHasShape = hasShape
 	m.mu.Unlock()
 	select {
 	case m.notify <- struct{}{}:
 	default:
 	}
 	return true
+}
+
+// hasPendingCursorShape 报告光标槽里是否仍压着一帧尚未发出的新形状位图。
+// 为真时调用方不能用 KeepShape 覆盖它，否则前端还没收到新形状就被覆盖成复用帧。
+func (m *desktopLatestMailbox) hasPendingCursorShape() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cursor != nil && m.cursorHasShape
 }
 
 // putBlocking 用于 H.264/H.265 视频帧：绝不覆盖丢弃未发出的 P 帧（否则会破坏参考链导致
@@ -305,18 +321,20 @@ func (m *desktopLatestMailbox) close() {
 func (m *desktopLatestMailbox) take(ctx context.Context) ([]byte, bool) {
 	for {
 		m.mu.Lock()
-		// 光标帧优先于画面帧：它更轻、更实时，且不与画面帧争抢顺序（前端按魔数分流）。
-		// 取走光标后直接返回；若画面槽还有帧，调用方下一次 take 会在循环顶部直接命中
-		// m.pending，不依赖 notify（notify 可能已被之前的 put 用掉，那也无妨）。
-		if m.cursor != nil {
+		// 光标帧优先于画面帧，但两槽均有数据时与画面帧 1:1 交替发送：
+		// 若无条件优先光标，弱网下持续移动鼠标会不断重填 m.cursor，导致 m.pending 永久饥饿（0 fps）。
+		if m.cursor != nil && (m.pending == nil || !m.lastWasCursor) {
 			pkt := m.cursor
 			m.cursor = nil
+			m.cursorHasShape = false
+			m.lastWasCursor = true
 			m.mu.Unlock()
 			return pkt, true
 		}
 		if m.pending != nil {
 			pkt := m.pending
 			m.pending = nil
+			m.lastWasCursor = false
 			m.mu.Unlock()
 			select {
 			case m.space <- struct{}{}:
@@ -469,9 +487,11 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	// 旧前端遇到不认识的 RATC 会直接终止整条流，所以"没通告就完全不发"是硬约束。
 	// 会话取 ctx 里的快照（agent 派发时放入），不是包级变量——多会话并发时不串。
 	cursorOn := false
+	cursorCacheOn := false
 	if ops.Cursor != nil {
 		if sess, ok := proto.SessionContext(ctx); ok {
 			cursorOn = sess.DeskCursor
+			cursorCacheOn = sess.DeskCursorCache
 		}
 	}
 	var (
@@ -483,16 +503,17 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		lastShape    uint64        // 上次发过的形状哈希（0=nil/无形状），变化才重发形状
 		cursorPrimed bool          // 是否已发过至少一帧光标（首帧无条件发，让前端一开始就知道指针在哪）
 	)
-	// maybeCursor 按需发一帧光标。采样与上次完全一致就不发——静止桌面每轮都调到这里，
-	// 无条件发会以帧率刷出大量无意义的光标帧，白白占上行。形状同样按哈希去重：
-	// 坐标没动但形状变了（拖窗口边缘、切换控件）也要发，否则前端看不到光标变化。
-	maybeCursor := func() {
+	// maybeCursor 按需发一帧光标，返回本次是否确实发出了新光标（静止画面下用于清零 idleRounds，
+	// 防止持续移动鼠标时 5 帧后跌至 20Hz）。采样与上次完全一致就不发。
+	// 当对端支持 CapDeskCursorCache 且形状未变（且邮箱里没有压着未发出的新形状）时，
+	// 只发 34 字节 KEEP_SHAPE 紧凑帧，避免 60fps 下重复发送未压缩 RGBA 位图。
+	maybeCursor := func() bool {
 		if !cursorOn {
-			return
+			return false
 		}
 		x, y, visible, cw, ch, ok := ops.Cursor(a.Display)
 		if !ok {
-			return
+			return false
 		}
 		// 形状可选：有就随帧带上（v2），没有就退回 v1 坐标帧。
 		var shape CursorShapeInfo
@@ -508,26 +529,36 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			x == lastCursor.X && y == lastCursor.Y && visible == lastCursor.Visible &&
 			clampU16(cw) == lastCursor.ScreenW && clampU16(ch) == lastCursor.ScreenH &&
 			shapeHash == lastShape {
-			return
+			return false
 		}
 		cursorSeq++
 		c := DesktopCursor{Display: a.Display, Seq: cursorSeq, X: x, Y: y, Visible: visible,
 			ScreenW: clampU16(cw), ScreenH: clampU16(ch),
 			HotX: shape.HotX, HotY: shape.HotY}
 		var pkt []byte
+		sentFullShape := false
 		if hasShape {
-			c.Shape, c.ShapeW, c.ShapeH, c.ShapeColor = shape.Pix, shape.W, shape.H, shape.Color
-			pkt = EncodeDesktopCursorFrameV2(c)
+			if cursorCacheOn && cursorPrimed && shapeHash == lastShape && lastShape != 0 && !mb.hasPendingCursorShape() {
+				c.KeepShape = true
+				pkt = EncodeDesktopCursorFrameV2(c)
+			} else {
+				c.Shape, c.ShapeW, c.ShapeH, c.ShapeColor = shape.Pix, shape.W, shape.H, shape.Color
+				pkt = EncodeDesktopCursorFrameV2(c)
+				// 只有真正编码成了带形状的 v2 帧才标 sentFullShape（超限退回 v1 时为 false）。
+				sentFullShape = len(pkt) > desktopCursorV2HeaderSize
+			}
 		} else {
 			pkt = EncodeDesktopCursorFrame(c)
 		}
 		// 光标帧走独立的游标槽：不会被画面帧/心跳覆盖顶掉（否则指针僵在旧位置），也不会
 		// 反过去顶掉待发画面帧。只在真正入槽成功后才记"上次已发"，否则下次还会重发。
-		if mb.putCursor(pkt) {
+		if mb.putCursorShape(pkt, sentFullShape) {
 			lastCursor = c
 			lastShape = shapeHash
 			cursorPrimed = true
+			return true
 		}
+		return false
 	}
 
 	for {
@@ -619,8 +650,11 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				mb.put(hb)
 				lastSendAt = time.Now()
 			}
-			// 画面静止时也要发光标：纯移动鼠标不产生画面帧，不在这里补发指针就跟不上。
-			maybeCursor()
+			// 画面静止时也要发光标：纯移动鼠标不产生画面帧，不在这里补发指针就跟不上；
+			// 若本次发出了新光标则清零 idleRounds，避免静止桌面快速移动鼠标时 5 帧后跌到 20Hz。
+			if maybeCursor() {
+				idleRounds = 0
+			}
 			poll := frameInterval
 			if ops.CaptureHint == nil && ops.CaptureScaledHint == nil {
 				backoff := desktopWaitPollNoHint * time.Duration(idleRounds+1)

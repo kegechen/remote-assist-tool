@@ -1126,7 +1126,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // 的错配（那会让 share 发出旧页面不认识的 RATC 帧、被打黑屏）。cli 侧只在收到本声明时
 // 才把对应能力并入 hello，见 cmd/remote frontendCapsEnv。
 func frontendCapabilities() []string {
-	return []string{proto.CapDeskCursor}
+	return []string{proto.CapDeskCursor, proto.CapDeskCursorCache}
 }
 
 // frontendCapsEnv 是把页面能力传给 help 子进程的环境变量名。必须用环境变量而不是命令行

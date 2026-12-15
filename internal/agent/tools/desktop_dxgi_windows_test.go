@@ -76,6 +76,24 @@ func TestDXGICursorSample(t *testing.T) {
 	if x != 123 || y != 456 || visible {
 		t.Fatalf("采样不一致: (%d,%d) visible=%v", x, y, visible)
 	}
+
+	// lastMouse==0 表示本帧无鼠标更新、PointerPosition 无效：不得覆盖旧光标状态。
+	d.noteFramePointer(1, 200, 300, 1)
+	d.noteFramePointer(0, 0, 0, 0)
+	x, y, visible, _, _, ok = dxgiCursorSample(99)
+	if !ok || x != 200 || y != 300 || !visible {
+		t.Fatalf("lastMouse==0 不应覆盖已有光标，实际 (%d,%d) visible=%v", x, y, visible)
+	}
+
+	// DXGI PointerPosition 是位图左上角（靠近左/上边缘时合法为负）：有形状时应加上 HotSpot
+	// 还原为真实热点坐标，避免与前端 hotX/hotY 扣减双重偏移。
+	d.shapePix = make([]byte, 4)
+	d.shapeHotX, d.shapeHotY = 16, 16
+	d.noteCursor(-10, -4, 1)
+	x, y, visible, _, _, ok = dxgiCursorSample(99)
+	if !ok || x != 6 || y != 12 || !visible {
+		t.Fatalf("位图左上角(-10,-4)+热点(16,16) 应还原为 (6,12)，实际 (%d,%d)", x, y)
+	}
 }
 
 func TestDXFailedHR(t *testing.T) {

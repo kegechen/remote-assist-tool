@@ -54,12 +54,13 @@ globalThis.__setDeskTab = function () { activeTab = 'desk'; };
 	harness.WriteString(";\n")
 	harness.WriteString(deskCursorDriver)
 
-	f := filepath.Join(t.TempDir(), "desk_cursor_harness.mjs")
+	tmpDir := t.TempDir()
+	f := filepath.Join(tmpDir, "desk_cursor_harness.mjs")
 	if err := os.WriteFile(f, []byte(harness.String()), 0o600); err != nil {
 		t.Fatalf("写 harness 失败: %v", err)
 	}
 	cmd := exec.Command(node, f)
-	cmd.Env = append(os.Environ(), "TZ=UTC")
+	cmd.Env = append(os.Environ(), "TZ=UTC", "RA_TMP_DIR="+tmpDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("光标帧验证失败:\n%s\n%v", string(out), err)
@@ -68,7 +69,7 @@ globalThis.__setDeskTab = function () { activeTab = 'desk'; };
 }
 
 const deskCursorDriver = `
-const f = path.join(os.tmpdir(), 'ra_cur_' + process.pid + '.mjs');
+const f = path.join(process.env.RA_TMP_DIR || os.tmpdir(), 'ra_cur_' + process.pid + '.mjs');
 writeFileSync(f, SRC);
 try { await import(pathToFileURL(f).href); }
 catch (e) { say('FAIL: script 顶层执行失败 → ' + e.constructor.name + ': ' + e.message); process.exit(1); }
@@ -119,19 +120,33 @@ function cursorFrameV2(display, seq, x, y, visible, sw, sh, sw2, sh2, hotX, hotY
   for (let i = 0; i < slen; i++) buf[34 + i] = 0x80;
   return buf;
 }
+// v2 形状复用紧凑帧（34 字节，KEEP_SHAPE=8，不含像素）：仅更新坐标，客户端复用上次缓存的形状。
+function cursorFrameV2Keep(display, seq, x, y, visible, sw, sh) {
+  const buf = new Uint8Array(34);
+  buf[0] = 82; buf[1] = 65; buf[2] = 84; buf[3] = 67; // RATC
+  buf[4] = 2; buf[5] = (visible ? 1 : 0) | 8;          // 版本2 + KEEP_SHAPE
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(8, display, false);
+  dv.setUint16(12, seq, false);
+  dv.setInt32(14, x, false); dv.setInt32(18, y, false);
+  dv.setUint16(26, sw || 0, false); dv.setUint16(28, sh || 0, false);
+  return buf;
+}
 const withLen = u8 => { const out = new Uint8Array(4 + u8.byteLength); new DataView(out.buffer).setUint32(0, u8.byteLength, false); out.set(u8, 4); return out; };
 const streams = [];
 function makePushStream() {
-  const q = []; let waiter = null;
+  const q = []; let waiter = null; let closed = false;
   const st = {
     push(u8) { if (waiter) { const w = waiter; waiter = null; w.resolve({ value: withLen(u8), done: false }); } else q.push(u8); },
+    close() { closed = true; if (waiter) { const w = waiter; waiter = null; w.resolve({ value: undefined, done: true }); } },
     getReader() {
       return {
         read() {
           if (q.length) return Promise.resolve({ value: withLen(q.shift()), done: false });
+          if (closed) return Promise.resolve({ value: undefined, done: true });
           return new Promise((resolve) => { waiter = { resolve }; });
         },
-        cancel() { return Promise.resolve(); },
+        cancel() { closed = true; return Promise.resolve(); },
       };
     },
   };
@@ -155,22 +170,29 @@ globalThis.fetch = async (p, opts) => {
   return { ok: true, json: async () => ({ ok: true, result: { content: [{ type: 'text', text: '{}' }] } }) };
 };
 
-// 画布：记录绘制调用次数，用来验证「光标帧不推进画面帧」。
+// 画布：主画布 #deskCv 只记录画面绘制次数（验证光标不污染主画布、不推进画面绘制）；
+// 光标叠加层 #deskCurCv 记录 clearRect、默认箭头落点 moveTo 与 v2 形状 drawImage。
 const draws = { n: 0 };
-// 记录每次箭头落点，用来验证坐标缩放（B2）。ctx2d.moveTo 是箭头起点，即最终 x/y。
+const curClears = { n: 0 };
 const lastMove = { x: null, y: null };
-const ctx2d = { drawImage() { draws.n++; }, moveTo(x, y) { lastMove.x = x; lastMove.y = y; }, setTransform() {}, reset() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {} };
-// v2 形状绘制路径用：记录 drawImage 的落点与尺寸。
 const lastImg = { x: null, y: null, w: null, h: null };
-const offCtx = { putImageData() {}, drawImage() {} };
+const ctx2d = { drawImage() { draws.n++; }, setTransform() {}, reset() {}, clearRect() {}, save() {}, restore() {} };
+const curCtx2d = {
+  clearRect() { curClears.n++; },
+  moveTo(x, y) { lastMove.x = x; lastMove.y = y; },
+  drawImage(img, x, y, w, h) { if (x !== undefined) { lastImg.x = x; lastImg.y = y; lastImg.w = w; lastImg.h = h; } },
+  setTransform() {}, reset() {}, save() {}, restore() {}, beginPath() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {},
+};
+const putImgCalls = { n: 0 };
+const offCtx = { putImageData() { putImgCalls.n++; }, drawImage() {} };
 const offMock = { width: 0, height: 0, getContext() { return offCtx; } };
 globalThis.document = globalThis.document || {};
 document.createElement = () => offMock;
-ctx2d.drawImage = function(img, x, y, w, h) { draws.n++; if (x !== undefined) { lastImg.x = x; lastImg.y = y; lastImg.w = w; lastImg.h = h; } };
 globalThis.ImageData = class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } };
 const cvMock = { width: 640, height: 360, style: {}, dataset: {}, classList: { add() {}, remove() {}, contains() { return false } }, getContext() { return ctx2d; }, addEventListener() {}, removeEventListener() {}, getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 360 }; }, focus() {} };
+const curCvMock = { width: 640, height: 360, style: {}, dataset: {}, classList: { add() {}, remove() {}, contains() { return false } }, getContext() { return curCtx2d; } };
 const realQ = document.querySelector;
-document.querySelector = (s) => (s === '#deskCv' ? cvMock : realQ(s));
+document.querySelector = (s) => (s === '#deskCv' ? cvMock : (s === '#deskCurCv' ? curCvMock : realQ(s)));
 
 const ICF = globalThis.__deskIsCursorFrame, TAKE = globalThis.__deskTakeCursor;
 need(ICF(cursorFrame(0, 1, 0, 0, true)) === true, '应识别 RATC 光标帧');
@@ -199,11 +221,13 @@ decs[0].init.output({ displayWidth: 640, displayHeight: 360, close() {} });
 const drawnAfterVideo = draws.n;
 need(drawnAfterVideo >= 1, '首个画面帧应绘制一次，实际 ' + drawnAfterVideo);
 
-// 光标帧：解析并记下，不推进画面、不参与 seqGap
+// 光标帧：解析并记下，只画在独立叠加层 #deskCurCv（每次先 clearRect），绝不污染主画布 #deskCv。
+const clearsBeforeMove = curClears.n;
 s0.push(cursorFrame(0, 5, 100, 200, true, 1280, 720));
 await sleep(30);
 need(desk.cursor && desk.cursor.x === 100 && desk.cursor.y === 200 && desk.cursor.visible === true, '光标采样未记录: ' + JSON.stringify(desk.cursor));
-need(draws.n === drawnAfterVideo, '光标帧不应推进画面绘制，实际多画了 ' + (draws.n - drawnAfterVideo) + ' 次');
+need(draws.n === drawnAfterVideo, '光标帧不应推进主画布绘制，实际多画了 ' + (draws.n - drawnAfterVideo) + ' 次');
+need(curClears.n > clearsBeforeMove, '独立光标层每次绘制前必须 clearRect 防拖尾');
 
 // 坐标缩放（B2）：画布 640x360、显示器物理 1280x720（正好 2 倍缩放）。物理坐标 (100,200)
 // 应落在画布 (50,100)；若直接把物理坐标当画布坐标用，会落在 (100,200)，偏差一倍。
@@ -220,70 +244,98 @@ s0.push(cursorFrame(0, 3, 1, 1, true, 1280, 720));
 await sleep(30);
 need(desk.cursor.x === 1200 && desk.cursor.y === 600, '旧光标帧不应覆盖新位置，实际 ' + JSON.stringify(desk.cursor));
 
-// 跨流复位（S1）：重开流后 cursorSeq 从 0 重新计数。若旧流已把游标推到很大，新流若不复位，
-// 从 1 开始的小 seq 会全被当陈旧帧丢弃，指针冻结。这里把游标推到 40000 后模拟重开流
-// （代码里 deskRunBinaryStream 每轮开头会 desk.curSeq=0;desk.cursor=null;desk.cursorSw=0;
-// desk.cursorSh=0），再喂小 seq 必须被接受。
-s0.push(cursorFrame(0, 40000, 300, 400, true, 1280, 720));
+// 跨流复位（真实结束旧流进入下一轮，而非手写赋值自证）：旧流 cursorSeq 已推高且 cursorSw/Sh
+// 曾被设为 9999，关闭 s0 后 deskRunBinaryStream 进入新一轮（sleep 500ms 后重开 s1），自动复位
+// curSeq=-1、cursorSw=0、cursorSh=0。新流推小 seq 且 cw=0 时，必须按本轮 desk.sw=1280 换算落点！
+desk.cursorSw = 9999; desk.cursorSh = 9999;
+s0.push(cursorFrame(0, 30000, 300, 400, true, 9999, 9999));
 await sleep(30);
-desk.curSeq = 0; desk.cursor = null; desk.cursorSw = 0; desk.cursorSh = 0; // 模拟新一轮开流的完整复位
-s0.push(cursorFrame(0, 1, 7, 9, true, 1280, 720));
+s0.close();
+await sleep(650);
+need(streams.length === 2, '旧流结束后应自动进入新一轮建流 s1，实际 streams=' + streams.length);
+const s1 = streams[streams.length - 1];
+s1.push(cursorFrame(0, 2, 640, 360, true, 0, 0)); // 小 seq + cw=0（走 desk.sw=1280, desk.sh=720）
 await sleep(30);
-need(desk.cursor && desk.cursor.x === 7 && desk.cursor.y === 9, '重开流后小 seq 应被接受，实际 ' + JSON.stringify(desk.cursor));
+need(desk.cursor && desk.cursor.x === 640 && desk.cursor.y === 360, '真实重开流后小 seq 应被接受，实际 ' + JSON.stringify(desk.cursor));
+need(lastMove.x === 320 && lastMove.y === 180, '复位清空旧 cursorSw=9999 后应按 desk.sw=1280 换算为 (320,180)，实际 (' + lastMove.x + ',' + lastMove.y + ')');
 
-// 复位清掉 cursorSw/Sh 的语义（应修 #2）：上一轮流来自不同分辨率的显示器、本轮光标帧未带
-// 物理尺寸（cw=0）时，换算必须退回本轮流自身的 desk.sw/desk.sh，而不是沿用旧流的 cursorSw/Sh。
-// 若复位漏清 cursorSw/Sh，这里会把旧值当成本轮物理宽算出错误落点。
-desk.cursorSw = 9999; desk.cursorSh = 9999; desk.curSeq = 0; desk.cursor = null; desk.cursorSw = 0; desk.cursorSh = 0;
-s0.push(cursorFrame(0, 2, 640, 360, true, 0, 0)); // 不带物理尺寸
-await sleep(30);
-need(desk.cursor && desk.cursor.x === 640 && desk.cursor.y === 360, '复位后应记录光标采样，实际 ' + JSON.stringify(desk.cursor));
-
-// u16 回绕：游标已接近上限时，新纪元从 0 重来也必须被接受（否则指针会永久僵住）。
-// 真实后端在整次推流内单调递增，会自然路过回绕点；页面级重连时游标残留在旧值同理。
-s0.push(cursorFrame(0, 40000, 300, 400, true, 1280, 720));
+// u16 回绕与跨越点去重：按 < 半圈步进推进至 65535 → 0 → 1 后，双 lane 迟到的 65535 必须被拒绝
+// （不能因 curSeq=0 falsy 或 65535>1 放行）。
+s1.push(cursorFrame(0, 30000, 300, 400, true, 1280, 720));
 await sleep(30);
 need(desk.cursor.x === 300 && desk.cursor.y === 400, '大 seq 应被接受，实际 ' + JSON.stringify(desk.cursor));
-s0.push(cursorFrame(0, 5, 500, 600, true, 1280, 720));
+s1.push(cursorFrame(0, 60000, 305, 405, true, 1280, 720));
 await sleep(30);
-need(desk.cursor.x === 500 && desk.cursor.y === 600, '回绕后的小 seq 应被接受，实际 ' + JSON.stringify(desk.cursor));
+s1.push(cursorFrame(0, 65535, 310, 410, true, 1280, 720));
+await sleep(30);
+s1.push(cursorFrame(0, 0, 320, 420, true, 1280, 720));
+await sleep(30);
+need(desk.cursor.x === 320 && desk.cursor.y === 420 && desk.curSeq === 0, '回绕到 seq=0 应被接受，实际 ' + JSON.stringify(desk.cursor));
+s1.push(cursorFrame(0, 65535, 9, 9, true, 1280, 720));
+await sleep(30);
+need(desk.cursor.x === 320 && desk.curSeq === 0, 'seq=0 时迟到的 65535 必须被丢弃，实际 curSeq=' + desk.curSeq);
+s1.push(cursorFrame(0, 1, 500, 600, true, 1280, 720));
+await sleep(30);
+s1.push(cursorFrame(0, 65535, 8, 8, true, 1280, 720));
+await sleep(30);
+need(desk.cursor.x === 500 && desk.curSeq === 1, 'seq=1 时迟到的 65535 必须被丢弃，实际 curSeq=' + desk.curSeq);
+
+// 光标转不可见时必须清空独立光标层，不留残影。
+const clearsBeforeHide = curClears.n;
+const moveBeforeHide = lastMove.x;
+s1.push(cursorFrame(0, 2, 500, 600, false, 1280, 720));
+await sleep(30);
+need(curClears.n > clearsBeforeHide && lastMove.x === moveBeforeHide, '隐藏光标应清空叠加层且不再绘制箭头');
+s1.push(cursorFrame(0, 5, 500, 600, true, 1280, 720));
+await sleep(30);
 
 // 坏光标帧（长度不足）只丢这一帧，画面流继续
-s0.push(new Uint8Array([82, 65, 84, 67, 1]));
+s1.push(new Uint8Array([82, 65, 84, 67, 1]));
 await sleep(30);
 need(globalThis.__desk.streamUnsupported !== true, '坏光标帧不应触发回落');
 need(desk.cursor.x === 500, '坏光标帧不应清掉已有指针');
 
 // 后续画面帧仍能正常解码（证明光标帧没有把流终止）
-s0.push(frame(H264, KEY, 2, 16));
+s1.push(frame(H264, KEY, 2, 16));
 await sleep(30);
-decs[0].init.output({ displayWidth: 1280, displayHeight: 720, close() {} });
+decs[decs.length - 1].init.output({ displayWidth: 1280, displayHeight: 720, close() {} });
 need(draws.n > drawnAfterVideo, '光标帧之后的画面帧仍应被解码绘制');
 
-// v2 形状：带 2x2 形状、热点 (1,1)，物理 (200,200)、画布 640x360 / 物理 1280x720（0.5 缩放）。
-// 期望走 drawImage（不是画默认箭头 moveTo），落点 = 物理*0.5 - 热点*0.5 = (100,100)-(0.5,0.5)
-//   → x=99.5, y=99.5，尺寸 2*0.5 x 2*0.5 = 1x1。
-desk.curSeq = 0; desk.cursor = null;
+// v2 形状 + KEEP_SHAPE 复用：带 2x2 形状、热点 (1,1)，物理 (200,200)、画布 640x360 / 物理 1280x720（0.5 缩放）。
+// 期望走 drawImage（不是画默认箭头 moveTo），落点 = (99.5, 99.5)，尺寸 1x1；
+// 随后收到 34 字节 KEEP_SHAPE 帧移动到 (400, 300) 时：必须复用上次形状（落点 (199.5, 149.5)）且不重复 putImageData；
+// 之后收到 v1 帧时：清空缓存退回默认箭头。
+desk.curSeq = -1; desk.cursor = null;
 const beforeShape = lastMove.x;
-// 之前的视频输出把画布设到了 1280x720；这里显式设回 640x360，才能验证 0.5 缩放路径。
+const beforeVideoDraws = draws.n;
+const beforePutImg = putImgCalls.n;
 cvMock.width = 640; cvMock.height = 360;
-s0.push(cursorFrameV2(0, 10, 200, 200, true, 1280, 720, 2, 2, 1, 1));
+s1.push(cursorFrameV2(0, 10, 200, 200, true, 1280, 720, 2, 2, 1, 1));
 await sleep(30);
 need(desk.cursor && desk.cursor.shape && desk.cursor.shape.w === 2 && desk.cursor.shape.h === 2, 'v2 形状应被解析: ' + JSON.stringify(desk.cursor && desk.cursor.shape));
 need(lastImg.x === 99.5 && lastImg.y === 99.5, 'v2 形状应按 hotX/hotY 对齐热点，实际 (' + lastImg.x + ',' + lastImg.y + ')，期望 (99.5,99.5)');
 need(lastImg.w === 1 && lastImg.h === 1, 'v2 形状应按缩放绘制，实际 ' + lastImg.w + 'x' + lastImg.h + '，期望 1x1');
 need(lastMove.x === beforeShape, 'v2 有形状时不应走默认箭头路径');
+need(draws.n === beforeVideoDraws, 'v2 光标形状应画在独立叠加层，不应触碰主画布 #deskCv');
+need(putImgCalls.n === beforePutImg + 1, '收到新形状应上传一次 putImageData，实际 ' + (putImgCalls.n - beforePutImg));
+
+s1.push(cursorFrameV2Keep(0, 11, 400, 300, true, 1280, 720));
+await sleep(30);
+need(desk.cursor && desk.cursor.shape && desk.cursor.shape.w === 2, 'KEEP_SHAPE 应复用缓存形状');
+need(lastImg.x === 199.5 && lastImg.y === 149.5, 'KEEP_SHAPE 落点应为 (199.5,149.5)，实际 (' + lastImg.x + ',' + lastImg.y + ')');
+need(putImgCalls.n === beforePutImg + 1, 'KEEP_SHAPE 复用形状不得重复调 putImageData，实际 ' + (putImgCalls.n - beforePutImg));
 
 // 回归：v2 帧长 30~33 字节（恰好够 v1 长度、不够 v2 头的 34）且带 HAS_SHAPE 标志时，
 // 绝不能因 DataView 越界抛异常而终止整条流。构造一个这样的短帧，喂进去后流必须继续
-// 出货（后续正常光标帧仍被处理），且光标坐标不受影响（坏帧只丢这一帧）。
+// 出货（后续正常光标帧仍被处理），且光标坐标不受影响（丢弃形状、保留坐标）。
 {
   const shortV2 = cursorFrameV2(0, 20, 300, 300, true, 1280, 720, 2, 2, 1, 1).slice(0, 32);
-  desk.curSeq = 0;
-  s0.push(shortV2);
+  desk.curSeq = -1;
+  s1.push(shortV2);
   await sleep(30);
+  need(!desk.cursor.shape, 'v2 短帧应清空形状退回默认箭头');
   // 短帧不应把整条流终止：再推一帧正常光标，仍应被解析。
-  s0.push(cursorFrame(0, 21, 111, 222, true, 1280, 720));
+  s1.push(cursorFrame(0, 21, 111, 222, true, 1280, 720));
   await sleep(30);
   need(desk.cursor && desk.cursor.x === 111 && desk.cursor.y === 222, 'v2 短帧后流应继续，后续光标帧应被处理，实际 ' + JSON.stringify(desk.cursor));
 }

@@ -24,6 +24,9 @@ type Session struct {
 	// 只有它为 true，desktop_stream 才会往流里插入 RATC 帧；否则一律不发，旧前端不受影响。
 	// 零值 false 即是"不发"，对旧端天然安全。
 	DeskCursor bool
+	// DeskCursorCache 对端是否通告了 CapDeskCursorCache（支持 RATC v2 KEEP_SHAPE 复用缓存形状）。
+	// 零值 false 对旧前端天然安全（仍按全量发送，不会因不认 KEEP_SHAPE 而闪烁成默认箭头）。
+	DeskCursorCache bool
 }
 
 // Active 报告握手是否已完成。零 key 表示尚未协商出密钥，此时所有加解密都跳过

@@ -260,6 +260,7 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 #desk-box:fullscreen{background:#000}
 #desk-box:fullscreen #desk-view{padding:0;background:#000}
 #desk-box:fullscreen #deskCv{border-radius:0;box-shadow:none}
+#desk-box:fullscreen #deskCurCv{border-radius:0}
 #desk-box:fullscreen #desk-bar{--text:#e8edf5;--muted:#a4b0c2;--dim:#8490a3;--fill:rgba(255,255,255,.09);--fill-hover:rgba(255,255,255,.16);--field:rgba(0,0,0,.35);--line:rgba(255,255,255,.14);--line-hi:rgba(255,255,255,.24);position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:40;max-width:96vw;padding:6px 12px;gap:6px 10px;border:1px solid rgba(255,255,255,.16);border-top:0;border-radius:0 0 12px 12px;background:rgba(22,24,30,.92);color:var(--text);backdrop-filter:blur(8px);box-shadow:0 8px 28px rgba(0,0,0,.55);transition:transform .2s ease;flex-wrap:nowrap}
 #desk-box:fullscreen #desk-bar #deskPill,#desk-box:fullscreen #desk-bar #deskWho,#desk-box:fullscreen #desk-bar .dk-ctrls,#desk-box:fullscreen #desk-bar #deskGo,#desk-box:fullscreen #desk-bar #deskFit,#desk-box:fullscreen #desk-bar #deskKeys,#desk-box:fullscreen #desk-bar #deskMore,#desk-box:fullscreen #desk-bar .dk-more{display:none}
 #desk-box:fullscreen #deskInfo{--text:#e8edf5;--muted:#a4b0c2;--dim:#8490a3;--line:rgba(255,255,255,.14);--pop-solid:rgba(22,24,30,.96);border-color:rgba(255,255,255,.18)}
@@ -355,7 +356,10 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 #deskCtl:checked::after{transform:translateX(13px);background:var(--accent-ink)}
 /* 画面区：纯色底，不叠任何 blur，保证 canvas 刷新不被拖慢 */
 #desk-view{position:relative;flex:1;min-height:0;overflow:auto;background:var(--well);display:flex;padding:16px}
-#deskCv{display:block;margin:auto;flex:none;border-radius:10px;background:#000;box-shadow:0 0 0 1px var(--line-hi),0 12px 32px rgba(0,0,0,.45);cursor:default;transition:box-shadow .15s}
+#deskStage{position:relative;margin:auto;flex:none;line-height:0}
+#deskCv{display:block;border-radius:10px;background:#000;box-shadow:0 0 0 1px var(--line-hi),0 12px 32px rgba(0,0,0,.45);cursor:default;transition:box-shadow .15s}
+#deskCurCv{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;border-radius:10px}
+#desk-view:not([data-s=live]) #deskCurCv{opacity:0}
 #desk-view.ro #deskCv{cursor:default}
 #desk-view:focus-within #deskCv{box-shadow:0 0 0 2px var(--accent),0 0 22px rgba(var(--accent-rgb),.28),0 12px 32px rgba(0,0,0,.45)}
 #desk-view.ro:focus-within #deskCv{box-shadow:0 0 0 2px var(--dim),0 12px 32px rgba(0,0,0,.45)}
@@ -472,7 +476,7 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
         <div id="term-box"><div id="pty-keys" role="toolbar" aria-label="终端快捷键"><button type="button" id="ptyK-ctrl-c" data-b="3" title="发送 Ctrl+C（中断）">Ctrl+C</button><button type="button" id="ptyK-ctrl-d" data-b="4" title="发送 Ctrl+D（EOF）">Ctrl+D</button><button type="button" id="ptyK-ctrl-z" data-b="26" title="发送 Ctrl+Z（挂起）">Ctrl+Z</button><button type="button" id="ptyK-esc" data-b="27" title="发送 Esc">Esc</button><button type="button" id="ptyK-tab" data-b="9" title="发送 Tab">Tab</button><span class="pk-msg" id="ptyKeyMsg" role="status" aria-live="polite"></span></div><div id="term-output"><div id="term-log"></div><div class="input-row"><span class="prompt" id="termPrompt">$</span><input id="termInput" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="命令输入"></div></div><div id="term-status"><span id="term-state" class="meta">未连接</span><button id="termStop" class="sec" type="button">中断 (Ctrl+C)</button><span class="spacer"></span><span class="meta" id="termNote"></span></div></div>
         <div id="search-box"><div class="sp"><label>正则:</label><input id="grepPattern" placeholder="TODO"><label>目录:</label><input id="grepRoot" placeholder="C:\\"><button class="sm" id="grepRun">搜索</button></div><div id="search-output"></div></div>
         <div id="proc-box"><div id="proc-bar"><input id="procQ" placeholder="搜索名称 / 命令行 / 用户 / PID" aria-label="搜索进程"><select id="procSize" aria-label="每页条数"><option value="20">每页 20</option><option value="50">每页 50</option><option value="100">每页 100</option></select><button class="sm" id="procRefresh" type="button">刷新</button><span class="meta" id="procMeta"></span></div><div id="proc-wrap"><table id="procTable"><colgroup id="procCols"></colgroup><thead id="procHead"></thead><tbody id="procBody"></tbody></table></div><div id="procPager"><button class="sm" id="procPrev" type="button">‹ 上一页</button><span class="meta" id="procPage"></span><button class="sm" id="procNext" type="button">下一页 ›</button></div></div>
-        <div id="desk-box"><div id="desk-bar"><div class="dk-grp dk-status-grp"><span class="dk-pill" id="deskPill" data-s="idle"><i class="dk-dot"></i><span id="deskPillTxt">未连接</span></span><button type="button" class="dk-sig" id="deskSig" data-s="idle" aria-haspopup="true" aria-expanded="false" aria-controls="deskInfo" title="信号与连接状态"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13v-2.6M5.9 13V8.4M9.3 13V5.6M12.7 13V2.8"/></svg><span id="deskClock">00:00:00</span></button><span id="deskWho" title="远端主机"></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">清晰度</span><select id="deskW" aria-label="清晰度" title="清晰度"><option value="0" selected>自动</option><option value="1280">流畅</option><option value="1920">高清</option><option value="2560">超清</option><option value="3840">原画</option></select><span class="dk-lbl">帧率</span><select id="deskFps" aria-label="帧率" title="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><span class="dk-stat dk-hide" id="deskStat" aria-live="off"></span></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskShot" title="截取当前画面并保存为 PNG">截屏</button><button class="dk-btn" id="deskRec" title="录屏（H.264/H.265 零重编码导出 MP4，JPEG 模式用 WebM）">录屏</button><button class="dk-btn" id="deskUpload" title="上传文件到远端桌面（也可直接把文件拖进画面）">传文件</button><input type="file" id="deskFileIn" multiple hidden><button class="dk-btn" id="deskFull" title="全屏（顶部悬停唤出工具栏，支持拦截系统键）"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label><button type="button" class="dk-btn dk-more-btn" id="deskMore" data-open="false" aria-expanded="false" aria-controls="deskMoreRow" title="展开更多工具"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6"/></svg><span id="deskMoreTxt">更多</span></button></div><div class="dk-grp dk-more" id="deskMoreRow"><span class="dk-lbl dk-hide" id="deskDispLbl">显示器</span><select id="deskDisp" class="dk-hide" aria-label="显示器"><option value="0">显示器 1（主）</option></select><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><span class="dk-sep"></span><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><span id="deskKeyBtns" class="dk-keys-edit" role="group" aria-label="快捷键按钮"></span><button type="button" class="dk-btn" id="deskKeysEdit" title="编辑快捷键：增删快捷键，或点软键盘挑选按键" aria-haspopup="dialog" aria-expanded="false" aria-controls="deskKeysPanel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5l8-8 2 2-8 8H2.5z"/><path d="M10 3.5l2 2"/></svg>编辑</button></div></div><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="deskInfo" class="dk-pop" role="dialog" aria-label="连接状态" hidden></div><div id="deskKeysPanel" class="dk-keys-panel" role="dialog" aria-label="编辑快捷键" hidden><div class="hd"><span>编辑快捷键</span><button type="button" class="x" id="deskKeysClose" aria-label="关闭">×</button></div><div class="hint">点「录制」后按下一个组合键，或直接在下方软键盘上点按键（可连续点单键，再点「添加」）。组合键必须至少含一个修饰键（Ctrl / Alt / Shift / Win，含右侧键），单键只允许 Esc、Tab、F1–F24 等系统键；Ctrl+Alt+Del 由系统安全桌面独占、普通注入伪造不了，因此不作为快捷键提供。配置保存在本机浏览器。</div><div class="dk-capture" id="deskKeyCapture" role="button" tabindex="0" aria-label="录制快捷键"><span class="kbd" id="deskKeyCaptureTxt">录制</span><span class="msg" id="deskKeyCaptureMsg">点此并按下组合键</span></div><div class="dk-kl" id="deskKeyList"></div><div class="dk-kb" id="deskKbSoft"></div><div class="ft"><span class="err" id="deskKeysErr"></span><button type="button" class="dk-btn" id="deskKeysClear">清空组合</button><button type="button" class="dk-btn" id="deskKeysAdd">添加</button><button type="button" class="dk-btn" id="deskKeysReset">恢复默认</button></div></div><div id="desk-view" data-s="idle"><canvas id="deskCv" width="640" height="360"></canvas><div id="deskKb" tabindex="0" role="application" aria-label="remote keyboard input"></div><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
+        <div id="desk-box"><div id="desk-bar"><div class="dk-grp dk-status-grp"><span class="dk-pill" id="deskPill" data-s="idle"><i class="dk-dot"></i><span id="deskPillTxt">未连接</span></span><button type="button" class="dk-sig" id="deskSig" data-s="idle" aria-haspopup="true" aria-expanded="false" aria-controls="deskInfo" title="信号与连接状态"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13v-2.6M5.9 13V8.4M9.3 13V5.6M12.7 13V2.8"/></svg><span id="deskClock">00:00:00</span></button><span id="deskWho" title="远端主机"></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">清晰度</span><select id="deskW" aria-label="清晰度" title="清晰度"><option value="0" selected>自动</option><option value="1280">流畅</option><option value="1920">高清</option><option value="2560">超清</option><option value="3840">原画</option></select><span class="dk-lbl">帧率</span><select id="deskFps" aria-label="帧率" title="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><span class="dk-stat dk-hide" id="deskStat" aria-live="off"></span></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskShot" title="截取当前画面并保存为 PNG">截屏</button><button class="dk-btn" id="deskRec" title="录屏（H.264/H.265 零重编码导出 MP4，JPEG 模式用 WebM）">录屏</button><button class="dk-btn" id="deskUpload" title="上传文件到远端桌面（也可直接把文件拖进画面）">传文件</button><input type="file" id="deskFileIn" multiple hidden><button class="dk-btn" id="deskFull" title="全屏（顶部悬停唤出工具栏，支持拦截系统键）"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label><button type="button" class="dk-btn dk-more-btn" id="deskMore" data-open="false" aria-expanded="false" aria-controls="deskMoreRow" title="展开更多工具"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6"/></svg><span id="deskMoreTxt">更多</span></button></div><div class="dk-grp dk-more" id="deskMoreRow"><span class="dk-lbl dk-hide" id="deskDispLbl">显示器</span><select id="deskDisp" class="dk-hide" aria-label="显示器"><option value="0">显示器 1（主）</option></select><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><span class="dk-sep"></span><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><span id="deskKeyBtns" class="dk-keys-edit" role="group" aria-label="快捷键按钮"></span><button type="button" class="dk-btn" id="deskKeysEdit" title="编辑快捷键：增删快捷键，或点软键盘挑选按键" aria-haspopup="dialog" aria-expanded="false" aria-controls="deskKeysPanel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5l8-8 2 2-8 8H2.5z"/><path d="M10 3.5l2 2"/></svg>编辑</button></div></div><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="deskInfo" class="dk-pop" role="dialog" aria-label="连接状态" hidden></div><div id="deskKeysPanel" class="dk-keys-panel" role="dialog" aria-label="编辑快捷键" hidden><div class="hd"><span>编辑快捷键</span><button type="button" class="x" id="deskKeysClose" aria-label="关闭">×</button></div><div class="hint">点「录制」后按下一个组合键，或直接在下方软键盘上点按键（可连续点单键，再点「添加」）。组合键必须至少含一个修饰键（Ctrl / Alt / Shift / Win，含右侧键），单键只允许 Esc、Tab、F1–F24 等系统键；Ctrl+Alt+Del 由系统安全桌面独占、普通注入伪造不了，因此不作为快捷键提供。配置保存在本机浏览器。</div><div class="dk-capture" id="deskKeyCapture" role="button" tabindex="0" aria-label="录制快捷键"><span class="kbd" id="deskKeyCaptureTxt">录制</span><span class="msg" id="deskKeyCaptureMsg">点此并按下组合键</span></div><div class="dk-kl" id="deskKeyList"></div><div class="dk-kb" id="deskKbSoft"></div><div class="ft"><span class="err" id="deskKeysErr"></span><button type="button" class="dk-btn" id="deskKeysClear">清空组合</button><button type="button" class="dk-btn" id="deskKeysAdd">添加</button><button type="button" class="dk-btn" id="deskKeysReset">恢复默认</button></div></div><div id="desk-view" data-s="idle"><div id="deskStage"><canvas id="deskCv" width="640" height="360"></canvas><canvas id="deskCurCv" width="640" height="360"></canvas></div><div id="deskKb" tabindex="0" role="application" aria-label="remote keyboard input"></div><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
         <div id="file-box"><div id="file-hdr"><span class="path" id="fpath"></span><span class="info" id="finfo"></span><button class="sm image-tool" id="fZoomOut" title="缩小" aria-label="缩小">−</button><button class="sm image-tool" id="fZoomFit" title="适合窗口">适配</button><button class="sm image-tool" id="fZoomIn" title="放大" aria-label="放大">+</button><button class="sm image-tool" id="fDownload" title="另存为" aria-label="另存为">⇩</button><button class="sm" id="fEdit" style="display:none">编辑</button><button class="sm" id="fSave" style="display:none">保存</button><button class="sm" id="fCancel" style="display:none">取消</button></div><div id="file-content"></div><div id="file-editor"><textarea id="fEditor"></textarea></div></div>
       </div>
     </div>
@@ -777,6 +781,9 @@ function resetRemoteState(){
   desk.hasFrame=false;
   const dcv=$('#deskCv');
   if(dcv&&typeof dcv.getContext==='function'){const c=dcv.getContext('2d');if(c&&typeof c.clearRect==='function')c.clearRect(0,0,dcv.width,dcv.height)}
+  const ccv=$('#deskCurCv');
+  if(ccv&&typeof ccv.getContext==='function'){const c=ccv.getContext('2d');if(c&&typeof c.clearRect==='function')c.clearRect(0,0,ccv.width,ccv.height)}
+  desk.cursor=null;desk.curSeq=-1;desk.cursorSw=0;desk.cursorSh=0;desk.cursorShape=null;desk.cursorOffReady=false;
   // 连接状态面板的会话指标一并清零：换远端/断开后不能继续显示上一台的统计
   desk.sessStart=0;desk.lastSeq=0;desk.seqGap=0;desk.seqGot=0;desk.procMs=0;desk.bps=0;desk.fps='';desk.res='';
   desk.encId=0;desk.capId=0;desk.mode='';desk.dec={h265:'',h264:''};desk.rtt=0;desk.h265Codec='';
@@ -2069,11 +2076,12 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
 const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
   sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:'',
-  cursor:null,curSeq:0,cursorSw:0,cursorSh:0,cursorOff:null};
+  cursor:null,curSeq:-1,cursorSw:0,cursorSh:0,cursorOff:null,cursorShape:null,cursorOffReady:false};
 function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false);if(typeof deskKeysRender==='function')deskKeysRender()}
 $('#btnDesk').onclick=()=>openDesk();
-// 刷新/重连：有画面时保留最后一帧，只在胶囊提示「恢复中」；首帧到达后回到 live
-$('#deskGo').onclick=()=>{desk.loopId++;desk.running=false;deskStart()};
+// 刷新/重连：有画面时保留最后一帧，只在胶囊提示「恢复中」；首帧到达后回到 live。
+// 必须先中止旧 desk.ac，否则阻塞在 reader.read() 的旧流不会立刻退出，会与新流并行泄漏解码器与连接。
+$('#deskGo').onclick=()=>{if(desk.ac){desk.ac.abort();desk.ac=null}desk.loopId++;desk.running=false;deskStart()};
 $('#deskRetry').onclick=()=>$('#deskGo').click();
 // 文字提示：现在位于画面中央覆盖层，出错时 class=err
 function deskMsg(s,isErr){const m=$('#deskMsg');m.textContent=s||'';m.className=isErr?'err':''}
@@ -2227,7 +2235,23 @@ function deskDecodeBackoff(fails){
 // 光标帧（RATC）。与画面帧共用 [4B 长度][body] 外框，但魔数不同、坐标是显示器本地
 // 物理像素。v1 只带坐标、可见位与显示器物理尺寸，前端画默认箭头；v2 额外带 RGBA 位图形状。
 const DESK_CURSOR_LEN=30,DESK_CURSOR_V2_HDR=34,DESK_CURSOR_VISIBLE=1,
-  DESK_CURSOR_HAS_SHAPE=2,DESK_CURSOR_HAS_COLOR=4,DESK_CURSOR_MAX_SHAPE=65536;
+  DESK_CURSOR_HAS_SHAPE=2,DESK_CURSOR_HAS_COLOR=4,DESK_CURSOR_KEEP_SHAPE=8,DESK_CURSOR_MAX_SHAPE=65536;
+// deskUploadCursorShape 仅在收到新形状时上传一次像素到离屏 canvas，避免 60Hz 绘制时反复
+// new ImageData + 重设 off.width/height（销毁重建后备缓冲）+ putImageData。
+function deskUploadCursorShape(shape){
+  if(!shape||!(shape.w>0)||!(shape.h>0)){desk.cursorOffReady=false;return false}
+  try{
+    const img=new ImageData(shape.pix,shape.w,shape.h);
+    const off=desk.cursorOff||(desk.cursorOff=document.createElement('canvas'));
+    if(off.width!==shape.w)off.width=shape.w;
+    if(off.height!==shape.h)off.height=shape.h;
+    const octx=off.getContext('2d');
+    if(!octx){desk.cursorOffReady=false;return false}
+    octx.putImageData(img,0,0);
+    desk.cursorOffReady=true;
+    return true;
+  }catch(e){desk.cursorOffReady=false;return false}
+}
 // deskIsCursorFrame 只判魔数：长度不够由 deskTakeCursor 里再挡。
 function deskIsCursorFrame(u8){return !!u8&&u8.byteLength>=4&&u8[0]===82&&u8[1]===65&&u8[2]===84&&u8[3]===67}
 // deskTakeCursor 解析并记下光标采样。坏帧只丢弃这一帧，绝不影响画面流。
@@ -2238,26 +2262,34 @@ function deskTakeCursor(u8){
   if(ver!==1&&ver!==2)return;
   const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
   const disp=dv.getUint32(8,false),seq=dv.getUint16(12,false);
-  // 丢弃旧帧/重放帧，防止双 lane 乱序让指针回跳。seq 是 u16：既会在长时间会话里溢出回绕，
-  // 也会在每次重开流时被后端从 0 重新计数，因此"远小于游标"一律按新纪元收下，
-  // 只挡真正落后一点的旧帧（差值小于半圈）。
-  if(desk.curSeq&&seq<=desk.curSeq&&desk.curSeq-seq<0x8000)return;
+  // 丢弃旧帧/重放帧，防止双 lane 乱序让指针回跳。seq 是 u16，未初始化时 desk.curSeq=-1。
+  // 用模 2^16 序列空间半圈比较：差值 0（重放）或 >=0x8000（落后于当前游标半圈以内，含跨 65535→0 回绕的迟到旧帧）一律丢弃。
+  if(desk.curSeq>=0){const d=(seq-desk.curSeq)&0xffff;if(d===0||d>=0x8000)return}
   desk.curSeq=seq;
   const cur={display:disp,visible:(u8[5]&DESK_CURSOR_VISIBLE)!==0,x:dv.getInt32(14,false),y:dv.getInt32(18,false)};
-  // v2：解析形状段。任何不自洽（长宽为 0、长度不符、超上限）都丢弃形状只留坐标，
-  // 绝不越界读；坏形状退化为画默认箭头。
-  // v2 形状段在偏移 30 读 4 字节长度，帧长不足 34 时 DataView 会抛 RangeError 冒泡出去、
-  // 终止整条桌面流（黑屏）。对端不可信，长度不够就只丢这一帧形状、保留坐标。
-  if(ver===2&&(u8[5]&DESK_CURSOR_HAS_SHAPE)&&u8.byteLength>=DESK_CURSOR_V2_HDR){
-    const sw=u8[6],sh=u8[7],slen=dv.getUint32(30,false);
-    if(sw>0&&sh>0&&slen===sw*sh*4&&slen<=DESK_CURSOR_MAX_SHAPE&&DESK_CURSOR_V2_HDR+slen<=u8.byteLength){
-      // 复制一份像素（而非 u8.buffer 的视图）：u8 是流缓冲的 subarray，其底层大 buffer
-      // 会被后续帧复用/回收；存视图会让 desk.cursor 长期钉住整块大缓冲，且一旦有人改动
-      // 复用逻辑就可能读到脏像素。复制只花几十字节到几十 KiB，换来内存与正确性都确定。
-      cur.shape={w:sw,h:sh,color:(u8[5]&DESK_CURSOR_HAS_COLOR)!==0,
-        hotX:dv.getInt16(22,false),hotY:dv.getInt16(24,false),
-        pix:new Uint8ClampedArray(new Uint8Array(u8.buffer,u8.byteOffset+DESK_CURSOR_V2_HDR,slen))};
+  // v2 形状协议：
+  //   - HAS_SHAPE：携带新形状像素，校验通过后更新 desk.cursorShape 并上传一次到离屏 canvas；
+  //   - KEEP_SHAPE：仅更新坐标，复用已缓存的 desk.cursorShape（零拷贝、零 putImageData）；
+  //   - 两者皆无（含 v1 帧或形状超限/截断）：清空缓存退回默认箭头。
+  if(ver===2&&(u8[5]&DESK_CURSOR_HAS_SHAPE)){
+    let okShape=false;
+    if(u8.byteLength>=DESK_CURSOR_V2_HDR){
+      const sw=u8[6],sh=u8[7],slen=dv.getUint32(30,false);
+      if(sw>0&&sh>0&&slen===sw*sh*4&&slen<=DESK_CURSOR_MAX_SHAPE&&DESK_CURSOR_V2_HDR+slen<=u8.byteLength){
+        const shape={w:sw,h:sh,color:(u8[5]&DESK_CURSOR_HAS_COLOR)!==0,
+          hotX:dv.getInt16(22,false),hotY:dv.getInt16(24,false),
+          pix:new Uint8ClampedArray(new Uint8Array(u8.buffer,u8.byteOffset+DESK_CURSOR_V2_HDR,slen))};
+        cur.shape=shape;
+        desk.cursorShape=shape;
+        deskUploadCursorShape(shape);
+        okShape=true;
+      }
     }
+    if(!okShape){desk.cursorShape=null;desk.cursorOffReady=false}
+  }else if(ver===2&&(u8[5]&DESK_CURSOR_KEEP_SHAPE)&&desk.cursorShape){
+    cur.shape=desk.cursorShape;
+  }else{
+    desk.cursorShape=null;desk.cursorOffReady=false;
   }
   desk.cursor=cur;
   // 光标帧自带该显示器物理尺寸：可能先于首个画面帧到达，那时 desk.sw/sh 还是旧流的，
@@ -2267,39 +2299,34 @@ function deskTakeCursor(u8){
   if(ch)desk.cursorSh=ch;
   deskDrawCursor();
 }
-// deskDrawCursor 把当前指针位置叠画到画面画布上。坐标是显示器本地物理像素；画布可能被
-// 缩放（max_width / 自动降档 / 窗口非全屏时都小于物理宽），所以必须先按 画布/物理 比例
-// 换算，否则窗口比屏幕小时指针恒被夹到右下角。
+// deskDrawCursor 把当前指针画到独立的透明叠加层 #deskCurCv 上（不污染主视频画布 #deskCv）。
+// 每次绘制前先整层 clearRect：静止画面移动鼠标不会拖出满屏残影，光标隐藏或切屏也能立刻擦除，
+// JPEG 增量帧（DELTA）重绘和截屏/录屏也不会混入前端叠画的光标。
 function deskDrawCursor(){
+  const cv=$('#deskCv'),curCv=$('#deskCurCv');
+  if(!cv||!cv.width||!cv.height||!curCv)return;
+  if(curCv.width!==cv.width||curCv.height!==cv.height){curCv.width=cv.width;curCv.height=cv.height}
+  const ctx=curCv.getContext('2d');if(!ctx)return;
+  ctx.clearRect(0,0,curCv.width,curCv.height);
   const c=desk.cursor,sel=+($('#deskDisp')||{}).value||0;
-  // 不可见（系统隐藏了指针，比如全屏播放或指针在捕获窗口外）就不画；
-  // display 与当前所选显示器不一致也不画——坐标口径不同，硬画会错位。
-  // 从可见转不可见时，画面上可能残留上一帧的箭头：它会被下一次画面重绘整帧覆盖；
-  // 静止画面下指针隐藏本身很少见，残留短暂可接受，不做额外的清屏重取。
+  // 不可见（系统隐藏了指针）或 display 与当前所选显示器不一致时仅清空叠加层、不画。
   if(!c||!c.visible||c.display!==sel)return;
-  const cv=$('#deskCv');if(!cv||!cv.width||!cv.height)return;
-  const ctx=cv.getContext('2d');if(!ctx)return;
   // 物理坐标 → 画布坐标。光标帧先到、画面帧后到时 desk.sw/sh 可能还是上一条流的旧值，
   // 所以优先用光标帧自己携带、按显示器记下的物理尺寸（cursorSw/Sh）。缺省按无缩放处理。
   const dw=desk.cursorSw>0?desk.cursorSw:desk.sw,dh=desk.cursorSh>0?desk.cursorSh:desk.sh;
-  const sx=dw>0?cv.width/dw:1,sy=dh>0?cv.height/dh:1;
+  const sx=dw>0?curCv.width/dw:1,sy=dh>0?curCv.height/dh:1;
   const px=c.x*sx,py=c.y*sy;
-  // 有形状（v2）：用离屏 canvas 把 RGBA 位图按缩放比画上去，热点对齐到 (px,py)。
-  if(c.shape&&c.shape.w>0&&c.shape.h>0){
+  // 有形状（v2）：直接复用 deskUploadCursorShape 上传好的离屏 canvas，不再每帧重复 putImageData。
+  if(c.shape&&c.shape.w>0&&c.shape.h>0&&(desk.cursorOffReady||deskUploadCursorShape(c.shape))){
     try{
-      const img=new ImageData(c.shape.pix,c.shape.w,c.shape.h);
-      const off=desk.cursorOff||(desk.cursorOff=document.createElement('canvas'));
-      off.width=c.shape.w;off.height=c.shape.h;
-      const octx=off.getContext('2d');octx.putImageData(img,0,0);
-      // 位图按 画布/物理 比缩放后绘制；左上角 = 指针位置 - 热点*缩放。
       const w=c.shape.w*sx,h=c.shape.h*sy,ox=px-c.shape.hotX*sx,oy=py-c.shape.hotY*sy;
-      ctx.save();ctx.drawImage(off,ox,oy,w,h);ctx.restore();
+      ctx.save();ctx.drawImage(desk.cursorOff,ox,oy,w,h);ctx.restore();
       return;
     }catch(e){/* 退化到默认箭头 */}
   }
   // 无形状 / 形状坏：画简单箭头指针（P1 行为，任何 codec 路径都能叠画）。
-  const s=Math.max(12,Math.min(cv.width,cv.height)*0.024);
-  const x=Math.min(cv.width-s,Math.max(0,px)),y=Math.min(cv.height-s,Math.max(0,py));
+  const s=Math.max(12,Math.min(curCv.width,curCv.height)*0.024);
+  const x=Math.min(curCv.width-1,Math.max(0,px)),y=Math.min(curCv.height-1,Math.max(0,py));
   ctx.save();
   ctx.beginPath();
   ctx.moveTo(x,y);
@@ -2535,8 +2562,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   // DESK_DEC_RECOVER_MS 内还没出画才算「没恢复」，记一次失败。不能从失败那一刻就起——
   // 画面静止时后端只发 36 字节心跳、本身就不产生新帧，提前起表会把「静止」误判成「解码器仍坏」，
   // 用户在静止画面上偶发一次抖动就会被连记三次失败、把好 codec 判废。
-  let decFails=0,decReadyAt=0,decWatchTimer=0,decNeedWatch=false;
+  let decFails=0,decReadyAt=0,decWatchTimer=0,decNeedWatch=false,decCodec=0;
   const clearDecWatch=()=>{if(decWatchTimer){clearTimeout(decWatchTimer);decWatchTimer=0}};
+  const resetDecHeal=()=>{closeVdec();clearDecWatch();decFails=0;decReadyAt=0;decNeedWatch=false;decCodec=0};
   const armDecWatch=(cName)=>{
     clearDecWatch();
     decWatchTimer=setTimeout(()=>{
@@ -2550,6 +2578,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     },DESK_DEC_RECOVER_MS);
   };
   function desDecFail(cName){
+    if(my!==desk.loopId||ac.signal.aborted)return;
     closeVdec();
     clearDecWatch();
     decFails++;
@@ -2586,11 +2615,11 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   let lastStat=0;
   try{
     while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
-      closeVdec();
+      resetDecHeal();
       desk.lastSeq=0;desk.seqGot=0;desk.seqGap=0;
       // 新流的 cursorSeq 从 0 重新计数。若不清游标，旧流已到几百/几千的 curSeq 会把
       // 新流从小数开始的 seq 全部当"陈旧帧"丢掉，鼠标不动时指针会永久冻结在旧位置。
-      desk.curSeq=0;desk.cursor=null;desk.cursorSw=0;desk.cursorSh=0;
+      desk.curSeq=-1;desk.cursor=null;desk.cursorSw=0;desk.cursorSh=0;desk.cursorShape=null;desk.cursorOffReady=false;deskDrawCursor();
       // 新一次开流改用新档位，帧率窗口重新起算（重启本身不算一次「仍然差/仍然好」）
       // lastFrameAt 置 0：等新流真的画出第一帧才开始计帧率（否则重连的编码协商期会被算成「慢」）。
       statT0=performance.now();desk.drawnWin=0;upStreak=0;downStreak=0;lastFrameAt=0;
@@ -2666,6 +2695,10 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                     deskRec.chunks.push({data:new Uint8Array(f.payload),key:isKey,dur});
                   }
                 }
+                // 同条流内后端自动切换视频 codec（如 H.265 → H.264）：旧 codec 的退避与看门狗
+                // 必须立即清空，不能拖累新 codec 首帧或在 4 秒后误关新解码器。
+                if(decCodec&&decCodec!==f.codec){resetDecHeal()}
+                decCodec=f.codec;
                 if(!vdecConfigured||vdecCodec!==f.codec){
                   if(!isKey)continue;
                   if(performance.now()<decReadyAt)continue; // 退避窗口内先不重建，等时间到再看下一个关键帧
@@ -2673,6 +2706,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                   try{
                     // 解码器实例比较：error 回调是异步的，触发时 vdec 可能已指向重建后的新实例，
                     // 直接 closeVdec() 会误关新解码器。只处理"自己这个实例"的错误。
+                    const initW=f.canvas_w,initH=f.canvas_h;
                     const self=new VideoDecoder({
                       output:vf=>{
                         // output 与 error 走同一个 codec task source：解码器 A 先解出一帧、
@@ -2685,10 +2719,11 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                         if(my===desk.loopId){
                           // 成功出画即清零失败计数与看门狗：一次抖动已经自愈，不该再计入阈值。
                           decFails=0;decReadyAt=0;decNeedWatch=false;clearDecWatch();
-                          const cw=vf.displayWidth||f.canvas_w||cv.width,ch=vf.displayHeight||f.canvas_h||cv.height;
-                          if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;deskLayout()}
+                          const cw=vf.displayWidth||initW||cv.width,ch=vf.displayHeight||initH||cv.height;
+                          const resized=cv.width!==cw||cv.height!==ch;
+                          if(resized){cv.width=cw;cv.height=ch;deskLayout()}
                           ctx.drawImage(vf,0,0,cw,ch);
-                          deskDrawCursor(); // 叠画指针：视频帧输出是异步的，重画一次才不会把指针盖掉
+                          if(resized)deskDrawCursor(); // 光标在独立叠加层上，仅画布尺寸变化时同步重画
                           desk.hasFrame=true;
                           desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
                           if($('#desk-view').dataset.s!=='live')deskState('live','已连接（'+curMode+'）');
@@ -2705,6 +2740,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                     const hwDec=(isH265?desk.dec.h265:desk.dec.h264)==='hw';
                     vdec.configure({codec:isH265?(desk.h265Codec||'hev1.1.6.L93.B0'):'avc1.42E01F',optimizeForLatency:true,hardwareAcceleration:hwDec?'prefer-hardware':'no-preference'});
                     vdecConfigured=true;vdecCodec=f.codec;
+                    // 每次新建解码器（含首次创建）在首个关键帧喂入后均启动看门狗：
+                    // 若驱动声明支持但硬解静默不出画、也不报 error，4s 后可自动重建并降级。
+                    decNeedWatch=true;
                   }catch{desDecFail(cName);break}
                 }
                 if(vdec&&vdec.state==='configured'){
@@ -2715,16 +2753,20 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                   if(isKey&&decNeedWatch){decNeedWatch=false;armDecWatch(cName)}
                 }
               }else if(f.codec===DESK_CODEC_JPEG){
+                // 同条流内后端从 H.265/H.264 降级到 JPEG：立刻关闭旧解码器并取消看门狗，
+                // 防止 4 秒后旧看门狗误判失败甚至 onChange() 强断正在正常播的 JPEG 流。
+                if(vdec||decWatchTimer||decFails||decCodec){resetDecHeal()}
                 curMode='JPEG';
                 const blob=new Blob([f.payload],{type:'image/jpeg'});
                 const bmp=await createImageBitmap(blob);
                 if(my!==desk.loopId){bmp.close();break}
                 const cw=f.canvas_w||bmp.width,ch=f.canvas_h||bmp.height;
-                if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;deskLayout()}
+                const resized=cv.width!==cw||cv.height!==ch;
+                if(resized){cv.width=cw;cv.height=ch;deskLayout()}
                 if(f.flags&DESK_FLAG_DELTA){ctx.drawImage(bmp,f.x,f.y,f.w||bmp.width,f.h||bmp.height)}
                 else{ctx.drawImage(bmp,0,0,cw,ch)}
                 bmp.close();
-                deskDrawCursor(); // 画面重画后要补叠指针（增量帧会覆盖指针所在区域）
+                if(resized)deskDrawCursor(); // 光标在独立叠加层上，仅画布尺寸变化时同步重画
                 desk.hasFrame=true;
                 deskRecFeedJPEG(cv);
                 desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
@@ -2773,9 +2815,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
         if(curCtl===ctl)curCtl=null;
         try{const p=reader.cancel();if(p&&p.catch)p.catch(()=>{})}catch{}
       }
-      // 本轮流已结束：退避看门狗若还在跑，到点会 desDecFail 去 abort 下一轮刚建立的流。
-      // 解码失败计数随流一起清——新一轮会重新协商 codec，旧计数不该拖累它。
-      clearDecWatch();decFails=0;decReadyAt=0;decNeedWatch=false;
+      // 本轮流已结束：必须先关旧解码器再清状态，防止 500ms 等待期间旧 vdec 的异步 error
+      // 回调污染下一轮的 decFails/decReadyAt、导致新流首帧关键帧被跳过。
+      resetDecHeal();
       if(!restart&&!ctl.signal.aborted){
         if(ac.signal.aborted||my!==desk.loopId||!connected||activeTab!=='desk')break;
         await new Promise(r=>setTimeout(r,500));

@@ -176,4 +176,40 @@ func TestDesktopCursorV2RejectsOversizeShape(t *testing.T) {
 	if out.Seq != binary.BigEndian.Uint16(base[12:14]) {
 		t.Fatalf("丢弃形状后坐标元数据未保留: seq=%d", out.Seq)
 	}
+	if out.ShapeColor {
+		t.Fatal("丢弃形状后 ShapeColor 应归零")
+	}
+}
+
+// v2 KEEP_SHAPE 紧凑帧：不携带像素（仅 34 字节），客户端复用上次缓存的形状。
+func TestDesktopCursorV2KeepShapeRoundTrip(t *testing.T) {
+	in := DesktopCursor{
+		Display: 0, Seq: 77, X: 320, Y: 240, HotX: 4, HotY: 5,
+		ScreenW: 1920, ScreenH: 1080, Visible: true, KeepShape: true,
+	}
+	pkt := EncodeDesktopCursorFrameV2(in)
+	if len(pkt) != desktopCursorV2HeaderSize {
+		t.Fatalf("KeepShape 帧长应为 %d 字节，实际 %d", desktopCursorV2HeaderSize, len(pkt))
+	}
+	out, err := DecodeDesktopCursorFrame(pkt)
+	if err != nil {
+		t.Fatalf("KeepShape 解码失败: %v", err)
+	}
+	if !out.KeepShape || len(out.Shape) != 0 || out.X != 320 || out.Y != 240 || !out.Visible {
+		t.Fatalf("KeepShape 往返不一致: %+v", out)
+	}
+}
+
+// shapeHashOf 必须纳入 HotX/HotY/Color，避免同像素不同热点被误判为形状未变。
+func TestShapeHashIncludesHotspotAndColor(t *testing.T) {
+	pix := make([]byte, 16)
+	h1 := shapeHashOf(CursorShapeInfo{W: 2, H: 2, Pix: pix, HotX: 0, HotY: 0, Color: true}, true)
+	h2 := shapeHashOf(CursorShapeInfo{W: 2, H: 2, Pix: pix, HotX: 1, HotY: 0, Color: true}, true)
+	h3 := shapeHashOf(CursorShapeInfo{W: 2, H: 2, Pix: pix, HotX: 0, HotY: 0, Color: false}, true)
+	if h1 == h2 {
+		t.Fatal("HotX 变化时 shapeHashOf 不得碰撞")
+	}
+	if h1 == h3 {
+		t.Fatal("Color 标记变化时 shapeHashOf 不得碰撞")
+	}
 }

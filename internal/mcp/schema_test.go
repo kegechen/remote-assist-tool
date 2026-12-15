@@ -94,23 +94,79 @@ func TestAnnotationHints(t *testing.T) {
 }
 
 // TestAnnotationsDeepCopied 确认 AllSchemas 返回的是注解的独立副本：改动其中一份
-// 的字段（含 *bool 指向的值）不影响下一次调用，避免调用方无意间污染全局注解表。
+// 的字段（含全部 *bool 指向的值）不影响下一次调用，避免调用方无意间污染全局注解表。
 func TestAnnotationsDeepCopied(t *testing.T) {
-	mutate := func() {
-		for _, s := range AllSchemas() {
-			if s.Annotations == nil {
-				continue
-			}
-			if s.Annotations.ReadOnlyHint != nil {
-				*s.Annotations.ReadOnlyHint = !*s.Annotations.ReadOnlyHint
-			}
-			s.Annotations.Title = "MUTATED"
-		}
+	type snap struct {
+		title       string
+		readOnly    *bool
+		destructive *bool
+		idempotent  *bool
+		openWorld   *bool
 	}
-	mutate()
+	copyBool := func(p *bool) *bool {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	before := map[string]snap{}
 	for _, s := range AllSchemas() {
-		if s.Annotations != nil && s.Annotations.Title == "MUTATED" {
-			t.Errorf("%s 的注解被上一次调用污染了（Title=MUTATED）", s.Name)
+		if s.Annotations == nil {
+			continue
+		}
+		before[s.Name] = snap{
+			title:       s.Annotations.Title,
+			readOnly:    copyBool(s.Annotations.ReadOnlyHint),
+			destructive: copyBool(s.Annotations.DestructiveHint),
+			idempotent:  copyBool(s.Annotations.IdempotentHint),
+			openWorld:   copyBool(s.Annotations.OpenWorldHint),
+		}
+		if s.Annotations.ReadOnlyHint != nil {
+			*s.Annotations.ReadOnlyHint = !*s.Annotations.ReadOnlyHint
+		}
+		if s.Annotations.DestructiveHint != nil {
+			*s.Annotations.DestructiveHint = !*s.Annotations.DestructiveHint
+		}
+		if s.Annotations.IdempotentHint != nil {
+			*s.Annotations.IdempotentHint = !*s.Annotations.IdempotentHint
+		}
+		if s.Annotations.OpenWorldHint != nil {
+			*s.Annotations.OpenWorldHint = !*s.Annotations.OpenWorldHint
+		}
+		s.Annotations.Title = "MUTATED"
+	}
+	sameBoolPtr := func(a, b *bool) bool {
+		if a == nil && b == nil {
+			return true
+		}
+		if a == nil || b == nil {
+			return false
+		}
+		return *a == *b
+	}
+	for _, s := range AllSchemas() {
+		want, ok := before[s.Name]
+		if !ok {
+			continue
+		}
+		if s.Annotations == nil {
+			t.Fatalf("%s 注解意外变为 nil", s.Name)
+		}
+		if s.Annotations.Title != want.title {
+			t.Errorf("%s 的 Title 被污染: got %q want %q", s.Name, s.Annotations.Title, want.title)
+		}
+		if !sameBoolPtr(s.Annotations.ReadOnlyHint, want.readOnly) {
+			t.Errorf("%s 的 ReadOnlyHint 被污染", s.Name)
+		}
+		if !sameBoolPtr(s.Annotations.DestructiveHint, want.destructive) {
+			t.Errorf("%s 的 DestructiveHint 被污染", s.Name)
+		}
+		if !sameBoolPtr(s.Annotations.IdempotentHint, want.idempotent) {
+			t.Errorf("%s 的 IdempotentHint 被污染", s.Name)
+		}
+		if !sameBoolPtr(s.Annotations.OpenWorldHint, want.openWorld) {
+			t.Errorf("%s 的 OpenWorldHint 被污染", s.Name)
 		}
 	}
 }

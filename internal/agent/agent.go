@@ -91,6 +91,7 @@ const PTYOpenTimeout = 24 * time.Hour
 func defaultToolTimeout(tool string) time.Duration {
 	switch tool {
 	case "stat", "list_dir", "process_list", "process_kill", "tail_log", "glob", "screen_capture", "input",
+		"list_windows", "focus_window",
 		"pty_write", "pty_resize", "pty_close":
 		return 30 * time.Second
 	case "pty_open", "desktop_stream":
@@ -579,7 +580,12 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	// 增加乱序重排成本，也让排障更难看清帧到底走的哪条路。
 	var lane uint8
 	multi := s.useLanes(sess) && stream == "desktop"
-	if multi {
+	// RATC 光标帧固定走 lane 0，不参与双 lane 轮流分流：开启 CapDeskCursorCache 后，
+	// 完整形状帧（HAS_SHAPE）与后续紧凑帧（KEEP_SHAPE）存在先后依赖，若跨两条速度不同
+	// 的通道乱序到达，先到的 KEEP_SHAPE 会推进前端 curSeq 并把后到的 HAS_SHAPE 当旧帧丢弃，
+	// 导致新光标形状永久丢失。RATC 体积很小，固定单 lane 天然有序且零额外延迟。
+	isCursor := len(data) >= 4 && data[0] == 'R' && data[1] == 'A' && data[2] == 'T' && data[3] == 'C'
+	if multi && !isCursor {
 		lane = s.laneNext
 		s.laneNext ^= 1
 		if lane == 1 {

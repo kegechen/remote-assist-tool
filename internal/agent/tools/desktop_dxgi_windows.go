@@ -147,13 +147,15 @@ type dxgiMoveRect struct {
 
 // dxScratch：COM 调用的出参/入参存放处（包级变量地址稳定），由 dxgiMu 保护。
 var dxScratch struct {
-	out1, out2   unsafe.Pointer
-	featLevel    uint32
-	metaRequired uint32
-	od           outputDesc
-	td           texDesc
-	fi           frameInfo
-	mapped       mappedRes
+	out1, out2    unsafe.Pointer
+	featLevel     uint32
+	metaRequired  uint32
+	shapeRequired uint32
+	od            outputDesc
+	td            texDesc
+	fi            frameInfo
+	mapped        mappedRes
+	shapeInfo     dxPointerShapeInfo
 }
 
 type dxgiDisplay struct {
@@ -181,9 +183,9 @@ type dxgiDisplay struct {
 	shapeRaw       []byte // GetFramePointerShape 原始缓冲区，复用以减少分配
 }
 
-// dxgard 是 GetFramePointerShape 返回的 DXGI_OUTDUPL_POINTER_SHAPE_INFO 布局（24 字节）。
+// dxPointerShapeInfo 是 GetFramePointerShape 返回的 DXGI_OUTDUPL_POINTER_SHAPE_INFO 布局（24 字节）。
 //
-//	Type:1=MONOCHROME,2=COLOR,3=MASKED_COLOR。Width/Height/Pitch 为 u32，其余为偏移。
+//	Type: 1=MONOCHROME, 2=COLOR, 4=MASKED_COLOR。Width/Height/Pitch 为 u32，其余为热点偏移。
 type dxPointerShapeInfo struct {
 	shapeType uint32
 	width     uint32
@@ -338,6 +340,9 @@ func (d *dxgiDisplay) close() {
 	d.cursorKnown = false
 	d.shapePix = nil
 	d.shapeHash = 0
+	d.shapeW, d.shapeH = 0, 0
+	d.shapeHotX, d.shapeHotY = 0, 0
+	d.shapeColor = false
 }
 
 // dxgiReleaseAll 释放所有显示器的 COM 对象与缓存帧（空闲回收调用）。
@@ -584,23 +589,28 @@ func (d *dxgiDisplay) grabHint() (*image.RGBA, *image.RGBA, image.Rectangle, err
 
 const dxFirstFrameBudget = 200 * time.Millisecond
 
-// noteCursor 记录一次 DXGI 光标采样。ptrX/ptrY 是相对该 output（显示器）左上角的物理像素；
+// noteCursor 记录一次 DXGI 光标采样。ptrX/ptrY 是 DXGI_OUTDUPL_POINTER_POSITION.Position，
+// 按微软 DXGI 文档它表示光标位图**左上角**相对该 output 左上角的物理像素（已减过 HotSpot，
+// 因此热点靠近左/上边界时合法地为负值）。这里保留原始左上角坐标，在 dxgiCursorSample 返回时
+// 再加上 shapeHotX/shapeHotY 还原为热点坐标并做边界夹取，避免与前端热点扣减产生双重偏移。
 // ptrVisible=0 表示系统正在隐藏光标（例如鼠标在隐藏区或捕获态）。
 func (d *dxgiDisplay) noteCursor(x, y, visible int32) {
-	// 负坐标（多显示器时指针在左/上方的屏外）按 0 夹取，前端再做一次夹取——这里不做有损
-	// 截断，只挡掉明显越界的值，避免被控端传一个荒谬坐标把前端画到画布外。
-	if x < 0 {
-		x = 0
-	}
-	if y < 0 {
-		y = 0
-	}
 	d.cursorX, d.cursorY = x, y
 	d.cursorVisible = visible != 0
 	d.cursorKnown = true
 }
 
-// dxgiCursorSample 返回该显示器最近一次光标采样，连同该显示器的物理尺寸（w,h）。
+// noteFramePointer 仅在 DXGI_OUTDUPL_FRAME_INFO.LastMouseUpdateTime != 0 时更新光标位置。
+// 按微软 DXGI 规范，LastMouseUpdateTime == 0 表示本帧无鼠标更新、PointerPosition 无效（常被清零
+// 为 (0,0,false)），必须忽略，否则画面一刷新就会把静止鼠标错清为隐藏/跳到 (0,0)。
+func (d *dxgiDisplay) noteFramePointer(lastMouse int64, x, y, visible int32) {
+	if lastMouse == 0 {
+		return
+	}
+	d.noteCursor(x, y, visible)
+}
+
+// dxgiCursorSample 返回该显示器最近一次光标热点坐标，连同该显示器的物理尺寸（w,h）。
 // ok=false 表示还没拿到过任何采样（新连接首帧前），推流据此不发光标帧，避免前端把不存在
 // 的指针画在 (0,0)。w,h 供前端把物理坐标换算到缩放后的画布——光标帧可能先于首个画面帧
 // 到达，那时前端还拿不到帧头里的 screen_width/height。
@@ -611,7 +621,20 @@ func dxgiCursorSample(display int) (x, y int32, visible bool, w, h int, ok bool)
 	if d == nil || !d.cursorKnown {
 		return 0, 0, false, 0, 0, false
 	}
-	return d.cursorX, d.cursorY, d.cursorVisible, d.rect.Dx(), d.rect.Dy(), true
+	// DXGI PointerPosition 是位图左上角；若有当前形状则加上 HotSpot 还原为真实热点坐标，
+	// 与 RATC 协议及前端 (ox = px - hotX*sx) 保持一致。
+	hx, hy := d.cursorX, d.cursorY
+	if d.shapePix != nil {
+		hx += int32(d.shapeHotX)
+		hy += int32(d.shapeHotY)
+	}
+	if hx < 0 {
+		hx = 0
+	}
+	if hy < 0 {
+		hy = 0
+	}
+	return hx, hy, d.cursorVisible, d.rect.Dx(), d.rect.Dy(), true
 }
 
 // dxgiCursorShape 返回该显示器当前光标形状（RGBA + 热点）。ok=false 表示尚无形状采样
@@ -649,6 +672,9 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 		// 不能保留旧形状——否则光标切到超大形状后会一直显示上一个形状。
 		d.shapeHash = 0
 		d.shapePix = nil
+		d.shapeW, d.shapeH = 0, 0
+		d.shapeHotX, d.shapeHotY = 0, 0
+		d.shapeColor = false
 		return
 	}
 	// 形状缓冲复用：容量够就复用。make([]byte, shapeSize) 保证 len==cap==shapeSize，
@@ -657,8 +683,11 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 		d.shapeRaw = make([]byte, shapeSize)
 	}
 	buf := d.shapeRaw[:shapeSize]
-	var info dxPointerShapeInfo
-	var sizeRequired uint32
+	// 传给 COM 的出参指针必须放在受 dxgiMu 保护的包级 dxScratch 中（见文件头说明）：
+	// 普通函数 d.dup.call 内部有 slice 分配，局部栈/堆变量转 uintptr 传入可能因栈移动或 GC 悬垂。
+	sc := &dxScratch
+	sc.shapeRequired = 0
+	sc.shapeInfo = dxPointerShapeInfo{}
 	// 签名见 dxgi1_2.h：GetFramePointerShape(UINT ShapeBufferSize, void *pShapeBuffer,
 	// UINT *pShapeBufferSizeRequired, DXGI_OUTDUPL_POINTER_SHAPE_INFO *pShapeInfo)。
 	// **注意有 4 个参数**：第 3 个是「所需大小」出参指针，第 4 个才是 info。漏掉/错位会让
@@ -666,12 +695,20 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 	hr := d.dup.call(11,
 		uintptr(shapeSize),
 		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(unsafe.Pointer(&sizeRequired)),
-		uintptr(unsafe.Pointer(&info)))
+		uintptr(unsafe.Pointer(&sc.shapeRequired)),
+		uintptr(unsafe.Pointer(&sc.shapeInfo)))
 	runtime.KeepAlive(buf)
 	if failed(hr) {
+		// GetFramePointerShape 失败（如驱动缓冲大小变化/瞬态错）：清空旧形状缓存退回默认箭头，
+		// 与超限策略保持一致，避免光标切到新形状后一直显示过期的旧形状。
+		d.shapeHash = 0
+		d.shapePix = nil
+		d.shapeW, d.shapeH = 0, 0
+		d.shapeHotX, d.shapeHotY = 0, 0
+		d.shapeColor = false
 		return
 	}
+	info := sc.shapeInfo
 	// 用 (类型,宽,高,内容) 做哈希判重：热点也可能变（一般随形状一起变），一并纳入。
 	h := fnv.New64a()
 	var hdr [12]byte
@@ -695,6 +732,9 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 	if !ok {
 		d.shapeHash = sum
 		d.shapePix = nil
+		d.shapeW, d.shapeH = 0, 0
+		d.shapeHotX, d.shapeHotY = 0, 0
+		d.shapeColor = false
 		return
 	}
 	d.shapeHash = sum
@@ -712,32 +752,29 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 //
 // 任何越界都夹到 shapeSize，避免读到缓冲之外的脏数据污染哈希。
 func validShapeBytes(info dxPointerShapeInfo, shapeSize uint32) uint32 {
-	ht := info.height
-	if info.width == 0 || ht == 0 {
+	ht := uint64(info.height)
+	w := uint64(info.width)
+	if w == 0 || ht == 0 {
 		return 0
 	}
-	var perRow uint32
+	var perRow uint64
 	switch info.shapeType {
 	case dxShapeMonochrome:
-		perRow = info.pitch
-		if perRow < ((info.width+31)/32)*4 {
-			perRow = ((info.width + 31) / 32) * 4
+		perRow = uint64(info.pitch)
+		minRow := ((w + 31) / 32) * 4
+		if perRow < minRow {
+			perRow = minRow
 		}
-		// 两张位图合计 perRow × ht 字节（ht 已是总高 = 2×单张行数）。
-		if need := perRow * ht; need <= shapeSize {
-			return need
-		}
-		return shapeSize
 	case dxShapeColor, dxShapeMaskedColor:
-		perRow = info.pitch
-		if perRow < info.width*4 {
-			perRow = info.width * 4
+		perRow = uint64(info.pitch)
+		if perRow < w*4 {
+			perRow = w * 4
 		}
 	default:
 		return 0
 	}
-	if need := perRow * ht; need <= shapeSize {
-		return need
+	if need := perRow * ht; need <= uint64(shapeSize) {
+		return uint32(need)
 	}
 	return shapeSize
 }
@@ -747,7 +784,9 @@ func validShapeBytes(info dxPointerShapeInfo, shapeSize uint32) uint32 {
 // 数据不足时返回 ok=false。MASKED_COLOR 的 alpha 由掩码位决定，与 COLOR 共用 BGRA 解析。
 func decodePointerShape(info dxPointerShapeInfo, buf []byte, shapeSize uint32) (pix []byte, w, h int, ok bool) {
 	w, h = int(info.width), int(info.height)
-	if w <= 0 || h <= 0 || w > 256 || h > 512 {
+	// RATC v2 帧头宽/高用 u8（<=255），展开后 RGBA 字节上限为 desktopCursorMaxShapeBytes（64 KiB）。
+	// 单色光标 info.height 是 2×实际高，所以原始 height 上限放宽到 510，下面按实际输出宽高与字节数再严检。
+	if w <= 0 || h <= 0 || w > 255 || h > 510 {
 		return nil, 0, 0, false
 	}
 	switch info.shapeType {
@@ -757,7 +796,7 @@ func decodePointerShape(info dxPointerShapeInfo, buf []byte, shapeSize uint32) (
 		// 单张高度），Pitch 是单张每行字节数（按 32 位对齐）。早先按「XOR 在前、Height 即
 		// 实际高」解析是错的（会上下半错位、读到缓冲外）。
 		rowH := h / 2
-		if rowH <= 0 {
+		if rowH <= 0 || rowH > 255 || w*rowH*4 > desktopCursorMaxShapeBytes {
 			return nil, 0, 0, false
 		}
 		perRow := int(info.pitch)
@@ -800,6 +839,9 @@ func decodePointerShape(info dxPointerShapeInfo, buf []byte, shapeSize uint32) (
 		}
 		return out, w, rowH, true
 	case dxShapeColor, dxShapeMaskedColor:
+		if h > 255 || w*h*4 > desktopCursorMaxShapeBytes {
+			return nil, 0, 0, false
+		}
 		out := make([]byte, w*h*4)
 		pitch := int(info.pitch)
 		if pitch < w*4 {
@@ -815,16 +857,24 @@ func decodePointerShape(info dxPointerShapeInfo, buf []byte, shapeSize uint32) (
 				g := buf[row+x*4+1]
 				r := buf[row+x*4+2]
 				a := buf[row+x*4+3]
-				// MASKED_COLOR：alpha 位为 0 表示与屏幕异或（XOR 黑色）。这里把 alpha=0 的颜色
-				// 按反色近似成不透明像素（拿不到屏幕底色无法真 XOR），保证光标可见。
-				if info.shapeType == dxShapeMaskedColor && a == 0 {
-					r, g, b = 0xff-r, 0xff-g, 0xff-b
-				}
 				o := (y*w + x) * 4
-				out[o+0] = r
-				out[o+1] = g
-				out[o+2] = b
-				out[o+3] = 0xff
+				if info.shapeType == dxShapeColor {
+					// COLOR (0x2)：标准 32bpp ARGB 位图，必须保留原始 alpha 通道
+					// （透明背景 a=0，阴影/抗锯齿半透明），强置 0xff 会画出实心黑方块。
+					out[o+0], out[o+1], out[o+2], out[o+3] = r, g, b, a
+					continue
+				}
+				// MASKED_COLOR (0x4)：按微软 DXGI 文档，alpha 位是掩码（仅 0 或 0xFF）：
+				//   - a == 0：用 RGB 直接替换屏幕像素（不透明原色）；
+				//   - a != 0 (0xFF)：与屏幕像素做 XOR。其中 RGB=(0,0,0) 表示 screen XOR 0 = 屏幕不变（透明背景），
+				//     非零 RGB 拿不到底色无法真 XOR，按反色近似为不透明像素以保证可见。
+				if a == 0 {
+					out[o+0], out[o+1], out[o+2], out[o+3] = r, g, b, 0xff
+				} else if r == 0 && g == 0 && b == 0 {
+					out[o+0], out[o+1], out[o+2], out[o+3] = 0, 0, 0, 0
+				} else {
+					out[o+0], out[o+1], out[o+2], out[o+3] = 0xff-r, 0xff-g, 0xff-b, 0xff
+				}
 			}
 		}
 		return out, w, h, true
@@ -852,9 +902,10 @@ func (d *dxgiDisplay) grabOnce(deadline time.Time) (img, prev *image.RGBA, dirty
 	}
 	if sc.fi.lastPresent == 0 {
 		// 只有光标更新（画面本身没变）：先把这次光标采样记下来，供桌面推流发独立光标帧。
-		// 这是"指针跟随"能工作的关键——纯移动鼠标时画面不动，不会有画面帧来承载光标。
-		d.noteCursor(sc.fi.ptrX, sc.fi.ptrY, sc.fi.ptrVisible)
+		// noteShape 首行有 shapeSize==0 短路，放在 lastMouse 判断前可兼容仅报 shapeSize 的驱动；
+		// 坐标/可见性严格在 lastMouse != 0 时才更新（DXGI 规范：lastMouse==0 时 PointerPosition 无效）。
 		d.noteShape(sc.fi.shapeSize) // 必须在 ReleaseFrame 之前读
+		d.noteFramePointer(sc.fi.lastMouse, sc.fi.ptrX, sc.fi.ptrY, sc.fi.ptrVisible)
 		dxTrack(sc.out1).release()
 		d.dup.call(14)
 		if d.last != nil {
@@ -866,10 +917,10 @@ func (d *dxgiDisplay) grabOnce(deadline time.Time) (img, prev *image.RGBA, dirty
 		}
 		return nil, nil, image.Rectangle{}, nil, true
 	}
-	// 画面帧同样带着光标采样（ptrX/ptrY 相对该 output）。与画面内容一起更新，
-	// 前端就不会出现"画面已变、指针还停在旧位置"。
-	d.noteCursor(sc.fi.ptrX, sc.fi.ptrY, sc.fi.ptrVisible)
+	// 画面帧可能同时带着光标采样：先更新形状，坐标仅在 lastMouse != 0 时更新，
+	// 否则鼠标静止、画面刷新时会把既有光标状态覆盖成无效的 (0,0,false) 导致光标瞬间消失。
 	d.noteShape(sc.fi.shapeSize) // 必须在 ReleaseFrame 之前读
+	d.noteFramePointer(sc.fi.lastMouse, sc.fi.ptrX, sc.fi.ptrY, sc.fi.ptrVisible)
 	res := dxTrack(sc.out1)
 	frameHeld := true
 	defer func() {

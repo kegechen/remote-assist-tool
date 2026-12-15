@@ -123,47 +123,50 @@ func TestWindowsListWindowsManyCallsNoCallbackLeak(t *testing.T) {
 	}
 }
 
-// 彩色光标：2x2 BGRA 输入，校验 BGRA→RGBA 转换正确、alpha 置满。
+// 彩色光标（COLOR=0x2）：32bpp ARGB，校验 BGRA→RGBA 转换正确且保留原始 alpha（透明背景/半透明阴影）。
 func TestDecodePointerShapeColor(t *testing.T) {
-	// 2x2，每像素 BGRA。第 0 像素 B=1,G=2,R=3,A=0；期望输出 R=3,G=2,B=1,A=255。
-	buf := make([]byte, 2*2*4)
-	buf[0], buf[1], buf[2] = 1, 2, 3
-	buf[4], buf[5], buf[6] = 4, 5, 6
-	info := dxPointerShapeInfo{shapeType: dxShapeColor, width: 2, height: 2, pitch: 8}
+	// 2x1：像素0 BGRA=(1,2,3,0)（透明背景）；像素1 BGRA=(4,5,6,128)（半透明）。
+	buf := make([]byte, 2*1*4)
+	buf[0], buf[1], buf[2], buf[3] = 1, 2, 3, 0
+	buf[4], buf[5], buf[6], buf[7] = 4, 5, 6, 128
+	info := dxPointerShapeInfo{shapeType: dxShapeColor, width: 2, height: 1, pitch: 8}
 	pix, w, h, ok := decodePointerShape(info, buf, uint32(len(buf)))
-	if !ok || w != 2 || h != 2 || len(pix) != 16 {
+	if !ok || w != 2 || h != 1 || len(pix) != 8 {
 		t.Fatalf("彩色解码失败: ok=%v w=%d h=%d len=%d", ok, w, h, len(pix))
 	}
-	if pix[0] != 3 || pix[1] != 2 || pix[2] != 1 || pix[3] != 0xff {
-		t.Fatalf("像素0 RGBA = %v，期望 [3 2 1 255]", pix[0:4])
+	if pix[0] != 3 || pix[1] != 2 || pix[2] != 1 || pix[3] != 0 {
+		t.Fatalf("像素0 RGBA = %v，期望 [3 2 1 0]（保留透明 alpha）", pix[0:4])
 	}
-	if pix[4] != 6 || pix[5] != 5 || pix[6] != 4 || pix[7] != 0xff {
-		t.Fatalf("像素1 RGBA = %v，期望 [6 5 4 255]", pix[4:8])
+	if pix[4] != 6 || pix[5] != 5 || pix[6] != 4 || pix[7] != 128 {
+		t.Fatalf("像素1 RGBA = %v，期望 [6 5 4 128]（保留半透明 alpha）", pix[4:8])
 	}
 }
 
-// 掩码彩色光标（MASKED_COLOR）：类型常量在 SDK 头文件里是 0x4（与 MONOCHROME/COLOR 不连号）。
-// 用真实值构造，验证它走 32bpp 分支且 alpha=0 的像素按异或做反色，而不是落入 default 被丢弃。
+// 掩码彩色光标（MASKED_COLOR=0x4）：按微软 DXGI 文档，alpha 为掩码位：
+//   - a==0：用 RGB 直接替换屏幕像素（不透明原色）；
+//   - a==0xFF & RGB==(0,0,0)：与屏幕 XOR 0（透明背景，alpha=0）；
+//   - a==0xFF & RGB!=(0,0,0)：与屏幕 XOR（近似为反色不透明）。
 func TestDecodePointerShapeMaskedColor(t *testing.T) {
 	if dxShapeMaskedColor != 4 {
 		t.Fatalf("dxShapeMaskedColor=%d，DXGI 头文件规定 MASKED_COLOR=0x4", dxShapeMaskedColor)
 	}
-	// 2x1：像素0 A=255（不反色，R=10,G=20,B=30）；像素1 A=0（异或反色）。
-	buf := make([]byte, 2*1*4)
-	buf[0], buf[1], buf[2], buf[3] = 30, 20, 10, 0xff
-	buf[4], buf[5], buf[6], buf[7] = 0x00, 0x00, 0xFF, 0x00 // BGRA=(0,0,255,0) → 反色前 R=255
-	info := dxPointerShapeInfo{shapeType: 4, width: 2, height: 1, pitch: 8}
+	buf := make([]byte, 3*1*4)
+	buf[0], buf[1], buf[2], buf[3] = 30, 20, 10, 0x00     // 像素0：a=0 → 原色不透明 [10,20,30,255]
+	buf[4], buf[5], buf[6], buf[7] = 0x00, 0x00, 0x00, 0xff // 像素1：a=255, RGB=0 → 透明背景 [0,0,0,0]
+	buf[8], buf[9], buf[10], buf[11] = 0x00, 0x00, 0xFF, 0xff // 像素2：a=255, R=255 → 反色不透明 [0,255,255,255]
+	info := dxPointerShapeInfo{shapeType: 4, width: 3, height: 1, pitch: 12}
 	pix, w, h, ok := decodePointerShape(info, buf, uint32(len(buf)))
-	if !ok || w != 2 || h != 1 || len(pix) != 8 {
+	if !ok || w != 3 || h != 1 || len(pix) != 12 {
 		t.Fatalf("掩码彩色解码失败: ok=%v w=%d h=%d len=%d", ok, w, h, len(pix))
 	}
-	// 像素0 不反色：R=10,G=20,B=30,A=255。
 	if pix[0] != 10 || pix[1] != 20 || pix[2] != 30 || pix[3] != 0xff {
 		t.Fatalf("像素0 应保持原色 [10 20 30 255]，实际 %v", pix[0:4])
 	}
-	// 像素1 alpha=0 异或反色：R=255→0, G=0→255, B=0→255。
-	if pix[4] != 0 || pix[5] != 255 || pix[6] != 255 || pix[7] != 0xff {
-		t.Fatalf("像素1 应反色为 [0 255 255 255]，实际 %v", pix[4:8])
+	if pix[4] != 0 || pix[5] != 0 || pix[6] != 0 || pix[7] != 0 {
+		t.Fatalf("像素1 应为透明 [0 0 0 0]，实际 %v", pix[4:8])
+	}
+	if pix[8] != 0 || pix[9] != 255 || pix[10] != 255 || pix[11] != 0xff {
+		t.Fatalf("像素2 应反色为 [0 255 255 255]，实际 %v", pix[8:12])
 	}
 }
 

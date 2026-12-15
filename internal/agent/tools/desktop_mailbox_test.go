@@ -52,3 +52,34 @@ func TestMailboxPutsCursorAfterClose(t *testing.T) {
 		t.Fatal("关闭后 putCursor 应返回 false")
 	}
 }
+
+// TestMailboxCursorDoesNotStarveFrames 锁定公平轮转：两槽持续有数据时，光标帧与画面帧
+// 必须 1:1 交替出队，不能因持续移动鼠标让画面帧永久饥饿（0 fps 冻结）。
+func TestMailboxCursorDoesNotStarveFrames(t *testing.T) {
+	mb := newDesktopLatestMailbox()
+	defer mb.close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	mb.put([]byte("frame-1"))
+	mb.putCursor([]byte("cursor-1"))
+
+	// 第 1 次：先发光标。
+	pkt, ok := mb.take(ctx)
+	if !ok || string(pkt) != "cursor-1" {
+		t.Fatalf("第 1 次应取光标，实际 %q", pkt)
+	}
+	// 立刻再次塞入新光标（模拟弱网下主循环在发送耗时内不断重填 cursor 槽）。
+	mb.putCursor([]byte("cursor-2"))
+	// 第 2 次：虽然光标槽已满，但上一帧刚发过光标，本次必须轮到画面帧，防止饥饿。
+	pkt, ok = mb.take(ctx)
+	if !ok || string(pkt) != "frame-1" {
+		t.Fatalf("第 2 次应轮转取画面帧防饥饿，实际 %q", pkt)
+	}
+	// 第 3 次：再轮回光标帧。
+	mb.put([]byte("frame-2"))
+	pkt, ok = mb.take(ctx)
+	if !ok || string(pkt) != "cursor-2" {
+		t.Fatalf("第 3 次应轮回光标帧，实际 %q", pkt)
+	}
+}

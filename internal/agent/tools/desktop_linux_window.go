@@ -21,6 +21,13 @@ import (
 
 var errWindowX11Unavailable = errors.New("window_unsupported: 当前不是 X11 会话（Wayland 不支持窗口枚举/聚焦）")
 
+// isX11ProtocolErr 判断错误是否为 X Server 正常返回的协议错误（如 BadWindow），
+// 用于与底层 socket 断连/EOF 等 I/O 错误区分：仅 I/O 错误才应 drop 重建连接。
+func isX11ProtocolErr(err error) bool {
+	var xe xgb.Error
+	return errors.As(err, &xe)
+}
+
 // x11ListWindows 枚举 EWMH 客户端列表里的窗口。
 func (b *x11Backend) listWindows() ([]WindowInfo, error) {
 	b.mu.Lock()
@@ -33,6 +40,9 @@ func (b *x11Backend) listWindows() ([]WindowInfo, error) {
 	root := b.root
 	clientList, err := b.atom("_NET_CLIENT_LIST")
 	if err != nil {
+		if !isX11ProtocolErr(err) {
+			b.drop()
+		}
 		return nil, err
 	}
 	nameAtom, _ := b.atom("_NET_WM_NAME")
@@ -46,9 +56,9 @@ func (b *x11Backend) listWindows() ([]WindowInfo, error) {
 
 	raw, err := b.windowProperty(root, clientList, xproto.AtomWindow)
 	if err != nil {
-		// 读根窗口的标准属性都失败，通常是 X 连接已断（X 重启/会话切换）。丢弃连接让下次
-		// 重新 ensureConn，而不是一直报错到 30s 空闲回收。
-		b.drop()
+		if !isX11ProtocolErr(err) {
+			b.drop()
+		}
 		return nil, err
 	}
 	if len(raw)%4 != 0 {
@@ -56,13 +66,19 @@ func (b *x11Backend) listWindows() ([]WindowInfo, error) {
 	}
 	var out []WindowInfo
 	for i := 0; i+4 <= len(raw); i += 4 {
+		// 收集满 listWindowsMax+1 个有效窗口即提前停止：既满足外层截断与 truncated 标记，
+		// 又避免窗口过多时长时间独占与抓屏/输入共用的 b.mu。
+		if len(out) > listWindowsMax {
+			break
+		}
 		w := xproto.Window(xgb.Get32(raw[i:]))
 		if w == 0 {
 			continue
 		}
-		title := strings.TrimSpace(b.windowStringProp(w, nameAtom, utf8Atom))
+		title := strings.TrimSpace(strings.ToValidUTF8(b.windowStringProp(w, nameAtom, utf8Atom), ""))
 		if title == "" {
-			title = strings.TrimSpace(b.windowStringProp(w, wmNameAtom, xproto.AtomString))
+			// WM_NAME (STRING) 编码为 ISO-8859-1（Latin-1），非 ASCII 字节直接强转 string 会产生非法 UTF-8。
+			title = strings.TrimSpace(latin1ToUTF8(b.windowStringPropBytes(w, wmNameAtom, xproto.AtomString)))
 		}
 		if title == "" {
 			continue // 无标题（或纯空白）的窗口对「按标题定位」没用，跳过
@@ -103,9 +119,21 @@ func (b *x11Backend) focusWindow(id string) error {
 	}
 	activeAtom, err := b.atom("_NET_ACTIVE_WINDOW")
 	if err != nil {
+		if !isX11ProtocolErr(err) {
+			b.drop()
+		}
 		return err
 	}
 	w := xproto.Window(uint32(h))
+	// SendEventChecked 目标是根窗口，X Server 不会校验 ClientMessageEvent.Window 是否存在；
+	// 先 GetWindowAttributes 校验窗口存在性，与 Windows IsWindow 报错语义对齐。
+	if _, err := xproto.GetWindowAttributes(b.conn, w).Reply(); err != nil {
+		if !isX11ProtocolErr(err) {
+			b.drop()
+			return err
+		}
+		return fmt.Errorf("window no longer exists: %s", id)
+	}
 	// EWMH: 向根窗口 SendEvent，event mask 用 SubstructureRedirect|SubstructureNotify。
 	// data[0]（来源指示）取 2=pager/launcher：取 1（应用）且 timestamp=0 时，多数实现了
 	// 「焦点窃取防护」的 WM（Mutter/GNOME、KWin 等）会忽略请求或只闪任务栏，远程聚焦会静默
@@ -117,17 +145,27 @@ func (b *x11Backend) focusWindow(id string) error {
 		Type:   activeAtom,
 		Data:   xproto.ClientMessageDataUnionData32New([]uint32{2, 0, 0, 0, 0}),
 	}
-	return xproto.SendEventChecked(b.conn, false, b.root,
+	if err := xproto.SendEventChecked(b.conn, false, b.root,
 		xproto.EventMaskSubstructureRedirect|xproto.EventMaskSubstructureNotify,
-		string(ev.Bytes())).Check()
+		string(ev.Bytes())).Check(); err != nil {
+		if !isX11ProtocolErr(err) {
+			b.drop()
+		}
+		return err
+	}
+	return nil
 }
 
 // windowProperty 读一个 32 位格式的属性值（原始字节）。EWMH 的窗口列表 / 原子列表
-// 都是 Format=32，用 xgb.Get32 按库自身约定（小端）解析。
+// 都是 Format=32，用 xgb.Get32 按库自身约定（小端）解析。属性不存在（Format=0）返回 nil, nil，
+// 不当作连接错误以免误拆健康 X11 连接。
 func (b *x11Backend) windowProperty(win xproto.Window, prop xproto.Atom, typ xproto.Atom) ([]byte, error) {
 	reply, err := xproto.GetProperty(b.conn, false, win, prop, typ, 0, 1<<20).Reply()
 	if err != nil {
 		return nil, err
+	}
+	if reply.Format == 0 {
+		return nil, nil
 	}
 	if reply.Format != 32 {
 		return nil, fmt.Errorf("属性 %d 的格式是 %d，期望 32", prop, reply.Format)
@@ -144,17 +182,40 @@ func (b *x11Backend) windowAtomValue(win xproto.Window, prop xproto.Atom) (xprot
 	return xproto.Window(xgb.Get32(raw)), nil
 }
 
-// windowStringProp 读一个 8 位文本属性（如 _NET_WM_NAME:UTF8_STRING / WM_NAME:STRING）并转成串。
-func (b *x11Backend) windowStringProp(win xproto.Window, prop, typ xproto.Atom) string {
+// windowStringPropBytes 读一个 8 位文本属性的原始字节。
+func (b *x11Backend) windowStringPropBytes(win xproto.Window, prop, typ xproto.Atom) []byte {
 	if prop == 0 || typ == 0 {
-		return ""
+		return nil
 	}
-	// 文本属性是 Format=8，不能走只认 32 位的 windowProperty。
-	reply, err := xproto.GetProperty(b.conn, false, win, prop, typ, 0, 1<<16).Reply()
+	// 文本属性是 Format=8，不能走只认 32 位的 windowProperty；按 windowTitleMaxBytes 限长，
+	// 避免每个窗口向 X Server 申请 256 KiB 缓冲。
+	reply, err := xproto.GetProperty(b.conn, false, win, prop, typ, 0, uint32((windowTitleMaxBytes+4)/4)).Reply()
 	if err != nil || reply.Format != 8 || len(reply.Value) == 0 {
+		return nil
+	}
+	return reply.Value
+}
+
+// windowStringProp 读一个 8 位 UTF-8 文本属性（如 _NET_WM_NAME:UTF8_STRING）并转成串。
+func (b *x11Backend) windowStringProp(win xproto.Window, prop, typ xproto.Atom) string {
+	raw := b.windowStringPropBytes(win, prop, typ)
+	if len(raw) == 0 {
 		return ""
 	}
-	return string(reply.Value)
+	return string(raw)
+}
+
+// latin1ToUTF8 将 ISO-8859-1 字节序列无损转为合法 UTF-8（每个字节值即对应 Unicode 码点）。
+func latin1ToUTF8(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(b))
+	for _, c := range b {
+		sb.WriteRune(rune(c))
+	}
+	return sb.String()
 }
 
 // windowHasState 判断窗口的 `_NET_WM_STATE` 是否包含指定状态（如 hidden）。
@@ -181,10 +242,13 @@ func (b *x11Backend) windowGeometry(win xproto.Window) (x, y, w, h int, err erro
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	// 翻译到根窗口坐标，得到含装饰外框的屏幕位置。
+	// 将窗口客户端区原点翻译到根窗口坐标；不同屏幕（SameScreen==false）跳过。
 	t, err := xproto.TranslateCoordinates(b.conn, win, b.root, 0, 0).Reply()
 	if err != nil {
 		return 0, 0, 0, 0, err
+	}
+	if !t.SameScreen {
+		return 0, 0, 0, 0, errors.New("window on different X11 screen")
 	}
 	return int(t.DstX), int(t.DstY), int(g.Width), int(g.Height), nil
 }

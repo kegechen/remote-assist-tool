@@ -188,6 +188,11 @@ const CapStreamLanes = "stream_lanes"
 // 所以只有真正携带该页面的进程显式声明（见 FrontendCapabilities）时才把它并入通告。
 const CapDeskCursor = "desk_cursor"
 
+// CapDeskCursorCache 是握手能力集里的一个非工具能力位：通告"接收端的前端页面支持 RATC v2
+// 的 KEEP_SHAPE（0x08）增量复用标志"。被控端仅在看到此能力位时，才在光标形状未变时只发
+// 34 字节坐标帧（节省约 99% 带宽）；对未通告此能力的旧前端仍每帧带形状，保持零闪烁兼容。
+const CapDeskCursorCache = "desk_cursor_cache"
+
 // toolCapabilities 两端通告的**静态**能力集，share 与 help 共用一份，避免两处各写一列表
 // 后漂移。与前端页面相关的能力（如 CapDeskCursor）不在这里，由调用方显式追加，
 // 见 ToolCapabilitiesWith。

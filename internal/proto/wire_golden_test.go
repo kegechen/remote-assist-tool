@@ -199,6 +199,12 @@ func TestFixedSentinelStrings(t *testing.T) {
 	if CapStreamLanes != "stream_lanes" {
 		t.Errorf("CapStreamLanes = %q", CapStreamLanes)
 	}
+	if CapDeskCursor != "desk_cursor" {
+		t.Errorf("CapDeskCursor = %q", CapDeskCursor)
+	}
+	if CapDeskCursorCache != "desk_cursor_cache" {
+		t.Errorf("CapDeskCursorCache = %q", CapDeskCursorCache)
+	}
 }
 
 // TestToolCapabilitiesSet 钉死能力集的内容与条数。多一条会让老对端多看到一个不认识

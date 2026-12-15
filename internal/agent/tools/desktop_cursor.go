@@ -31,6 +31,9 @@ const (
 	// cursorFlagHasColor v2：形状来源是彩色光标（GetFramePointerShape 的 COLOR/MASKED_COLOR），
 	// 置位时前端按彩色位图绘制；未置位表示单色光标（像素已展开为黑/白/透明 RGBA）。
 	cursorFlagHasColor = 1 << 2
+	// cursorFlagKeepShape v2：本帧不携带位图字节（shapeLen=0），要求客户端复用上次缓存的形状。
+	// 仅在对端通告 CapDeskCursorCache 时才发送，避免旧前端因不识别该位而闪烁退回默认箭头。
+	cursorFlagKeepShape = 1 << 3
 
 	// 形状段上限：1x1 到常见 48x48 单色光标约 1KB；彩色 64x64 也仅 16KB。给 64KiB 上限，
 	// 既容得下较大彩色光标，又挡住对端谎报巨大 length 造成内存/带宽放大。超过即丢弃形状、
@@ -64,6 +67,8 @@ type DesktopCursor struct {
 	ShapeW     int
 	ShapeH     int
 	ShapeColor bool
+	// KeepShape 为 true 时（v2 紧凑帧，34 字节），本帧不附带像素，通知客户端复用已缓存的形状。
+	KeepShape bool
 }
 
 // CursorShapeInfo 是一次光标形状采样：RGBA 位图（行优先、无行内填充，与 canvas ImageData
@@ -77,16 +82,20 @@ type CursorShapeInfo struct {
 }
 
 // shapeHashOf 计算光标形状的哈希，用于"形状未变不重发"。无形状时返回 0。用 FNV-1a，
-// 与 Windows 侧 noteShape 的判重口径独立（这里对最终 RGBA 字节做哈希，那边对原始缓冲做，
-// 目的都是"等价形状不重复发"，不要求两者数值一致）。
+// 纳入宽高、热点偏移、彩色标记与 RGBA 像素字节：即使像素相同但热点改变也能识别重发。
 func shapeHashOf(s CursorShapeInfo, has bool) uint64 {
 	if !has {
 		return 0
 	}
 	h := fnv.New64a()
-	var hdr [8]byte
+	var hdr [13]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(s.W))
 	binary.BigEndian.PutUint32(hdr[4:8], uint32(s.H))
+	binary.BigEndian.PutUint16(hdr[8:10], uint16(s.HotX))
+	binary.BigEndian.PutUint16(hdr[10:12], uint16(s.HotY))
+	if s.Color {
+		hdr[12] = 1
+	}
 	h.Write(hdr[:])
 	h.Write(s.Pix)
 	return h.Sum64()
@@ -131,14 +140,14 @@ func EncodeDesktopCursorFrame(c DesktopCursor) []byte {
 	return out
 }
 
-// EncodeDesktopCursorFrameV2 把一次带形状的光标采样编码成 v2 RATC 帧。
+// EncodeDesktopCursorFrameV2 把一次带形状或复用缓存形状的光标采样编码成 v2 RATC 帧。
 //
 // 布局（v2，34 字节定长头 + shapeLen 字节形状位图）：
 //
 //	0-3    "RATC"
 //	4      版本(2)
-//	5      flags（bit0=可见, bit1=含形状, bit2=彩色ARGB32）
-//	6      形状宽（u8，像素，0=无形状）
+//	5      flags（bit0=可见, bit1=含形状, bit2=彩色ARGB32, bit3=复用客户端已缓存形状）
+//	6      形状宽（u8，像素，0=无形状/复用）
 //	7      形状高（u8）
 //	8-11   display（u32）
 //	12-13  seq（u16）
@@ -148,14 +157,35 @@ func EncodeDesktopCursorFrame(c DesktopCursor) []byte {
 //	24-25  热点 y（i16）
 //	26-27  显示器物理宽（u16）
 //	28-29  显示器物理高（u16）
-//	30-33  shapeLen（u32，其后紧跟 shapeLen 字节 RGBA 位图，行优先、无行内填充）
+//	30-33  shapeLen（u32，其后紧跟 shapeLen 字节 RGBA 位图，行优先、无行内填充；KeepShape 时为 0）
 //
-// 形状宽/高须 <=255（正常光标远小于此，无需 16 位）。任一条件不满足（宽高 >255、shapeLen
-// 超上限、长宽与 shapeLen 不自洽、像素为空）都整帧退回 v1，保证坐标这一核心能力始终可用。
+// 当 c.KeepShape 为 true 且 c.Shape == nil 时，输出 34 字节紧凑 v2 帧（仅更新坐标并要求客户端复用上次形状）。
+// 否则按携带新形状编码：任一条件不满足（宽高 >255、shapeLen 超上限、长宽与 shapeLen 不自洽、像素为空）
+// 都整帧退回 v1，保证坐标这一核心能力始终可用。
 func EncodeDesktopCursorFrameV2(c DesktopCursor) []byte {
+	if c.KeepShape && c.Shape == nil {
+		out := make([]byte, desktopCursorV2HeaderSize)
+		copy(out[0:4], desktopCursorMagic)
+		out[4] = desktopCursorVersionV2
+		flags := uint8(cursorFlagKeepShape)
+		if c.Visible {
+			flags |= cursorFlagVisible
+		}
+		out[5] = flags
+		binary.BigEndian.PutUint32(out[8:12], uint32(c.Display))
+		binary.BigEndian.PutUint16(out[12:14], c.Seq)
+		binary.BigEndian.PutUint32(out[14:18], uint32(c.X))
+		binary.BigEndian.PutUint32(out[18:22], uint32(c.Y))
+		binary.BigEndian.PutUint16(out[22:24], uint16(c.HotX))
+		binary.BigEndian.PutUint16(out[24:26], uint16(c.HotY))
+		binary.BigEndian.PutUint16(out[26:28], c.ScreenW)
+		binary.BigEndian.PutUint16(out[28:30], c.ScreenH)
+		// out[30:34] shapeLen = 0
+		return out
+	}
 	shapeOK := c.Shape != nil && c.ShapeW > 0 && c.ShapeH > 0 &&
-		len(c.Shape) == c.ShapeW*c.ShapeH*4 && len(c.Shape) <= desktopCursorMaxShapeBytes &&
-		c.ShapeW <= 255 && c.ShapeH <= 255
+		c.ShapeW <= 255 && c.ShapeH <= 255 &&
+		len(c.Shape) == c.ShapeW*c.ShapeH*4 && len(c.Shape) <= desktopCursorMaxShapeBytes
 	if !shapeOK {
 		// 形状不可用：退回 v1，别因为形状异常把坐标也丢了。
 		return EncodeDesktopCursorFrame(c)
@@ -246,9 +276,11 @@ func decodeDesktopCursorV2(pkt []byte) (DesktopCursor, error) {
 		ScreenH:    binary.BigEndian.Uint16(pkt[28:30]),
 		Visible:    flags&cursorFlagVisible != 0,
 		ShapeColor: flags&cursorFlagHasColor != 0,
+		KeepShape:  flags&cursorFlagKeepShape != 0,
 	}
 	if flags&cursorFlagHasShape == 0 {
-		return c, nil // 声明了 v2 但没带形状：只有坐标，合法
+		c.ShapeColor = false
+		return c, nil // 声明了 v2 但没带形状（或 KeepShape 复用）：只有坐标，合法
 	}
 	shapeW := int(pkt[6])
 	shapeH := int(pkt[7])
@@ -257,6 +289,7 @@ func decodeDesktopCursorV2(pkt []byte) (DesktopCursor, error) {
 	if shapeW <= 0 || shapeH <= 0 || shapeLen <= 0 ||
 		shapeLen > desktopCursorMaxShapeBytes || shapeLen != shapeW*shapeH*4 ||
 		desktopCursorV2HeaderSize+shapeLen > len(pkt) {
+		c.ShapeColor = false
 		return c, nil
 	}
 	c.ShapeW, c.ShapeH = shapeW, shapeH

@@ -27,19 +27,36 @@ var (
 	pGetWindowRect        = user32.NewProc("GetWindowRect")
 	pGetForegroundWindow  = user32.NewProc("GetForegroundWindow")
 	pGetWindowLongW       = user32.NewProc("GetWindowLongW")
-	pShowWindow           = user32.NewProc("ShowWindow")
+	// 用 ShowWindowAsync 而非 ShowWindow：后者对跨进程窗口走同步 SendMessage，目标进程卡死
+	// 时会永久阻塞全局唯一的 winInputLane 线程，导致全部键鼠输入与窗口操作死锁。
+	pShowWindowAsync      = user32.NewProc("ShowWindowAsync")
 	pSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
 	pAttachThreadInput    = user32.NewProc("AttachThreadInput")
 	pGetWindowThreadPID   = user32.NewProc("GetWindowThreadProcessId")
 	pIsWindow             = user32.NewProc("IsWindow")
+
+	dwmapi                 = windows.NewLazySystemDLL("dwmapi.dll")
+	pDwmGetWindowAttribute = dwmapi.NewProc("DwmGetWindowAttribute")
 )
 
 const (
 	gwlExstyle          = uint32(0xFFFFFFEC) // -20 as unsigned 32-bit (GWL_EXSTYLE)
 	wsExToolwindow      = 0x00000080
+	dwmwaCloaked        = 14 // DWMWA_CLOAKED：Win8+ 标记挂起 UWP/虚拟桌面不可见幽灵窗口
 	swRestore           = 9
 	winMaxTitleCharsLen = 512
 )
+
+// isWindowCloaked 检查窗口是否被 DWM 隐藏（如 Win10/11 后台挂起 UWP 应用：设置/商店/TextInputHost）。
+// Win7 等旧系统无此属性或调用失败时返回 false，不影响正常枚举。
+func isWindowCloaked(hwnd uintptr) bool {
+	if pDwmGetWindowAttribute.Find() != nil {
+		return false
+	}
+	var cloaked uint32
+	hr, _, _ := pDwmGetWindowAttribute.Call(hwnd, uintptr(dwmwaCloaked), uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
+	return hr == 0 && cloaked != 0
+}
 
 // windowCollector 与 monitorCollector 同理：syscall.NewCallback 永不释放，枚举回调只能
 // 创建一次。EnumWindows 不能重入，用 windowEnumMu 串行化并发枚举。
@@ -53,6 +70,9 @@ var (
 			return 1
 		}
 		if ex, _, _ := pGetWindowLongW.Call(hwnd, uintptr(gwlExstyle)); uint32(ex)&wsExToolwindow != 0 {
+			return 1
+		}
+		if isWindowCloaked(hwnd) {
 			return 1
 		}
 		title := windowTitle(hwnd)
@@ -104,6 +124,10 @@ func windowTitle(hwnd uintptr) string {
 func winListWindows() ([]WindowInfo, error) {
 	windowEnumMu <- struct{}{}
 	defer func() { <-windowEnumMu }()
+	defer func() {
+		clear(windowCollector)
+		windowCollector = windowCollector[:0]
+	}()
 	windowCollector = windowCollector[:0]
 	fg, _, _ := pGetForegroundWindow.Call()
 	windowForeground = fg
@@ -112,7 +136,6 @@ func winListWindows() ([]WindowInfo, error) {
 	}
 	out := make([]WindowInfo, len(windowCollector))
 	copy(out, windowCollector)
-	windowCollector = windowCollector[:0]
 	return out, nil
 }
 
@@ -139,7 +162,7 @@ func winFocusWindow(id string) error {
 	// 对最大化的窗口（浏览器、编辑器等日常窗口）无条件调用会把它们缩回浮动窗口，
 	// 等于每次聚焦都改坏用户的窗口布局。普通/最大化窗口直接 SetForegroundWindow 即可。
 	if r, _, _ := pIsIconic.Call(hwnd); r != 0 {
-		pShowWindow.Call(hwnd, uintptr(swRestore))
+		pShowWindowAsync.Call(hwnd, uintptr(swRestore))
 	}
 	if r, _, _ := pSetForegroundWindow.Call(hwnd); r != 0 {
 		return nil
