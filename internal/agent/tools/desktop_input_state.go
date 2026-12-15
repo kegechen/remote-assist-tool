@@ -71,7 +71,7 @@ func isModifierKey(key string) bool {
 		"shift", "shiftleft", "shiftright",
 		"alt", "altleft", "altright", "option", "optionright",
 		"meta", "metaleft", "metaright", "command", "commandright",
-		"os", "super", "altgraph":
+		"winleft", "winright", "os", "super", "superleft", "superright", "altgraph":
 		return true
 	}
 	return false
@@ -93,13 +93,18 @@ func isModifierKey(key string) bool {
 // 写法不同（如 "Return" vs "return"），会各自记一项，但释放时平台按键名解析，
 // 多抬一次无副作用，最坏也只是账上留一项待下次收尾重抬。
 var keyAlias = map[string]string{
-	// Ctrl：左 Ctrl 是标准做法（macOS 上右 Ctrl 要额外映射到 RightCtrl 键码）。
-	"ctrl": "Control", "controlleft": "Control", "controlright": "Control", "ctrlright": "Control",
-	"shiftleft": "Shift", "shiftright": "Shift",
-	"altleft": "Alt", "altright": "Alt", "option": "Alt", "optionright": "Alt",
-	"metaleft": "Meta", "metaright": "Meta", "command": "Meta", "commandright": "Meta",
-	"os": "Meta", "super": "Meta",
-	"esc": "Escape", "spacebar": " ",
+	// 修饰键区分左右侧：四端底层键码对左右修饰键均独立（Windows VK_RCONTROL/VK_RSHIFT/VK_RMENU/
+	// VK_RWIN、X11 *_R、Wayland KEY_RIGHT*、macOS kVK_Right*），折叠成左侧名会导致断线释放
+	// 抬错物理键码、右修饰键永久卡死。四个右侧规范名（ControlRight/ShiftRight/AltRight/MetaRight）
+	// 在 Windows/X11/Wayland/macOS 四端均原生可解析。
+	"ctrl": "Control", "controlleft": "Control",
+	"ctrlright": "ControlRight",
+	"shiftleft": "Shift",
+	"altleft": "Alt", "option": "Alt",
+	"optionright": "AltRight",
+	"metaleft": "Meta", "command": "Meta", "winleft": "Meta", "os": "Meta", "super": "Meta", "superleft": "Meta",
+	"commandright": "MetaRight", "winright": "MetaRight", "superright": "MetaRight",
+	"esc": "Escape", "spacebar": " ", "space": " ",
 }
 
 func canonKey(key string) string {
@@ -115,17 +120,25 @@ func canonKey(key string) string {
 	return key
 }
 
-// canonicalModifier 把小写修饰键名映射回各平台键表认得的规范写法。
+// canonicalModifier 把小写修饰键名映射回各平台键表认得的规范写法（保留左右侧区分）。
 func canonicalModifier(lower string) string {
 	switch lower {
-	case "control", "controlleft", "controlright", "ctrl", "ctrlright":
+	case "control", "controlleft", "ctrl":
 		return "Control"
-	case "shift", "shiftleft", "shiftright":
+	case "controlright", "ctrlright":
+		return "ControlRight"
+	case "shift", "shiftleft":
 		return "Shift"
-	case "alt", "altleft", "altright", "option", "optionright":
+	case "shiftright":
+		return "ShiftRight"
+	case "alt", "altleft", "option":
 		return "Alt"
-	case "meta", "metaleft", "metaright", "command", "commandright", "os", "super":
+	case "altright", "optionright":
+		return "AltRight"
+	case "meta", "metaleft", "command", "winleft", "os", "super", "superleft":
 		return "Meta"
+	case "metaright", "commandright", "winright", "superright":
+		return "MetaRight"
 	case "altgraph":
 		// 各平台键表都不认 "AltGraph"（Windows namedKeys、macOS macKeyCodes、X11
 		// x11NamedKeys 均无此名），按下后收尾永远抬不起来。归一到 Alt，正常抬键。
@@ -173,28 +186,60 @@ func noteButtonUp(button string) {
 	delete(inputState.buttons, button)
 }
 
+// noteMouseMove 拖拽期间刷新已按下鼠标键的最新坐标：避免 macOS/Wayland 在断线释放时把
+// 鼠标拉回拖拽起点坐标，保持与 Windows/X11（原地抬起）语义一致。
+func noteMouseMove(x, y int) {
+	inputState.mu.Lock()
+	if len(inputState.buttons) > 0 {
+		for k, b := range inputState.buttons {
+			b.x, b.y = x, y
+			inputState.buttons[k] = b
+		}
+	}
+	inputState.mu.Unlock()
+}
+
 // ReleaseAllInputs 抬起所有仍被按住的键与鼠标键，返回释放的数量。
 //
 // 尽力而为：单个释放失败不中断后续（一个抬不起来不该连累其他的）。
 // 调用时机：协助会话结束、进程收到退出信号、应用新版本退出前。
 //
 // 先看账本再抢锁：会话收尾每一轮都会调到这里，而多数轮次账本为空（没人把键按着）。
-// 空账本时无项可抬，直接返回即可，不必去抢注入锁——否则恰有注入卡在平台调用上时，
-// 每轮收尾都要白等满 5 秒才继续重连。有项时才走下面的加锁释放。
+// 空账本时无项可抬，顺手清空平台层纯内存态（如 macOS 修饰位）后直接返回，不必去抢注入锁。
 func ReleaseAllInputs() int {
+	return ReleaseAllInputsWithTimeout(5 * time.Second)
+}
+
+// ReleaseAllInputsWithTimeout 与 ReleaseAllInputs 相同，但允许调用方指定等待注入锁的上限
+// （例如进程退出路径在 Windows CTRL_CLOSE_EVENT 5s 宽限内应使用更短预算，避免被强杀）。
+func ReleaseAllInputsWithTimeout(timeout time.Duration) int {
 	if HeldInputCount() == 0 {
+		clearPlatformInputState()
 		return 0
 	}
-	// 与正常注入同一把锁：避免在别人正注入到一半时插进去释放。
-	// 等锁用 lockInputTimeout 的 5 秒：注入锁只被单批注入短暂握着（一批最多 200 个事件，
-	// 注入本身是异步投递），正常几百毫秒内就能拿到；真拿不到（注入卡死）也不该让收尾
-	// 无限拖住主循环——那会把"按键没抬起"换成"会话卡住不重连"。
-	if err := lockInputTimeout(); err != nil {
+	if err := lockInputFor(timeout); err != nil {
 		// 拿不到锁说明有注入卡着，它自己的收尾会抬起本批记下的键；
 		// 账本里更早的批次由下一次收尾处理。
 		return 0
 	}
 	defer unlockInput()
+	return releaseTrackedInputs()
+}
+
+// ReleaseInputsIfIdle 供保留期看门狗使用：持注入锁后再次复核 LastInputActivity，
+// 消除锁外判空闲到拿锁之间刚有新注入落下的 TOCTOU 误抬。
+func ReleaseInputsIfIdle(idle time.Duration) int {
+	if HeldInputCount() == 0 {
+		return 0
+	}
+	if err := lockInputFor(5 * time.Second); err != nil {
+		return 0
+	}
+	defer unlockInput()
+	last := LastInputActivity()
+	if !last.IsZero() && time.Since(last) < idle {
+		return 0
+	}
 	return releaseTrackedInputs()
 }
 
@@ -220,13 +265,13 @@ func releaseTrackedInputs() int {
 	}
 	inputState.mu.Unlock()
 
-	// 平台层状态（macOS 的修饰键位掩码等）也要清：它不清会让下一个会话接着带 flags。
-	defer clearPlatformInputState()
 	if len(btns)+len(keys)+len(mods) == 0 {
+		clearPlatformInputState()
 		return 0
 	}
 	ops := lazyDesktopOps()
 	if ops == nil {
+		clearPlatformInputState()
 		return 0
 	}
 	n := 0
@@ -265,7 +310,7 @@ func releaseTrackedInputs() int {
 		}
 	}
 	if len(failedBtns)+len(failedKeys)+len(failedMods) > 0 {
-		// 抬起失败的项写回账本（合并，不覆盖期间新按下的）。
+		// 抬起失败的项写回账本（合并，不覆盖期间新按下的）。有失败项待重试时不提前清平台态。
 		inputState.mu.Lock()
 		for _, b := range failedBtns {
 			if _, exists := inputState.buttons[b.button]; !exists {
@@ -283,16 +328,19 @@ func releaseTrackedInputs() int {
 			}
 		}
 		inputState.mu.Unlock()
+	} else {
+		// 全部抬起成功，再把平台层（如 macOS 修饰键掩码）归零。
+		clearPlatformInputState()
 	}
 	return n
 }
 
-// lockInputTimeout 与 lockInput 相同，但不等 ctx，只等一个超时：
-// 会话收尾 / 进程退出路径上都没有 ctx，也不能无限等。
-//
-// 5 秒够正常注入跑完一到两批；再长就说明注入卡住了，此时放弃比让退出流程僵住好。
-func lockInputTimeout() error {
-	t := time.NewTimer(5 * time.Second)
+// lockInputFor 在指定超时内获取 inputSem；timeout <= 0 时默认 5 秒。
+func lockInputFor(timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	t := time.NewTimer(timeout)
 	defer t.Stop()
 	select {
 	case inputSem <- struct{}{}:
@@ -300,6 +348,11 @@ func lockInputTimeout() error {
 	case <-t.C:
 		return errInputBusy
 	}
+}
+
+// lockInputTimeout 与 lockInputFor(5s) 等价。
+func lockInputTimeout() error {
+	return lockInputFor(5 * time.Second)
 }
 
 type inputBusyError struct{}

@@ -387,20 +387,25 @@ func macMouse(kind string, x, y int, button string, delta int) error {
 	if ev == 0 {
 		return fmt.Errorf("创建鼠标事件失败")
 	}
+	nextPressed := in.pressed
 	switch kind {
 	case "down":
 		in.count = macNextClickCount(in.last, time.Now(), x, y, button)
 		in.last = macClickRecord{t: time.Now(), x: x, y: y, button: button, count: in.count}
 		a.CGEventSetIntegerValueField(ev, macFieldMouseClickState, int64(in.count))
-		in.pressed = button
+		nextPressed = button
 	case "up":
 		if in.count < 1 {
 			in.count = 1
 		}
 		a.CGEventSetIntegerValueField(ev, macFieldMouseClickState, int64(in.count))
-		in.pressed = ""
+		nextPressed = ""
 	}
-	return a.post(ev, in.mods)
+	if err := a.post(ev, in.mods); err != nil {
+		return err
+	}
+	in.pressed = nextPressed
+	return nil
 }
 
 func macKey(key string, up bool) error {
@@ -425,18 +430,23 @@ func macKey(key string, up bool) error {
 	in := &macIn
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	nextMods := in.mods
 	flags := in.mods
 	if f := macModifierFlag(code); f != 0 {
 		if up {
-			in.mods &^= f
+			nextMods &^= f
 		} else {
-			in.mods |= f
+			nextMods |= f
 		}
-		flags = in.mods
+		flags = nextMods
 	} else if needShift {
 		flags |= macFlagShift
 	}
-	return a.post(a.CGEventCreateKeyboardEvent(0, code, !up), flags)
+	if err := a.post(a.CGEventCreateKeyboardEvent(0, code, !up), flags); err != nil {
+		return err
+	}
+	in.mods = nextMods
+	return nil
 }
 
 func macText(s string) error {
@@ -496,14 +506,24 @@ func platformDesktopOps() *DesktopOps {
 		Key:         macKey,
 		Text:        macText,
 		Lock: func() error {
-			// macOS 没有“锁屏”API；Ctrl+Cmd+Q 就是系统默认锁屏快捷键，逐键注入即可。
+			// macOS 没有“锁屏”API；Ctrl+Cmd+Q 就是系统默认锁屏快捷键，逐键注入；
+			// 中途失败时反向抬起已按下的键，避免修饰键残留。
 			seq := []struct {
 				key string
 				up  bool
 			}{{"Control", false}, {"Meta", false}, {"q", false}, {"q", true}, {"Meta", true}, {"Control", true}}
+			var held []string
 			for _, s := range seq {
 				if err := macKey(s.key, s.up); err != nil {
+					for i := len(held) - 1; i >= 0; i-- {
+						_ = macKey(held[i], true)
+					}
 					return err
+				}
+				if !s.up {
+					held = append(held, s.key)
+				} else if len(held) > 0 && held[len(held)-1] == s.key {
+					held = held[:len(held)-1]
 				}
 			}
 			return nil

@@ -478,15 +478,17 @@ type heldButton struct {
 func (h *heldInputs) note(rect image.Rectangle, ev InputEvent) {
 	switch ev.Type {
 	case "key_down":
-		for _, k := range h.keys {
-			if k == ev.Key {
+		k := canonKey(ev.Key)
+		for _, cur := range h.keys {
+			if cur == k {
 				return
 			}
 		}
-		h.keys = append(h.keys, ev.Key)
+		h.keys = append(h.keys, k)
 	case "key_up":
-		for i, k := range h.keys {
-			if k == ev.Key {
+		k := canonKey(ev.Key)
+		for i, cur := range h.keys {
+			if cur == k {
 				h.keys = append(h.keys[:i], h.keys[i+1:]...)
 				return
 			}
@@ -494,7 +496,20 @@ func (h *heldInputs) note(rect image.Rectangle, ev InputEvent) {
 	case "down":
 		b, _ := normButton(ev.Button)
 		x, y := toPixel(rect, ev.X, ev.Y)
+		for i, hb := range h.buttons {
+			if hb.button == b {
+				h.buttons[i] = heldButton{b, x, y}
+				return
+			}
+		}
 		h.buttons = append(h.buttons, heldButton{b, x, y})
+	case "move":
+		if len(h.buttons) > 0 {
+			x, y := toPixel(rect, ev.X, ev.Y)
+			for i := range h.buttons {
+				h.buttons[i].x, h.buttons[i].y = x, y
+			}
+		}
 	case "up":
 		b, _ := normButton(ev.Button)
 		for i, hb := range h.buttons {
@@ -619,7 +634,11 @@ func (t *InputTool) apply(o *DesktopOps, rect image.Rectangle, ev InputEvent) er
 	case "key_up":
 		return injectKey(o, ev.Key, true)
 	case "text":
-		return o.Text(ev.Text)
+		if err := o.Text(ev.Text); err != nil {
+			return err
+		}
+		markInputActivity()
+		return nil
 	case "sas":
 		if o.SAS == nil {
 			return ErrSASUnsupported
@@ -645,6 +664,8 @@ func injectMouse(o *DesktopOps, kind string, x, y int, button string, delta int)
 	}
 	markInputActivity()
 	switch kind {
+	case "move":
+		noteMouseMove(x, y)
 	case "down":
 		b, err := normButton(button)
 		if err != nil {

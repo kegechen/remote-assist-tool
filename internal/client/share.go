@@ -208,6 +208,7 @@ func (s *ShareMode) startP2PRound() (epoch uint64, done chan struct{}, kept, hel
 	s.p2pMu.Lock()
 	helpKept = s.p2pRelayKeptHelp
 	s.p2pRelayKeptHelp = false
+	wasAwaiting := s.p2pAwaitingResume
 	if s.p2pAwaitingResume && s.p2pResumableLocked() {
 		if helpKept {
 			s.p2pAwaitingResume = false
@@ -217,6 +218,10 @@ func (s *ShareMode) startP2PRound() (epoch uint64, done chan struct{}, kept, hel
 		return epoch, done, true, helpKept
 	}
 	s.p2pMu.Unlock()
+	if wasAwaiting {
+		// 上一轮保留的隧道在进入本轮前已断，开启新轮前把可能残留在保留期内的按下键抬起。
+		tools.ReleaseAllInputs()
+	}
 	epoch, done = s.beginP2PSession()
 	return epoch, done, false, helpKept
 }
@@ -290,7 +295,11 @@ func (s *ShareMode) holdP2PForResume(err error) bool {
 
 // resumeInputWatchdogIdle 是保留期看门狗的空闲阈值：这段时间内没有任何注入到达，
 // 就认定协助端已不再操作（多半是崩溃或直接断网），把仍按住的键抬起来。
-const resumeInputWatchdogIdle = 30 * time.Second
+// 设为 var 便于单测缩短阈值验证真实超时抬键。
+var (
+	resumeInputWatchdogIdle = 30 * time.Second
+	resumeInputWatchdogTick = 2 * time.Second
+)
 
 // startResumeInputWatchdog 在 P2P 隧道被保留、等协助端重新加入时启动一个看门狗。
 //
@@ -308,14 +317,16 @@ const resumeInputWatchdogIdle = 30 * time.Second
 func (s *ShareMode) startResumeInputWatchdog() {
 	s.p2pMu.Lock()
 	epoch := s.p2pEpoch
-	if s.p2pInputWatchdogLive {
+	if !s.p2pAwaitingResume || s.p2pInputWatchdogLive {
 		s.p2pMu.Unlock()
 		return
 	}
 	s.p2pInputWatchdogLive = true
 	s.p2pMu.Unlock()
+	tick := resumeInputWatchdogTick
+	idle := resumeInputWatchdogIdle
 	go func() {
-		t := time.NewTicker(2 * time.Second)
+		t := time.NewTicker(tick)
 		defer t.Stop()
 		// 无论从哪条路径退出，都要把自己从"在跑"状态里摘掉，否则下一次保留永远起不来。
 		// 只有仍属于自己那一轮时才清，避免把后来者设的标志清掉。
@@ -330,9 +341,10 @@ func (s *ShareMode) startResumeInputWatchdog() {
 				continue
 			}
 			last := tools.LastInputActivity()
-			if last.IsZero() || time.Since(last) >= resumeInputWatchdogIdle {
-				if n := tools.ReleaseAllInputs(); n > 0 {
-					log.Printf("P2P resume wait: no input for %v, released %d held key(s)", resumeInputWatchdogIdle, n)
+			if last.IsZero() || time.Since(last) >= idle {
+				// ReleaseInputsIfIdle 持 inputSem 后再复核一次空闲时间，消除 TOCTOU 误抬刚按下的键。
+				if n := tools.ReleaseInputsIfIdle(idle); n > 0 {
+					log.Printf("P2P resume wait: no input for %v, released %d held key(s)", idle, n)
 				}
 			}
 		}
@@ -497,20 +509,28 @@ func (s *ShareMode) deliverPeerAddrReady(ready *proto.PeerAddrReady) {
 // 下就失败了，要和其他失败一样断开重来，不能留在中转上接着等。
 func (s *ShareMode) clearP2PAttempt(epoch uint64, closeRelay bool) bool {
 	s.p2pMu.Lock()
-	defer s.p2pMu.Unlock()
 	if s.p2pEpoch != epoch {
+		s.p2pMu.Unlock()
 		return false
 	}
+	wasAwaiting := s.p2pAwaitingResume
 	s.p2pMgr = nil
 	s.p2pTunnel = nil
 	s.p2pPending = nil
 	s.p2pToolConn = nil
 	s.p2pAwaitingResume = false
+	closed := false
 	if closeRelay {
 		s.client.Close()
-		return true
+		closed = true
 	}
-	return false
+	s.p2pMu.Unlock()
+	if wasAwaiting {
+		// 保留期内 P2P 隧道自身断开：p2pAwaitingResume 清零后看门狗会直接退出，
+		// 必须在此（锁外）把保留期内经 P2P 按住的键鼠立即抬起。
+		tools.ReleaseAllInputs()
+	}
+	return closed
 }
 
 func (s *ShareMode) makeP2PManager(mode p2p.P2PMode) shareP2PManager {
@@ -949,7 +969,8 @@ func (s *ShareMode) register() error {
 	redactCode(resp.Code) // 先登记，下面的协助信息块、换码提示写进日志文件时才换得掉（spec 6.8）
 	if prevCode != "" && prevCode != resp.Code {
 		// 码换了，旧协助端已经无法用原码重新加入；跨重连保留下来的 P2P 隧道也到此为止，
-		// 不能让它凭旧码的会话继续持有工具权限。
+		// 不能让它凭旧码的会话继续持有工具权限，并把旧协助端可能按住的键鼠抬起。
+		tools.ReleaseAllInputs()
 		s.endP2PSession()
 	}
 	// 只认自己请求过的保留：没声明 KeepHelp 时 relay 也不该回这个字段。
@@ -1181,7 +1202,7 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 	//  2) 再决定 P2P 去留。交给 holdP2PForResume：它内部先做只读判据、再持锁复核一次，
 	//     返回 true 才算真正保留成功。不能拿只读判据单独当结论——判据与加锁之间隧道可能断。
 	defer func() {
-		if busyMarked {
+		if busyMarked || kept {
 			tools.ReleaseAllInputs()
 		}
 		// 以 holdP2PForResume 的返回值为准：它在加锁后会再复核一次，若判据与加锁之间隧道
@@ -1211,6 +1232,7 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 	ready, err := s.waitSessionReady(func() {
 		beginBusy()
 		if kept {
+			tools.ReleaseAllInputs()
 			epoch, sessionDone = s.beginP2PSession()
 			kept = false
 		}
@@ -1227,7 +1249,8 @@ func (s *ShareMode) waitAndHandleTunnel() (err error) {
 		return s.handleTunnel()
 	}
 	if kept {
-		// 没有证明、证明不对或隧道已断：按新协助端处理，旧隧道必须拆掉。
+		// 没有证明、证明不对或隧道已断：按新协助端处理，旧隧道必须拆掉并抬起旧端按住的键。
+		tools.ReleaseAllInputs()
 		epoch, sessionDone = s.beginP2PSession()
 	}
 	s.setP2PHelpTag(epoch, ready.HelpTag)
@@ -1787,6 +1810,9 @@ func (s *ShareMode) handleTunnel() error {
 				s.println("协助端已重新接入中转（续会话校验通过），继续使用 P2P 直连")
 				continue
 			}
+			// 5 秒去抖窗口内原地换协助端，不经 waitAndHandleTunnel 收尾 defer：
+			// 必须在此立即抬起上一位协助端可能按住的键鼠。
+			tools.ReleaseAllInputs()
 			closeSSH()
 			s.println("新的协助端已连接，正在重建 P2P 协商...")
 			if ready.PeerVersion != "" {
@@ -1935,10 +1961,11 @@ func buildHelloAck(hello proto.Hello, code, minProto string) (proto.HelloAck, pr
 	// 密钥派生必须吃协商结果：降级到 v1 时两端都要用 "rat-tool-v1" 做 HKDF info，
 	// 否则握手放行了、密钥却对不上，表现为此后每条请求都 decrypt_failed。
 	sess := proto.Session{
-		Key:         proto.DeriveSessionKey(code, ack.NonceB64, hello.NonceB64, version),
-		Version:     version,
-		StreamLanes: proto.HasCapability(hello.Capabilities, proto.CapStreamLanes),
-		DeskCursor:  proto.HasCapability(hello.Capabilities, proto.CapDeskCursor),
+		Key:             proto.DeriveSessionKey(code, ack.NonceB64, hello.NonceB64, version),
+		Version:         version,
+		StreamLanes:     proto.HasCapability(hello.Capabilities, proto.CapStreamLanes),
+		DeskCursor:      proto.HasCapability(hello.Capabilities, proto.CapDeskCursor),
+		DeskCursorCache: proto.HasCapability(hello.Capabilities, proto.CapDeskCursorCache),
 	}
 	return ack, sess, nil
 }

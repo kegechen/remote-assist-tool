@@ -60,8 +60,11 @@ func TestAliasTargetsResolvableEverywhere(t *testing.T) {
 
 	for _, alias := range names {
 		target := keyAlias[alias]
-		if next, ok := keyAlias[target]; ok {
+		if next, ok := keyAlias[strings.ToLower(target)]; ok {
 			t.Errorf("别名 %q → %q 又被映射到 %q，归一必须一步到位", alias, target, next)
+		}
+		if got := canonKey(target); got != target {
+			t.Errorf("归一目标 %q 不幂等：canonKey(%q)=%q", target, target, got)
 		}
 		for platform, set := range platformKeySets {
 			// 只需保证归一目标可注入。别名本身在别的平台上能否注入由前端决定（见下）：
@@ -70,14 +73,23 @@ func TestAliasTargetsResolvableEverywhere(t *testing.T) {
 				t.Errorf("%s 无法注入归一目标 %q（别名 %q 的），该平台上的键将永远抬不起来", platform, target, alias)
 			}
 		}
+		if _, _, ok := macKeyCode(target); !ok {
+			t.Errorf("macOS macKeyCode 无法解析归一目标 %q（别名 %q 的）", target, alias)
+		}
+		if _, ok := evdevKeycodeForKey(target); !ok {
+			t.Errorf("Linux Wayland evdevKeycodeForKey 无法解析归一目标 %q（别名 %q 的）", target, alias)
+		}
 	}
 }
 
 // 每个被当作修饰键处理的写法，归一后必须仍是修饰键，且在各平台可注入。
 func TestModifierKeysResolvableAndStable(t *testing.T) {
 	for _, k := range []string{
-		"Control", "ControlLeft", "ControlRight", "Shift", "ShiftLeft", "ShiftRight",
-		"Alt", "AltLeft", "AltRight", "Meta", "MetaLeft", "MetaRight",
+		"Control", "ControlLeft", "ControlRight", "Ctrl", "CtrlRight",
+		"Shift", "ShiftLeft", "ShiftRight",
+		"Alt", "AltLeft", "AltRight", "Option", "OptionRight", "AltGraph",
+		"Meta", "MetaLeft", "MetaRight", "Command", "CommandRight",
+		"WinLeft", "WinRight", "OS", "Super", "SuperLeft", "SuperRight",
 	} {
 		if !isModifierKey(k) {
 			t.Errorf("%q 应被识别为修饰键", k)
@@ -90,6 +102,12 @@ func TestModifierKeysResolvableAndStable(t *testing.T) {
 			if !inSet(set, c) {
 				t.Errorf("%s 无法注入归一后的修饰键 %q（来自 %q）", platform, c, k)
 			}
+		}
+		if _, _, ok := macKeyCode(c); !ok {
+			t.Errorf("macOS macKeyCode 无法解析归一后的修饰键 %q（来自 %q）", c, k)
+		}
+		if _, ok := evdevKeycodeForKey(c); !ok {
+			t.Errorf("Linux Wayland evdevKeycodeForKey 无法解析归一后的修饰键 %q（来自 %q）", c, k)
 		}
 	}
 }
@@ -113,10 +131,14 @@ func TestCanonKeyCaseInsensitive(t *testing.T) {
 			t.Errorf("小写修饰键 %q 必须被识别为修饰键", p.up)
 		}
 	}
-	// 全小写写法也要落到各平台都认的规范名。
+	// 全小写写法也要落到各平台都认的规范名，且左右侧修饰键保持独立不折叠。
 	for in, want := range map[string]string{
-		"control": "Control", "ctrl": "Control", "shift": "Shift",
-		"alt": "Alt", "meta": "Meta", "super": "Meta", "controlleft": "Control",
+		"control": "Control", "ctrl": "Control", "controlleft": "Control",
+		"controlright": "ControlRight", "ctrlright": "ControlRight",
+		"shift": "Shift", "shiftright": "ShiftRight",
+		"alt": "Alt", "altright": "AltRight", "optionright": "AltRight",
+		"meta": "Meta", "super": "Meta", "winleft": "Meta", "superleft": "Meta",
+		"metaright": "MetaRight", "commandright": "MetaRight", "winright": "MetaRight", "superright": "MetaRight",
 	} {
 		if got := canonKey(in); got != want {
 			t.Errorf("canonKey(%q)=%q, want %q", in, got, want)

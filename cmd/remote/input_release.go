@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"time"
 
 	"github.com/remote-assist/tool/internal/agent/tools"
 )
@@ -19,7 +20,8 @@ import (
 // 能拦住的是 Ctrl+C / SIGTERM / 关控制台窗口：把它们变成"先抬键，再照原样退出"。
 // 拦不住的（强杀）只能靠下次会话开始前清空残留状态，见 internal/agent/tools/desktop_input_state.go。
 func releaseInputsOnExit() {
-	if n := tools.ReleaseAllInputs(); n > 0 {
+	// 退出路径（含 Windows CTRL_CLOSE_EVENT 约 5 秒宽限）使用短超时，避免注入卡死时把退出流程拖死。
+	if n := tools.ReleaseAllInputsWithTimeout(1500 * time.Millisecond); n > 0 {
 		log.Printf("退出前抬起了 %d 个仍按住的键/鼠标键", n)
 	}
 }
