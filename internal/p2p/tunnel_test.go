@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"bytes"
+	"crypto/rand"
 	"net"
 	"testing"
 	"time"
@@ -255,5 +256,68 @@ func TestTunnelIgnoresCloseFromStranger(t *testing.T) {
 	n, err := t2.Read(buf)
 	if err != nil || !bytes.Equal(buf[:n], msg) {
 		t.Fatalf("隧道应仍可用: n=%d err=%v", n, err)
+	}
+}
+
+// TestTunnelAdaptiveCompression 验证高熵加密数据自动跳过 DEFLATE、小包不消耗跳过窗口、
+// 切回低熵可压缩数据后复探自动恢复压缩，且所有数据包保持 100% 线格式兼容。
+func TestTunnelAdaptiveCompression(t *testing.T) {
+	var tun UDPTunnel
+
+	// 1. 连续发送 4 个高熵大包，应触发 64 包跳过窗口。
+	highEntropy := make([]byte, 1024)
+	if _, err := rand.Read(highEntropy); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < incompressibleStreakLimit; i++ {
+		pkt := tun.buildDataPacket(uint32(i), highEntropy)
+		if pkt[5] != rawFlag {
+			t.Fatalf("高熵包 %d 应走 rawFlag，实际 %d", i, pkt[5])
+		}
+		got, err := decompressData(pkt[5:])
+		if err != nil || !bytes.Equal(got, highEntropy) {
+			t.Fatalf("高熵包 %d 解压不匹配: err=%v", i, err)
+		}
+	}
+	if tun.rawSkipRemain != incompressibleSkipPackets {
+		t.Fatalf("期望进入跳过窗口 %d，实际 %d", incompressibleSkipPackets, tun.rawSkipRemain)
+	}
+
+	// 2. 小包（< compressThreshold）直通且不消耗跳过窗口。
+	small := []byte("mouse-move-tiny")
+	pktSmall := tun.buildDataPacket(100, small)
+	if pktSmall[5] != rawFlag || tun.rawSkipRemain != incompressibleSkipPackets {
+		t.Fatalf("小包不应消耗 rawSkipRemain: remain=%d", tun.rawSkipRemain)
+	}
+
+	// 3. 跳过窗口内发低熵大包也应直通，直到跳过 64 个大包耗尽。
+	lowEntropy := bytes.Repeat([]byte("A"), 1024)
+	for i := 0; i < incompressibleSkipPackets; i++ {
+		pkt := tun.buildDataPacket(uint32(200+i), lowEntropy)
+		if pkt[5] != rawFlag {
+			t.Fatalf("跳过窗口内第 %d 包应直通 rawFlag，实际 %d", i, pkt[5])
+		}
+	}
+	if tun.rawSkipRemain != 0 {
+		t.Fatalf("64 包后 rawSkipRemain 应归零，实际 %d", tun.rawSkipRemain)
+	}
+
+	// 4. 窗口耗尽后下一包抽样复探：若是高熵应立刻只探 1 包重新进入 64 包跳过；若是低熵应立刻恢复压缩。
+	pktProbeHigh := tun.buildDataPacket(300, highEntropy)
+	if pktProbeHigh[5] != rawFlag || tun.rawSkipRemain != incompressibleSkipPackets {
+		t.Fatalf("高熵复探后应仅 1 包即重新进入 %d 跳过窗口，实际 remain=%d", incompressibleSkipPackets, tun.rawSkipRemain)
+	}
+	// 清空跳过计数模拟再过 64 包后遇到低熵流
+	tun.rawSkipRemain = 0
+	pktProbeLow := tun.buildDataPacket(301, lowEntropy)
+	if pktProbeLow[5] != compressFlag {
+		t.Fatalf("低熵复探应立即恢复 compressFlag，实际 %d", pktProbeLow[5])
+	}
+	if tun.incompressibleStreak != 0 || tun.rawSkipRemain != 0 {
+		t.Fatalf("恢复可压缩后应清零 streak/skip，实际 streak=%d skip=%d", tun.incompressibleStreak, tun.rawSkipRemain)
+	}
+	got, err := decompressData(pktProbeLow[5:])
+	if err != nil || !bytes.Equal(got, lowEntropy) {
+		t.Fatalf("低熵包解压不匹配: err=%v", err)
 	}
 }

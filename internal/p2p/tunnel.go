@@ -49,15 +49,17 @@ const (
 	readDeadline       = 30 * time.Second        // UDP read deadline (shorter than peerTimeout for responsive detection)
 
 	// 压缩相关
-	compressThreshold = 128  // 小于此大小不压缩
-	compressFlag      = 0x01 // payload 首字节标记：已压缩
-	rawFlag           = 0x00 // payload 首字节标记：未压缩
+	compressThreshold         = 128  // 小于此大小不压缩
+	compressFlag              = 0x01 // payload 首字节标记：已压缩
+	rawFlag                   = 0x00 // payload 首字节标记：未压缩
+	incompressibleStreakLimit = 4    // 连续 4 个大包压缩收益 <5% 后跳过后续 DEFLATE（AEAD 密文/视频帧热路径）
+	incompressibleSkipPackets = 64   // 每次跳过 64 个大包后再抽样复探 1 包
 )
 
 var (
 	flateWriterPool = sync.Pool{
 		New: func() interface{} {
-			w, _ := flate.NewWriter(nil, flate.DefaultCompression)
+			w, _ := flate.NewWriter(nil, flate.BestSpeed)
 			return w
 		},
 	}
@@ -67,40 +69,6 @@ var (
 		},
 	}
 )
-
-// compressData 压缩数据，小包或压缩膨胀时返回带 rawFlag 前缀的原始数据
-func compressData(data []byte) []byte {
-	if len(data) < compressThreshold {
-		out := make([]byte, 1+len(data))
-		out[0] = rawFlag
-		copy(out[1:], data)
-		return out
-	}
-
-	buf := bufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	buf.WriteByte(compressFlag)
-
-	w := flateWriterPool.Get().(*flate.Writer)
-	w.Reset(buf)
-	w.Write(data)
-	w.Close()
-	flateWriterPool.Put(w)
-
-	// 如果压缩后反而更大，返回原始数据
-	if buf.Len() >= 1+len(data) {
-		bufPool.Put(buf)
-		out := make([]byte, 1+len(data))
-		out[0] = rawFlag
-		copy(out[1:], data)
-		return out
-	}
-
-	out := make([]byte, buf.Len())
-	copy(out, buf.Bytes())
-	bufPool.Put(buf)
-	return out
-}
 
 // decompressData 根据首字节标记决定是否解压
 func decompressData(data []byte) ([]byte, error) {
@@ -141,9 +109,11 @@ type UDPTunnel struct {
 	relayHeader []byte
 
 	// Send state
-	sendMutex   sync.Mutex                // protects Write (chunking + seq assignment)
-	nextSendSeq uint32                    // next sequence number to assign
-	sendWin     map[uint32]*pendingPacket // unacked packets awaiting ACK
+	sendMutex            sync.Mutex                // protects Write (chunking + seq assignment + adaptive compression)
+	nextSendSeq          uint32                    // next sequence number to assign
+	incompressibleStreak int                       // 连续大包压缩收益 <5% 的次数（保持 >= limit 确保复探仅 1 包）
+	rawSkipRemain        int                       // 跳过 DEFLATE 直通的剩余大包数
+	sendWin              map[uint32]*pendingPacket // unacked packets awaiting ACK
 	sendWinMu   sync.Mutex                // protects sendWin / sendClosed
 	sendCond    *sync.Cond                // 基于 sendWinMu：ACK 腾出窗口空间时唤醒被流控阻塞的 Write
 	sendClosed  bool                      // Close 时置位 + Broadcast，令流控中的 Write 返回 EOF
@@ -267,6 +237,63 @@ func (t *UDPTunnel) Read(b []byte) (int, error) {
 	}
 }
 
+// buildDataPacket 构造完整 DATA 包 [type(1)][seq(4)][flag(1)][payload]，由 sendMutex 保护。
+// 对高熵密文/视频帧自动跳过无意义的 DEFLATE 压缩并零拷贝直通，100% 兼容既有线格式。
+func (t *UDPTunnel) buildDataPacket(seq uint32, src []byte) []byte {
+	makeRaw := func() []byte {
+		pkt := make([]byte, 6+len(src))
+		pkt[0] = pktTypeData
+		binary.BigEndian.PutUint32(pkt[1:5], seq)
+		pkt[5] = rawFlag
+		copy(pkt[6:], src)
+		return pkt
+	}
+	// 小包不参与自适应计数，避免高频小输入包快速耗尽跳过窗口。
+	if len(src) < compressThreshold {
+		return makeRaw()
+	}
+	if t.rawSkipRemain > 0 {
+		t.rawSkipRemain--
+		return makeRaw()
+	}
+
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	w := flateWriterPool.Get().(*flate.Writer)
+	w.Reset(buf)
+	_, wErr := w.Write(src)
+	cErr := w.Close()
+	flateWriterPool.Put(w)
+
+	if wErr != nil || cErr != nil {
+		bufPool.Put(buf)
+		return makeRaw()
+	}
+	compLen := buf.Len()
+	// 收益阈值（95%）与发送阈值（<100%）分离：触发跳过后不清零 streak，保证满 64 包后仅复探 1 包。
+	if compLen*100 >= len(src)*95 {
+		if t.incompressibleStreak < incompressibleStreakLimit {
+			t.incompressibleStreak++
+		}
+		if t.incompressibleStreak >= incompressibleStreakLimit {
+			t.rawSkipRemain = incompressibleSkipPackets
+		}
+	} else {
+		t.incompressibleStreak = 0
+	}
+	if compLen >= len(src) {
+		bufPool.Put(buf)
+		return makeRaw()
+	}
+	pkt := make([]byte, 6+compLen)
+	pkt[0] = pktTypeData
+	binary.BigEndian.PutUint32(pkt[1:5], seq)
+	pkt[5] = compressFlag
+	copy(pkt[6:], buf.Bytes())
+	bufPool.Put(buf)
+	return pkt
+}
+
 // Write writes data to the tunnel with reliable delivery
 func (t *UDPTunnel) Write(b []byte) (int, error) {
 	t.closeMutex.Lock()
@@ -287,15 +314,9 @@ func (t *UDPTunnel) Write(b []byte) (int, error) {
 			chunkSize = maxPacketSize - 6
 		}
 
-		chunk := compressData(b[totalWritten : totalWritten+chunkSize])
-
 		seq := t.nextSendSeq
 		t.nextSendSeq++
-
-		pkt := make([]byte, 5+len(chunk))
-		pkt[0] = pktTypeData
-		binary.BigEndian.PutUint32(pkt[1:5], seq)
-		copy(pkt[5:], chunk)
+		pkt := t.buildDataPacket(seq, b[totalWritten:totalWritten+chunkSize])
 
 		// 发送窗口流控：在途未 ACK 包达上限时阻塞，等 ACK（recvLoop）腾出空间，
 		// 避免一次性 burst 整个 buffer 压垮链路 + 撑爆对端乱序缓冲（maxRecvBuf）。
