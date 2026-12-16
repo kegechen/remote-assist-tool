@@ -102,6 +102,25 @@ func TestDXFailedHR(t *testing.T) {
 	}
 }
 
+func TestDXGIAdapterDesc1Layout(t *testing.T) {
+	var d adapterDesc1
+	ptrSize := unsafe.Sizeof(uintptr(0))
+	var wantSize, wantFlagsOff uintptr
+	if ptrSize == 8 {
+		wantSize = 312
+		wantFlagsOff = 304
+	} else {
+		wantSize = 296
+		wantFlagsOff = 292
+	}
+	if got := unsafe.Sizeof(d); got != wantSize {
+		t.Fatalf("adapterDesc1 size = %d, want %d (ptrSize=%d)", got, wantSize, ptrSize)
+	}
+	if got := unsafe.Offsetof(d.flags); got != wantFlagsOff {
+		t.Fatalf("adapterDesc1.flags offset = %d, want %d (ptrSize=%d)", got, wantFlagsOff, ptrSize)
+	}
+}
+
 // 强制失败时必须回退 GDI 出图，并且重试间隔内不再尝试 DXGI。
 func TestDXGIForcedFailFallsBackToGDI(t *testing.T) {
 	if _, _, err := winCapture(0); err != nil {

@@ -55,6 +55,9 @@ const (
 	// DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR 在 SDK 头文件里是 0x4，与 MONOCHROME(1)/
 	// COLOR(2) 并不连号；写成 3 会让真实掩码彩色光标落入 default 被丢弃、退化为默认箭头。
 	dxShapeMaskedColor = 4
+
+	// DXGI_ADAPTER_FLAG_SOFTWARE：软件渲染适配器（如 Microsoft Basic Render Driver / WARP）。
+	dxgiAdapterFlagSoftware = 2
 )
 
 // 可调参数（测试可改）。
@@ -145,12 +148,29 @@ type dxgiMoveRect struct {
 	Dst        windows.Rect
 }
 
+// adapterDesc1 对应 DXGI_ADAPTER_DESC1（严格匹配 32/64 位对齐：x64 312B / Flags@304，x86 296B / Flags@292）。
+// LUID 必须拆成 uint32 + int32（与 C struct LUID 4 字节对齐一致），不可合并为 uint64。
+type adapterDesc1 struct {
+	description           [128]uint16
+	vendorID              uint32
+	deviceID              uint32
+	subSysID              uint32
+	revision              uint32
+	dedicatedVideoMemory  uintptr
+	dedicatedSystemMemory uintptr
+	sharedSystemMemory    uintptr
+	adapterLuidLow        uint32
+	adapterLuidHigh       int32
+	flags                 uint32
+}
+
 // dxScratch：COM 调用的出参/入参存放处（包级变量地址稳定），由 dxgiMu 保护。
 var dxScratch struct {
 	out1, out2    unsafe.Pointer
 	featLevel     uint32
 	metaRequired  uint32
 	shapeRequired uint32
+	ad1           adapterDesc1
 	od            outputDesc
 	td            texDesc
 	fi            frameInfo
@@ -390,6 +410,8 @@ func (d *dxgiDisplay) init(rect image.Rectangle) (err error) {
 	defer factory.release()
 
 	var adapter, output comObj
+	var swAdapter, swOutput comObj
+	var matchedOD, swOD outputDesc
 	found := false
 	for ai := 0; !found; ai++ {
 		sc.out1 = nil
@@ -397,6 +419,11 @@ func (d *dxgiDisplay) init(rect image.Rectangle) (err error) {
 			break
 		}
 		ad := dxTrack(sc.out1)
+		isSoftware := false
+		if hr := ad.call(10, uintptr(unsafe.Pointer(&sc.ad1))); !failed(hr) { // IDXGIAdapter1::GetDesc1
+			isSoftware = (sc.ad1.flags & dxgiAdapterFlagSoftware) != 0
+		}
+		keptAd := false
 		for oi := 0; ; oi++ {
 			sc.out1 = nil
 			if hr := ad.call(7, uintptr(oi), uintptr(unsafe.Pointer(&sc.out1))); failed(hr) { // EnumOutputs
@@ -404,22 +431,36 @@ func (d *dxgiDisplay) init(rect image.Rectangle) (err error) {
 			}
 			out := dxTrack(sc.out1)
 			if hr := out.call(7, uintptr(unsafe.Pointer(&sc.od))); !failed(hr) && dxOutputMatches(&sc.od, rect) { // GetDesc
-				adapter, output, found = ad, out, true
-				break
+				if !isSoftware {
+					adapter, output, matchedOD, found, keptAd = ad, out, sc.od, true, true
+					break
+				}
+				// 优先匹配硬件 GPU 适配器，仅在全部硬件无命中时兜底使用软件适配器（兼容部分虚拟显示驱动）。
+				if swAdapter.nil() {
+					swAdapter, swOutput, swOD, keptAd = ad, out, sc.od, true
+					break
+				}
 			}
 			out.release()
 		}
-		if !found {
+		if !keptAd {
 			ad.release()
 		}
+	}
+	if !found && !swAdapter.nil() {
+		adapter, output, matchedOD, found = swAdapter, swOutput, swOD, true
+		swAdapter, swOutput = comObj{}, comObj{}
+	} else {
+		swOutput.release()
+		swAdapter.release()
 	}
 	if !found {
 		return fmt.Errorf("未找到与显示器 %v 匹配的 DXGI output", rect)
 	}
 	defer adapter.release()
 	defer output.release()
-	if sc.od.rotation > 1 {
-		return fmt.Errorf("显示器旋转 (%d)，DXGI 路径暂不处理", sc.od.rotation)
+	if matchedOD.rotation > 1 {
+		return fmt.Errorf("显示器旋转 (%d)，DXGI 路径暂不处理", matchedOD.rotation)
 	}
 
 	// 设备必须建在 output 所属 adapter 上（Optimus/双显卡下 output 通常挂在核显）。
