@@ -126,10 +126,11 @@ func (s *Server) serveDesktopStream(w http.ResponseWriter, r *http.Request, c pt
 		return
 	}
 	if err != nil {
-		// 已经写出帧（HTTP 200 已定）之后才收到的错误，比如 stream_incomplete：
-		// 响应体是二进制流，塞不进 JSON 错误，只能在关闭前打一行日志，别让排障时
-		// 只看到浏览器那端「画面卡住」而这里干干净净。
-		log.Printf("desktop stream ended with error after %v: %v", time.Since(startedAt).Round(time.Millisecond), err)
+		// 浏览器主动取消（切换标签页、调整画质/帧率、最小化窗口或主动重连）属于正常收尾，
+		// 不记作错误日志；仅记录非客户端主动取消的异常结束（如 stream_incomplete / 隧道断开）。
+		if !(r.Context().Err() != nil && errors.Is(err, context.Canceled)) {
+			log.Printf("desktop stream ended with error after %v: %v", time.Since(startedAt).Round(time.Millisecond), err)
+		}
 	}
 }
 

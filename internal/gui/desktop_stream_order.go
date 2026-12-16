@@ -9,7 +9,12 @@ import (
 
 // desktopFrameHeaderLen 是帧头长度，与 tools.desktopFrameHeaderSize 一致。
 // 这里只需要读前 16 字节，不必整帧解析，所以单独定一个常量、不引入 tools 包。
-const desktopFrameHeaderLen = 36
+const (
+	desktopFrameHeaderLen       = 36
+	desktopCodecH264      uint8 = 2
+	desktopCodecH265      uint8 = 3
+	desktopFlagKeyframe   uint8 = 1 << 1
+)
 
 // 重排参数。是变量仅为测试能调小。
 var (
@@ -23,6 +28,10 @@ var (
 	// 先压一小会儿，等两条路的首帧都到齐再定基准，否则可能把 seq 更小的帧当迟到帧
 	// 丢掉——正好是流的第一帧，往往还是关键帧。
 	reorderFirstHold int64 = 40
+	// reorderKeyframeHold 是视频流（H.264/H.265）首帧观察期在「先到的只是 P 帧」时的延长上限。
+	// 文件上传等大流量会让一条通道（如 P2P）瞬时慢于另一条（relay）数百毫秒，40ms 远不够等首帧
+	// IDR 关键帧到齐；过早交出无法解码的 P 帧并丢弃迟到的关键帧会让前端 VideoDecoder 长期僵住。
+	reorderKeyframeHold int64 = 1500
 	// reorderMaxSkips 连续「等不到缺口、只能跳过」的次数上限，达到就判定只剩一条路。
 	//
 	// 两条路都正常时，交错造成的缺口会被另一条路的下一帧补上，一次都不用跳；只有那条
@@ -58,8 +67,9 @@ type desktopFrameReorder struct {
 	next    uint64 // 下一条期望交付的发送序号
 	pending map[uint64]frameRef
 
-	firstAt   int64 // 第一帧到达的时间，用于首帧观察期
-	delivered bool  // 是否已经交付过数据帧（观察期只作用于它之前）
+	firstAt      int64 // 第一帧到达的时间，用于首帧观察期
+	delivered    bool  // 是否已经交付过数据帧（观察期只作用于它之前）
+	deliveredKey bool  // 是否已交付过至少一个视频关键帧（H.264/H.265）
 
 	skipped  int  // 连续跳过的次数
 	degraded bool // 已判定只剩一条路，此后按到达顺序交付
@@ -111,6 +121,22 @@ func isHeartbeatFrame(pkt []byte) bool {
 	return len(pkt) == desktopFrameHeaderLen
 }
 
+// isVideoStreamFrame 报告这一帧是否为带 payload 的 H.264/H.265 视频帧。
+func isVideoStreamFrame(pkt []byte) bool {
+	if len(pkt) <= desktopFrameHeaderLen {
+		return false
+	}
+	return pkt[5] == desktopCodecH264 || pkt[5] == desktopCodecH265
+}
+
+func isVideoPFrame(pkt []byte) bool {
+	return isVideoStreamFrame(pkt) && (pkt[6]&desktopFlagKeyframe) == 0
+}
+
+func isVideoKeyframe(pkt []byte) bool {
+	return isVideoStreamFrame(pkt) && (pkt[6]&desktopFlagKeyframe) != 0
+}
+
 // isCursorFrame 报告这一帧是不是 RATC 光标帧（见 agent/tools EncodeDesktopCursorFrame）。
 // 光标帧有自己的 Seq（与画面帧的发送序号不是一套），也不参与画面解码顺序：把它按画面帧的
 // 帧头去解析只会得到错误的序号。这里显式识别并透传，而不是依赖「长度 < 帧头 / 魔数不符，
@@ -154,6 +180,12 @@ func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
 	}
 	if r.degraded {
 		if seq < r.lastSeq {
+			// 若整条视频流至今尚未交付过任何关键帧，迟到的首帧 IDR 绝不能丢弃：
+			// 前端在收到首个关键帧前会跳过所有 P 帧，丢掉它等于让画面一直僵住。
+			if !r.deliveredKey && isVideoKeyframe(pkt) {
+				r.deliveredKey = true
+				return [][]byte{pkt}
+			}
 			// 出现倒序到达：另一条路可能回来了，也可能只是**稀疏**地送来一帧。
 			//
 			// 一次倒序不足以下结论。稀疏 lane（每几百毫秒才来一帧、且晚到）每来一帧都
@@ -179,6 +211,9 @@ func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
 		// 正序到达：另一条路即便还活着也没在补洞，恢复计数作废。
 		r.recoverHits = 0
 		r.lastSeq = seq
+		if isVideoKeyframe(pkt) {
+			r.deliveredKey = true
+		}
 		return [][]byte{pkt}
 	}
 	if seq < r.next {
@@ -186,6 +221,12 @@ func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
 			// 首帧观察期内：两条路同时开跑，先到的未必是序号最小的那帧。把基准往前挪，
 			// 而不是把它当迟到帧丢掉——那正是流的第一帧，往往还是关键帧。
 			r.next = seq
+		} else if !r.deliveredKey && isVideoKeyframe(pkt) {
+			// 极端延迟下首帧观察期已过且此前仅交付了无用 P 帧：迟到的关键帧仍须立刻放行，
+			// 让前端 VideoDecoder 完成初始化出画，而不是把唯一关键帧丢进黑洞。
+			r.lastLateAt = now
+			r.deliveredKey = true
+			return [][]byte{pkt}
 		} else {
 			// 迟到帧：它后面那帧已经交付过了，再塞回去只会造成倒序。但它本身是「另一条
 			// 路还在送」的证据——记下来，用来区分「路在抖」和「路没了」。
@@ -209,13 +250,29 @@ func (r *desktopFrameReorder) drainLocked(now int64) [][]byte {
 	for {
 		if f, ok := r.pending[r.next]; ok {
 			if !r.delivered {
-				if now-r.firstAt < reorderFirstHold {
-					return out // 观察期没过，等另一条路的首帧
+				hold := reorderFirstHold
+				if isVideoPFrame(f.data) && reorderKeyframeHold > hold {
+					hold = reorderKeyframeHold
+				}
+				if now-r.firstAt < hold {
+					return out // 观察期没过，等另一条路的首帧/关键帧
 				}
 				r.delivered = true
+				// 观察期结束：不要把首帧等待期算作另一条通道静默或后续帧的缺口等待时间，
+				// 否则 1500ms 关键帧观察期内攒下的 P 帧会在关键帧刚到齐瞬间被判定超时连跳并误降级。
+				r.lastLateAt = now
+				for s, pf := range r.pending {
+					if s != r.next {
+						pf.at = now
+						r.pending[s] = pf
+					}
+				}
 			}
 			delete(r.pending, r.next)
 			out = append(out, f.data)
+			if isVideoKeyframe(f.data) {
+				r.deliveredKey = true
+			}
 			r.lastSeq = r.next
 			r.next++
 			r.skipped = 0 // 缺口真的被补齐了 = 另一条路还活着
@@ -265,6 +322,9 @@ func (r *desktopFrameReorder) skipToEarliestLocked() [][]byte {
 	}
 	f := r.pending[earliest]
 	delete(r.pending, earliest)
+	if isVideoKeyframe(f.data) {
+		r.deliveredKey = true
+	}
 	r.lastSeq = earliest
 	out := [][]byte{f.data}
 	r.next = earliest + 1
@@ -274,6 +334,9 @@ func (r *desktopFrameReorder) skipToEarliestLocked() [][]byte {
 			return out
 		}
 		delete(r.pending, r.next)
+		if isVideoKeyframe(nf.data) {
+			r.deliveredKey = true
+		}
 		r.lastSeq = r.next
 		out = append(out, nf.data)
 		r.next++
@@ -306,7 +369,11 @@ func (r *desktopFrameReorder) flushLocked() [][]byte {
 	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
 	out := make([][]byte, 0, len(seqs))
 	for _, s := range seqs {
-		out = append(out, r.pending[s].data)
+		data := r.pending[s].data
+		if isVideoKeyframe(data) {
+			r.deliveredKey = true
+		}
+		out = append(out, data)
 		r.lastSeq = s
 		delete(r.pending, s)
 	}

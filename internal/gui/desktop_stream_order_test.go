@@ -441,3 +441,101 @@ func TestReorderNeverDegradesWhenBothLanesLive(t *testing.T) {
 		t.Fatal("两条路都在且缺口能及时补齐时不应降级")
 	}
 }
+
+func mkVideoFrame(seq uint64, codec uint8, keyframe bool) []byte {
+	pkt := make([]byte, desktopFrameHeaderLen+4)
+	copy(pkt, []byte{'R', 'A', 'T', 'F'})
+	pkt[4] = 1
+	pkt[5] = codec
+	if keyframe {
+		pkt[6] = desktopFlagKeyframe
+	}
+	binary.BigEndian.PutUint64(pkt[8:16], seq)
+	pkt[desktopFrameHeaderLen] = byte(seq)
+	return pkt
+}
+
+// TestReorderHoldsInitialPFrameForLateKeyframe 模拟文件上传拥塞 P2P（lane 0）时重开桌面流：
+// 第 2 帧 P 帧经 relay（lane 1）先到，第 1 帧 IDR 关键帧 300ms 后才到。重排器不得在 40ms
+// 就急着交出无用 P 帧再把关键帧当迟到帧丢掉，必须等关键帧补齐后按 [1, 2] 顺序交付。
+func TestReorderHoldsInitialPFrameForLateKeyframe(t *testing.T) {
+	r := newDesktopFrameReorder()
+	if got := r.push(mkVideoFrame(2, desktopCodecH264, false), 0); len(got) != 0 {
+		t.Fatalf("先到的 P 帧应等待关键帧，实际提前交付 %v", seqsOf(got))
+	}
+	// 超过 40ms（reorderFirstHold）但未满 reorderKeyframeHold：仍须等待关键帧。
+	if got := r.tick(200); len(got) != 0 {
+		t.Fatalf("200ms 时不应提前放出无用 P 帧，实际交付 %v", seqsOf(got))
+	}
+	// 300ms 时首帧 IDR 关键帧到达：立即按 [1, 2] 顺序交付。
+	got := r.push(mkVideoFrame(1, desktopCodecH264, true), 300)
+	if want := []uint64{1, 2}; !eqSeq(seqsOf(got), want) {
+		t.Fatalf("关键帧补齐后应按 %v 交付，实际 %v", want, seqsOf(got))
+	}
+}
+
+// TestReorderAllowsLateFirstKeyframeEvenAfterHold 即使极端延迟下首帧观察期已过且仅交付了 P 帧，
+// 只要整条流尚未交付过任何关键帧，迟到的首个关键帧仍须放行，不能被当成普通迟到帧丢弃。
+func TestReorderAllowsLateFirstKeyframeEvenAfterHold(t *testing.T) {
+	r := newDesktopFrameReorder()
+	r.push(mkVideoFrame(2, desktopCodecH265, false), 0)
+	// 等满 reorderKeyframeHold，P 帧被放出（此时 delivered=true, deliveredKey=false）。
+	got := r.tick(reorderKeyframeHold + 10)
+	if want := []uint64{2}; !eqSeq(seqsOf(got), want) {
+		t.Fatalf("超时后应放出 P 帧，实际 %v", seqsOf(got))
+	}
+	// 随后首帧关键帧迟到：仍必须放行，解锁前端 VideoDecoder。
+	lateKey := r.push(mkVideoFrame(1, desktopCodecH265, true), reorderKeyframeHold+100)
+	if want := []uint64{1}; !eqSeq(seqsOf(lateKey), want) {
+		t.Fatalf("首个关键帧迟到时仍应放行，实际 %v", seqsOf(lateKey))
+	}
+	// 一旦已交付过关键帧，更早的普通迟到 P 帧仍应丢弃，防止乱序花屏。
+	r.push(mkVideoFrame(4, desktopCodecH265, false), reorderKeyframeHold+120)
+	r.tick(reorderKeyframeHold + 120 + reorderDelay)
+	if lateP := r.push(mkVideoFrame(3, desktopCodecH265, false), reorderKeyframeHold+120+reorderDelay+10); len(lateP) != 0 {
+		t.Fatalf("已有关键帧后的迟到 P 帧应丢弃，实际 %v", seqsOf(lateP))
+	}
+}
+
+// TestReorderNormalKeyframeUsesShortHold 正常场景关键帧先到达时，仅等待 reorderFirstHold（40ms），
+// 不引入任何额外的首帧延迟。
+func TestReorderNormalKeyframeUsesShortHold(t *testing.T) {
+	r := newDesktopFrameReorder()
+	if got := r.push(mkVideoFrame(1, desktopCodecH264, true), 0); len(got) != 0 {
+		t.Fatalf("首帧观察期内应暂压，实际 %v", seqsOf(got))
+	}
+	got := r.tick(reorderFirstHold)
+	if want := []uint64{1}; !eqSeq(seqsOf(got), want) {
+		t.Fatalf("关键帧先到时应在 reorderFirstHold(%dms) 交付，实际 %v", reorderFirstHold, seqsOf(got))
+	}
+}
+
+// TestReorderKeyframeHoldDoesNotPrematurelySkipSubsequentFrames 回归测试：
+// 观察期内另一条快速通道累积了多帧 P 帧（2, 4, 6, 8, 10），450ms 后首帧 IDR@1 到达时，
+// 应仅交付 [1, 2] 并重新起算后续缺口（P@3）的等待时限，不能在关键帧到齐的同一瞬间把
+// 后续未到帧全部跳过并误触发降级。
+func TestReorderKeyframeHoldDoesNotPrematurelySkipSubsequentFrames(t *testing.T) {
+	r := newDesktopFrameReorder()
+	for i, seq := range []uint64{2, 4, 6, 8, 10} {
+		at := int64(33 + i*66)
+		if got := r.push(mkVideoFrame(seq, desktopCodecH264, false), at); len(got) != 0 {
+			t.Fatalf("等待关键帧期间不应提前交付 %v", seqsOf(got))
+		}
+	}
+	// 450ms 后首帧 IDR@1 到达（此时 P@3 仍在路上）
+	got := r.push(mkVideoFrame(1, desktopCodecH264, true), 450)
+	if want := []uint64{1, 2}; !eqSeq(seqsOf(got), want) {
+		t.Fatalf("关键帧到齐时应仅交付 %v 并继续等待 P@3，实际交付 %v", want, seqsOf(got))
+	}
+	if r.isDegraded() {
+		t.Fatal("首帧观察期刚结束不应误判单路并关闭重排")
+	}
+	// 随后 50ms 后 P@3 到达，应顺畅衔接交付 [3, 4]
+	got2 := r.push(mkVideoFrame(3, desktopCodecH264, false), 500)
+	if want := []uint64{3, 4}; !eqSeq(seqsOf(got2), want) {
+		t.Fatalf("P@3 补齐后应交付 %v，实际 %v", want, seqsOf(got2))
+	}
+	if r.isDegraded() {
+		t.Fatal("双路补齐后不应降级")
+	}
+}
