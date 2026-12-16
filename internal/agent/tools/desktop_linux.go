@@ -45,6 +45,10 @@ type x11Backend struct {
 	throttle   compositorThrottle
 	// atoms 缓存 InternAtom 的结果，避免每次窗口枚举都重复 6 次往返。连接重建时清空。
 	atoms map[string]xproto.Atom
+	// kmKeys/kmPer 缓存 GetKeyboardMapping 结果（TTL 2s），避免每次按键都触发同步 X11 RPC 往返。
+	kmKeys []xproto.Keysym
+	kmPer  int
+	kmAt   time.Time
 }
 
 var x11 = &x11Backend{}
@@ -122,6 +126,7 @@ func (b *x11Backend) drop() {
 	b.dmg = x11Damage{}
 	b.monCache = nil
 	b.atoms = nil
+	b.invalidateKeymap()
 	b.shmRelease()
 	b.shm, b.shmTried = x11Shm{}, false
 	if b.conn != nil {
@@ -384,15 +389,34 @@ func buttonCode(b string) byte {
 	return 1
 }
 
-// keymap 取当前键盘映射：keysyms[(kc-min)*per + col]。调用方持有 mu。
-func (b *x11Backend) keymap() ([]xproto.Keysym, int, error) {
+const keymapCacheTTL = 2 * time.Second
+
+func (b *x11Backend) invalidateKeymap() {
+	b.kmKeys = nil
+	b.kmPer = 0
+	b.kmAt = time.Time{}
+}
+
+// keymapFresh 绕过缓存直接向 X 服务器查询最新键盘映射。调用方持有 mu。
+func (b *x11Backend) keymapFresh() ([]xproto.Keysym, int, error) {
 	n := int(b.maxKC) - int(b.minKC) + 1
 	r, err := xproto.GetKeyboardMapping(b.conn, b.minKC, byte(n)).Reply()
 	if err != nil {
 		b.drop()
 		return nil, 0, fmt.Errorf("GetKeyboardMapping: %w", err)
 	}
-	return r.Keysyms, int(r.KeysymsPerKeycode), nil
+	b.kmKeys = r.Keysyms
+	b.kmPer = int(r.KeysymsPerKeycode)
+	b.kmAt = time.Now()
+	return b.kmKeys, b.kmPer, nil
+}
+
+// keymap 取当前键盘映射：keysyms[(kc-min)*per + col]；优先复用 2s 内缓存。调用方持有 mu。
+func (b *x11Backend) keymap() ([]xproto.Keysym, int, error) {
+	if b.kmKeys != nil && b.kmPer > 0 && time.Since(b.kmAt) < keymapCacheTTL {
+		return b.kmKeys, b.kmPer, nil
+	}
+	return b.keymapFresh()
 }
 
 // findKeycode 在映射里找 keysym 对应键码及其列（0=无修饰，1=Shift）。跳过借用的 spare 键码。
@@ -429,17 +453,30 @@ func (b *x11Backend) key(name string, up bool) error {
 		return err
 	}
 	b.throttle.wake(time.Now())
+	lookup := func(ks []xproto.Keysym, per int) (xproto.Keycode, bool) {
+		kc, _, found := findKeycode(ks, per, b.minKC, sym, 0)
+		if !found && sym >= 'A' && sym <= 'Z' { // 大写字母按键码（Shift 由调用方单独发）
+			kc, _, found = findKeycode(ks, per, b.minKC, sym+('a'-'A'), 0)
+		}
+		if !found && strings.EqualFold(name, "altright") {
+			// 不少发行版把右 Alt 映射成 AltGr（ISO_Level3_Shift）而不是 Alt_R。
+			kc, _, found = findKeycode(ks, per, b.minKC, 0xfe03, 0)
+		}
+		return kc, found
+	}
+	usedCache := b.kmKeys != nil && b.kmPer > 0 && time.Since(b.kmAt) < keymapCacheTTL
 	ks, per, err := b.keymap()
 	if err != nil {
 		return err
 	}
-	kc, _, found := findKeycode(ks, per, b.minKC, sym, 0)
-	if !found && sym >= 'A' && sym <= 'Z' { // 大写字母按键码（Shift 由调用方单独发）
-		kc, _, found = findKeycode(ks, per, b.minKC, sym+('a'-'A'), 0)
-	}
-	if !found && strings.EqualFold(name, "altright") {
-		// 不少发行版把右 Alt 映射成 AltGr（ISO_Level3_Shift）而不是 Alt_R。
-		kc, _, found = findKeycode(ks, per, b.minKC, 0xfe03, 0)
+	kc, found := lookup(ks, per)
+	if !found && usedCache {
+		// 缓存未命中时立即穿透刷新一次，兼容用户刚切换系统键盘布局的场景。
+		ks, per, err = b.keymapFresh()
+		if err != nil {
+			return err
+		}
+		kc, found = lookup(ks, per)
 	}
 	if !found {
 		return fmt.Errorf("当前键盘布局没有键 %q", name)
@@ -598,6 +635,7 @@ func (b *x11Backend) bindSpare(plan []spareAssign) error {
 		b.spareKCs = append(b.spareKCs, a.kc)
 	}
 	// 同步一次，确保服务器已处理完全部改绑并把 MappingNotify 发出
+	b.invalidateKeymap()
 	if _, err := xproto.GetInputFocus(b.conn).Reply(); err != nil {
 		return err
 	}
@@ -611,6 +649,7 @@ func (b *x11Backend) restoreSpare() error {
 	}
 	kcs := b.spareKCs
 	b.spareKCs = nil
+	b.invalidateKeymap()
 	var first error
 	for _, kc := range kcs {
 		if err := xproto.ChangeKeyboardMappingChecked(b.conn, 1, kc, 2, []xproto.Keysym{0, 0}).Check(); err != nil {

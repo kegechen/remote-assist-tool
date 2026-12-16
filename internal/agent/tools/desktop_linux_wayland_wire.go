@@ -220,6 +220,30 @@ func evdevKeycodeForKey(name string) (uint16, bool) {
 	return 0, false
 }
 
+// uinputWheelSteps 将前端滚轮 delta（每 120 为一格，正值向下、负值向上）换算为
+// Linux evdev REL_WHEEL 步幅（负值向下、正值向上）。delta == 0 返回 0 表示不发送，
+// 非零时四舍五入至至少 1 格且上限 10 格，还原真实滚轮速度并防止异常巨值。
+func uinputWheelSteps(delta int) int32 {
+	if delta == 0 {
+		return 0
+	}
+	abs := delta
+	if abs < 0 {
+		abs = -abs
+	}
+	steps := (abs + 60) / 120
+	if steps < 1 {
+		steps = 1
+	}
+	if steps > 10 {
+		steps = 10
+	}
+	if delta > 0 {
+		return -int32(steps)
+	}
+	return int32(steps)
+}
+
 // wlBuildUnicodeKeymap 构造单键 XKB keymap（NUL 结尾），将 keycode 9 (evdev 1) 映射到任意 Unicode 码点。
 // 供 zwp_virtual_keyboard_v1 在 Wayland 合成器下原生输入中文、全角符号或任意 Unicode 字符。
 func wlBuildUnicodeKeymap(r rune) []byte {

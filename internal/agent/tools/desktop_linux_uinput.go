@@ -8,8 +8,12 @@ import (
 	"image"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 )
+
+// uinputSettleDelay 首次创建虚拟输入设备后的短暂稳定等待，避免 udev/libinput 尚未就绪导致首击丢失。
+var uinputSettleDelay = 80 * time.Millisecond
 
 // Linux /dev/uinput 键鼠注入（纯 Go ioctl，无 cgo）：
 // 内核层虚拟输入设备，可在 Wayland 会话及锁屏/登录界面工作（当前用户需有 /dev/uinput 写权限）。
@@ -132,6 +136,9 @@ func (u *linuxUinput) ensureOpen() error {
 	if err := u.ioctl(uiDevCreate, 0); err != nil {
 		return fmt.Errorf("uinput UI_DEV_CREATE: %w", err)
 	}
+	if uinputSettleDelay > 0 {
+		time.Sleep(uinputSettleDelay)
+	}
 	ok = true
 	return nil
 }
@@ -187,10 +194,10 @@ func (u *linuxUinput) mouse(kind string, x, y int, virtBounds image.Rectangle, b
 		}
 		return u.syn()
 	case "wheel":
-		// 约定 delta > 0 向下滚，evdev REL_WHEEL 负值向下
-		v := int32(-1)
-		if delta < 0 {
-			v = 1
+		// 约定 delta > 0 向下滚，evdev REL_WHEEL 负值向下；delta == 0 不发送多余事件。
+		v := uinputWheelSteps(delta)
+		if v == 0 {
+			return nil
 		}
 		if err := u.emit(evRel, relWheel, v); err != nil {
 			return err

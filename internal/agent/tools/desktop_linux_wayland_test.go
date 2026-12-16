@@ -142,6 +142,26 @@ func TestWaylandBuildUnicodeKeymap(t *testing.T) {
 	}
 }
 
+func TestUinputWheelSteps(t *testing.T) {
+	cases := []struct {
+		delta int
+		want  int32
+	}{
+		{0, 0},
+		{1, -1},
+		{120, -1},
+		{240, -2},
+		{-360, 3},
+		{5000, -10},
+		{-5000, 10},
+	}
+	for _, tc := range cases {
+		if got := uinputWheelSteps(tc.delta); got != tc.want {
+			t.Fatalf("uinputWheelSteps(%d) = %d, want %d", tc.delta, got, tc.want)
+		}
+	}
+}
+
 // TestWaylandLiveCapture 在真实 Linux Wayland 会话中验证抓屏与二进制推流（设置 RAT_LIVE_WAYLAND=1 运行）。
 func TestWaylandLiveCapture(t *testing.T) {
 	if os.Getenv("RAT_LIVE_WAYLAND") != "1" {
