@@ -41,9 +41,11 @@ const (
 	maxRetries         = 5                      // (保留)旧的单包最大重试数；重传不再因此拆隧道
 	maxRTO             = 2 * time.Second        // 重传退避封顶，避免 rto 无限增长
 	recvChanSize       = 1024                   // In-order delivery channel buffer（增大，缓解投递背压导致的停发 ACK）
-	maxRecvBuf         = 1024                   // Max out-of-order buffered packets（≥ maxInflight，避免乱序溢出被丢弃）
+	maxRecvBuf         = 1024                   // Max out-of-order buffered packets（≥ maxSendSpan，避免乱序溢出被丢弃）
 	maxInflight        = 256                    // 发送窗口上限：在途未 ACK 包数。Write 窗口满时阻塞等 ACK，
 	// 取代原先一次性 burst 整个 buffer（512KB→~370 包）压垮链路 + 撑爆对端乱序缓冲的行为
+	maxSendSpan        = 256                    // 发送窗口跨度上限（seq - sendBase）：单包丢失且后续包都被 ACK 时
+	// len(sendWin) 仅剩 1，必须同时限制窗口跨度 ≤ 256，兼容含早期 maxRecvBuf=256 版本在内的所有对端，防止溢出死锁
 	retransmitInterval = 50 * time.Millisecond // How often to check for retransmits
 	peerTimeout        = 60 * time.Second        // Close tunnel if no packet from peer for this long
 	readDeadline       = 30 * time.Second        // UDP read deadline (shorter than peerTimeout for responsive detection)
@@ -89,8 +91,7 @@ func decompressData(data []byte) ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	}
-	// 兼容：未知标记视为原始数据（不应发生）
-	return data, nil
+	return nil, fmt.Errorf("unknown compression flag: 0x%02x", data[0])
 }
 
 // pendingPacket tracks an unacknowledged sent packet
@@ -114,7 +115,9 @@ type UDPTunnel struct {
 	incompressibleStreak int                       // 连续大包压缩收益 <5% 的次数（保持 >= limit 确保复探仅 1 包）
 	rawSkipRemain        int                       // 跳过 DEFLATE 直通的剩余大包数
 	sendWin              map[uint32]*pendingPacket // unacked packets awaiting ACK
-	sendWinMu   sync.Mutex                // protects sendWin / sendClosed
+	sendBase             uint32                    // oldest unacked sequence number (protected by sendWinMu)
+	sendNext             uint32                    // next sequence number to be assigned (protected by sendWinMu)
+	sendWinMu            sync.Mutex                // protects sendWin / sendBase / sendNext / sendClosed
 	sendCond    *sync.Cond                // 基于 sendWinMu：ACK 腾出窗口空间时唤醒被流控阻塞的 Write
 	sendClosed  bool                      // Close 时置位 + Broadcast，令流控中的 Write 返回 EOF
 
@@ -315,24 +318,25 @@ func (t *UDPTunnel) Write(b []byte) (int, error) {
 		}
 
 		seq := t.nextSendSeq
-		t.nextSendSeq++
 		pkt := t.buildDataPacket(seq, b[totalWritten:totalWritten+chunkSize])
 
-		// 发送窗口流控：在途未 ACK 包达上限时阻塞，等 ACK（recvLoop）腾出空间，
-		// 避免一次性 burst 整个 buffer 压垮链路 + 撑爆对端乱序缓冲（maxRecvBuf）。
+		// 发送窗口流控：同时限制在途未 ACK 包数与窗口跨度（seq - sendBase），
+		// 避免单包丢失后后续包持续被 ACK 导致发送端越过对端 maxRecvBuf（1024）而引发乱序丢包死锁。
 		t.sendWinMu.Lock()
-		for len(t.sendWin) >= maxInflight && !t.sendClosed {
+		for (len(t.sendWin) >= maxInflight || uint32(seq-t.sendBase) >= maxSendSpan) && !t.sendClosed {
 			t.sendCond.Wait()
 		}
 		if t.sendClosed {
 			t.sendWinMu.Unlock()
 			return totalWritten, io.EOF
 		}
+		t.nextSendSeq++
 		// Track for retransmission
 		t.sendWin[seq] = &pendingPacket{
 			data:   pkt,
 			sentAt: time.Now(),
 		}
+		t.sendNext = seq + 1
 		t.sendWinMu.Unlock()
 
 		// Send packet
@@ -452,28 +456,37 @@ func (t *UDPTunnel) recvLoop() {
 			t.sendWinMu.Lock()
 			if _, ok := t.sendWin[seq]; ok {
 				delete(t.sendWin, seq)
-				t.sendCond.Signal() // 腾出窗口空间，唤醒被流控阻塞的 Write
+				for t.sendBase != t.sendNext {
+					if _, pending := t.sendWin[t.sendBase]; pending {
+						break
+					}
+					t.sendBase++
+				}
+				t.sendCond.Broadcast() // 腾出窗口空间或推进 sendBase，唤醒被流控阻塞的 Write
 			}
 			t.sendWinMu.Unlock()
 
 		case pktTypeData:
-			// Always ACK immediately to stop retransmissions
-			t.sendAck(seq)
-
 			dataLen := n - 5
 			if dataLen <= 0 {
 				continue
 			}
 
-			// 解压缩 payload
+			// 先解压再确认：损坏包不能发 ACK，否则对端会把它从重传窗口永久删除。
 			payload, err := decompressData(buf[5:n])
 			if err != nil {
 				log.Printf("P2P: decompress error seq=%d: %v", seq, err)
 				continue
 			}
 
+			// 仅当包已被接受（顺序到达 / 重复旧包 / 成功存入 recvBuf）时才回 ACK。
+			// 若乱序缓冲已满而丢弃该包，绝不能回 ACK，否则发送端删掉重传项后 nextRecvSeq 会永久卡死。
+			shouldAck := false
 			t.recvMu.Lock()
-			if seq == t.nextRecvSeq {
+			diff := int32(seq - t.nextRecvSeq)
+			if diff == 0 {
+				shouldAck = true
+				t.sendAck(seq)
 				// In-order: deliver immediately
 				t.deliverToChannel(payload)
 				t.nextRecvSeq++
@@ -488,14 +501,22 @@ func (t *UDPTunnel) recvLoop() {
 						break
 					}
 				}
-			} else if seq > t.nextRecvSeq {
+			} else if diff > 0 {
 				// Out of order: buffer for later delivery
-				if _, exists := t.recvBuf[seq]; !exists && len(t.recvBuf) < maxRecvBuf {
+				if _, exists := t.recvBuf[seq]; exists {
+					shouldAck = true
+				} else if len(t.recvBuf) < maxRecvBuf {
 					t.recvBuf[seq] = payload
+					shouldAck = true
 				}
+			} else {
+				// diff < 0 is a duplicate old packet; ACK so sender stops retransmitting
+				shouldAck = true
 			}
-			// seq < nextRecvSeq is a duplicate, ACK already sent above
 			t.recvMu.Unlock()
+			if shouldAck && diff != 0 {
+				t.sendAck(seq)
+			}
 		}
 	}
 }

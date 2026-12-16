@@ -3,6 +3,7 @@ package p2p
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -319,5 +320,169 @@ func TestTunnelAdaptiveCompression(t *testing.T) {
 	got, err := decompressData(pktProbeLow[5:])
 	if err != nil || !bytes.Equal(got, lowEntropy) {
 		t.Fatalf("低熵包解压不匹配: err=%v", err)
+	}
+}
+
+// TestTunnelRecvBufFullDoesNotAckDroppedPacket 验证乱序缓冲（recvBuf）满时，
+// 被丢弃的超前数据包绝不会收到 ACK：发送端保留该包继续重传，待缺失包补齐后整条流恢复，不会永久死锁。
+func TestTunnelRecvBufFullDoesNotAckDroppedPacket(t *testing.T) {
+	peerConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerConn.Close()
+	recvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tun := NewUDPTunnel(recvConn, peerConn.LocalAddr().(*net.UDPAddr))
+	defer tun.Close()
+
+	// 预先把 recvBuf 填满（seq = 1..maxRecvBuf），保留 seq = 0 缺失。
+	tun.recvMu.Lock()
+	for seq := uint32(1); seq <= maxRecvBuf; seq++ {
+		tun.recvBuf[seq] = []byte{'x'}
+	}
+	tun.recvMu.Unlock()
+
+	// 发送超出乱序缓冲容量的包 seq = maxRecvBuf + 1：应被丢弃且不发 ACK。
+	overflowSeq := uint32(maxRecvBuf + 1)
+	mkData := func(seq uint32, b byte) []byte {
+		p := make([]byte, 7)
+		p[0] = pktTypeData
+		binary.BigEndian.PutUint32(p[1:5], seq)
+		p[5] = rawFlag
+		p[6] = b
+		return p
+	}
+	if _, err := peerConn.WriteToUDP(mkData(overflowSeq, 'Z'), recvConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+
+	ackBuf := make([]byte, 32)
+	_ = peerConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	for {
+		n, _, rerr := peerConn.ReadFromUDP(ackBuf)
+		if rerr != nil {
+			break
+		}
+		if n >= 5 && ackBuf[0] == pktTypeAck && binary.BigEndian.Uint32(ackBuf[1:5]) == overflowSeq {
+			t.Fatalf("recvBuf 已满丢弃 seq=%d 后不应回 ACK（否则发送端不再重传导致死锁）", overflowSeq)
+		}
+	}
+
+	// 异步持续读出 recvCh，避免交付 1025 个包时阻塞 recvLoop。
+	gotCh := make(chan int, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		total := 0
+		for total < maxRecvBuf+2 {
+			n, rerr := tun.Read(buf)
+			if rerr != nil {
+				break
+			}
+			total += n
+		}
+		gotCh <- total
+	}()
+
+	// 补发缺失的 seq = 0，随后重发 overflowSeq：两条都应被接收并交付。
+	if _, err := peerConn.WriteToUDP(mkData(0, 'A'), recvConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := peerConn.WriteToUDP(mkData(overflowSeq, 'Z'), recvConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case total := <-gotCh:
+		if total != maxRecvBuf+2 {
+			t.Fatalf("期望交付 %d 字节，实际 %d", maxRecvBuf+2, total)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("补齐缺失包并重发后流未恢复（发生死锁）")
+	}
+}
+
+// TestTunnelSendSpanBlocksBeforeOverflow 验证发送端在 seq=0 迟迟未 ACK、后续包均已 ACK 的场景下，
+// 窗口跨度（seq - sendBase）达到 maxSendSpan 时必须阻塞等待，防止撑爆旧版对端的 maxRecvBuf。
+func TestTunnelSendSpanBlocksBeforeOverflow(t *testing.T) {
+	peerConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerConn.Close()
+	sendConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tun := NewUDPTunnel(sendConn, peerConn.LocalAddr().(*net.UDPAddr))
+	defer tun.Close()
+
+	// 对端模拟：故意丢弃 seq=0（不回 ACK），对 seq>=1 全部立刻回 ACK。
+	ackZero := make(chan struct{})
+	stopPeer := make(chan struct{})
+	go func() {
+		buf := make([]byte, 2048)
+		sendAck := func(seq uint32) {
+			var p [5]byte
+			p[0] = pktTypeAck
+			binary.BigEndian.PutUint32(p[1:5], seq)
+			_, _ = peerConn.WriteToUDP(p[:], sendConn.LocalAddr().(*net.UDPAddr))
+		}
+		for {
+			select {
+			case <-stopPeer:
+				return
+			case <-ackZero:
+				sendAck(0)
+				ackZero = nil
+			default:
+			}
+			_ = peerConn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			n, _, rerr := peerConn.ReadFromUDP(buf)
+			if rerr != nil || n < 5 || buf[0] != pktTypeData {
+				continue
+			}
+			seq := binary.BigEndian.Uint32(buf[1:5])
+			if seq > 0 {
+				sendAck(seq)
+			}
+		}
+	}()
+	defer close(stopPeer)
+
+	// 发送超过 maxSendSpan 个包的数据（每包 1394 字节）。
+	payload := make([]byte, (maxSendSpan+10)*(maxPacketSize-6))
+	done := make(chan error, 1)
+	go func() {
+		_, werr := tun.Write(payload)
+		done <- werr
+	}()
+
+	// seq=0 未被 ACK 前，Write 必须卡在窗口跨度上限，不得提前写完。
+	select {
+	case werr := <-done:
+		t.Fatalf("seq=0 未 ACK 时 Write 不应越过 maxSendSpan 完成: err=%v", werr)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	tun.sendWinMu.Lock()
+	span := uint32(tun.sendNext - tun.sendBase)
+	tun.sendWinMu.Unlock()
+	if span > maxSendSpan {
+		t.Fatalf("发送窗口跨度 %d 超过上限 %d", span, maxSendSpan)
+	}
+
+	// 放行 seq=0 的 ACK 后，Write 应迅速完成。
+	close(ackZero)
+	select {
+	case werr := <-done:
+		if werr != nil {
+			t.Fatalf("放行 seq=0 后 Write 失败: %v", werr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("放行 seq=0 的 ACK 后 Write 未恢复")
 	}
 }
