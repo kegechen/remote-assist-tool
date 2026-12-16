@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -18,27 +21,31 @@ import (
 // sas.dll 的 SendSAS(FALSE)，它把请求交给 winlogon，由系统自己合成 SAS。
 //
 // 调用 SendSAS 的门槛（缺一不可）：
-//  1. 调用进程令牌里要启用 SeTcbPrivilege——通常只有 LocalSystem 拥有；
-//  2. 组策略「交互式登录: 在不登录的情况下发送安全注意序列」要允许：注册表
+//  1. 组策略「交互式登录: 在不登录的情况下发送安全注意序列」允许：注册表
 //     HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\SoftwareSASGeneration
-//     的取值决定允许哪种进程发送（2 = 服务可发送，3 = 服务与普通应用都可发送；
-//     缺省/0 表示禁止）。
+//     为位掩码（0 = 禁止，1 = 允许服务，2 = 允许具备 uiAccess 的辅助功能应用，3 = 两者均允许）；
+//  2. 权限匹配：服务路径（SendSAS(FALSE)）需要令牌启用 SeTcbPrivilege（LocalSystem）；
+//     应用路径（SendSAS(TRUE)）需要令牌具备 TokenUIAccess=1（已签名且 manifest 声明 uiAccess="true"）。
 //
-// 因此 share 以 `remote service` 方式（LocalSystem）运行时能真正生效；普通用户前台
-// 运行时会被系统拒绝。我们不去改组策略，也不假装成功——失败时把上述两条原因与
-// 可操作的提示一并返回，让协助端知道为什么没反应。
+// 因此 share 以 `remote service` 方式（LocalSystem）且策略为 1 或 3 时能真正生效；
+// 普通前台进程调用会被提前拦截并给出清晰指引，避免因 SendSAS 返回 VOID 而静默假成功。
 
 var (
-	sasOnce sync.Once
-	sasCtor *windows.LazyDLL
-	sasErr  error
+	sasOnce       sync.Once
+	sasCtor       *windows.LazyDLL
+	sasErr        error
+	advapi32SAS   = windows.NewLazySystemDLL("advapi32.dll")
+	pAdjustPrivs  = advapi32SAS.NewProc("AdjustTokenPrivileges")
+	sasEpoch      = time.Now()
+	sasLastSentNs atomic.Int64 // 相对 sasEpoch 的单调纳秒（+1 偏移使 0 表示从未发送）
 )
 
 const (
-	// softwareSASGeneration 策略允许“服务”发送 SAS。
-	softwareSASGenServices = 2
-	// softwareSASGenApps 同时允许服务与普通应用发送 SAS。
-	softwareSASGenApps = 3
+	// SoftwareSASGeneration 位掩码：bit0=服务(1)，bit1=辅助功能应用(2)，3=两者均允许。
+	softwareSASMaskServices uint64 = 1
+	softwareSASMaskApps     uint64 = 2
+	// sasMinInterval 防止短时间重复连点 SAS 造成系统异常。
+	sasMinInterval = 500 * time.Millisecond
 )
 
 func sasDLL() (*windows.LazyDLL, error) {
@@ -53,33 +60,106 @@ func sasDLL() (*windows.LazyDLL, error) {
 	return sasCtor, sasErr
 }
 
+// sasShouldThrottle 使用单调时钟限制连续发送 SAS 的最小间隔（500ms），避免连点风暴且不受挂钟回拨影响。
+func sasShouldThrottle(now time.Time) bool {
+	// 仅用 time.Since/Sub 的单调差值，+1 保证首次标记非零。
+	cur := int64(now.Sub(sasEpoch)) + 1
+	if cur < 1 {
+		cur = 1
+	}
+	for {
+		prev := sasLastSentNs.Load()
+		if prev > 0 && cur >= prev && time.Duration(cur-prev) < sasMinInterval {
+			return true
+		}
+		if sasLastSentNs.CompareAndSwap(prev, cur) {
+			return false
+		}
+	}
+}
+
+// resolveSASCall 根据组策略位掩码与进程权限决定 SendSAS 的 AsUser 参数；不满足前置条件时返回明确错误。
+func resolveSASCall(policy uint64, policyErr error, hasTcb, hasUIAccess bool) (uintptr, error) {
+	if hasTcb {
+		if policyErr == nil && (policy&softwareSASMaskServices) == 0 {
+			return 0, fmt.Errorf("SendSAS 被系统策略禁止：组策略「交互式登录: 在不登录的情况下发送安全注意序列」未允许服务发送 SAS"+
+				"（SoftwareSASGeneration=%d，需包含服务位 1 或 3）", policy)
+		}
+		return 0, nil // AsUser=FALSE：服务路径
+	}
+	if hasUIAccess {
+		if policyErr == nil && (policy&softwareSASMaskApps) == 0 {
+			return 0, fmt.Errorf("SendSAS 被系统策略禁止：组策略未允许辅助功能应用发送 SAS"+
+				"（SoftwareSASGeneration=%d，需包含应用位 2 或 3）", policy)
+		}
+		return 1, nil // AsUser=TRUE：uiAccess 应用路径
+	}
+	if policyErr == nil && policy == 0 {
+		return 0, fmt.Errorf("SendSAS 被系统策略禁止：SoftwareSASGeneration=0（请以 `remote service` 运行并将策略设为 1 或 3）")
+	}
+	return 0, errors.New("SendSAS 需要 SeTcbPrivilege（或具备 uiAccess 的签名应用）；请以 `remote service`（LocalSystem）方式运行 share")
+}
+
 // winSendSAS 请求 winlogon 合成一次 Ctrl+Alt+Del。
 func winSendSAS() error {
 	policy, policyErr := softwareSASGeneration()
-	if policyErr == nil && policy < softwareSASGenServices {
-		return fmt.Errorf("SendSAS 被系统策略禁止：组策略「交互式登录: 在不登录的情况下发送安全注意序列」未允许服务发送 SAS"+
-			"（SoftwareSASGeneration=%d，需为 2 或 3）", policy)
+	// 先尝试启用 SeTcbPrivilege（LocalSystem 令牌默认持有但处于 Disabled 状态），再结合策略位掩码校验。
+	hasTcb := enableTcbPrivilege()
+	hasUI := false
+	if !hasTcb {
+		hasUI = tokenHasUIAccess()
+	}
+	asUser, err := resolveSASCall(policy, policyErr, hasTcb, hasUI)
+	if err != nil {
+		return err
 	}
 	d, err := sasDLL()
 	if err != nil {
 		return fmt.Errorf("加载 sas.dll 失败: %w", err)
 	}
 	proc := d.NewProc("SendSAS")
-	// SendSAS(AsUser=FALSE)：按 SYSTEM 身份发送，锁定/登录界面（Winlogon 桌面）都能收到。
-	if r, _, e := proc.Call(0); r == 0 {
-		if !enableTcbPrivilege() {
-			return fmt.Errorf("SendSAS 失败：%v（需要 SeTcbPrivilege；share 以 `remote service` 方式运行才能发送 Ctrl+Alt+Del）", e)
-		}
-		return fmt.Errorf("SendSAS 失败：%v（进程已具备 SeTcbPrivilege，请确认组策略允许发送安全注意序列）", e)
+	if err := proc.Find(); err != nil {
+		return fmt.Errorf("查找 SendSAS 入口失败: %w", err)
 	}
+	if sasShouldThrottle(time.Now()) {
+		return nil
+	}
+	// Win32 原型为 VOID WINAPI SendSAS(BOOL AsUser)，无返回值；不得拿 RAX 残留值判成败。
+	_, _, _ = proc.Call(asUser)
 	return nil
 }
 
+// tokenHasUIAccess 查询当前进程令牌是否开启 TokenUIAccess（SendSAS(TRUE) 的硬门槛）。
+func tokenHasUIAccess() bool {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return false
+	}
+	defer tok.Close()
+	var uiAccess uint32
+	var retLen uint32
+	if err := windows.GetTokenInformation(
+		tok,
+		windows.TokenUIAccess,
+		(*byte)(unsafe.Pointer(&uiAccess)),
+		uint32(unsafe.Sizeof(uiAccess)),
+		&retLen,
+	); err != nil {
+		return false
+	}
+	return uiAccess != 0
+}
+
 // enableTcbPrivilege 尝试在当前进程令牌上启用 SeTcbPrivilege（已是 LocalSystem 时
-// 该权限默认存在但未启用）。返回是否成功，仅用于拼错误提示，不影响成功路径。
+// 该权限默认存在但未启用）。必须使用 TOKEN_ADJUST_PRIVILEGES 打开令牌，并严格校验
+// GetLastError() == ERROR_SUCCESS，避免把 ERROR_NOT_ALL_ASSIGNED 误判为成功。
 func enableTcbPrivilege() bool {
-	tok, err := windows.OpenCurrentProcessToken()
-	if err != nil {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(
+		windows.CurrentProcess(),
+		windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY,
+		&tok,
+	); err != nil {
 		return false
 	}
 	defer tok.Close()
@@ -94,7 +174,15 @@ func enableTcbPrivilege() bool {
 			Attributes: windows.SE_PRIVILEGE_ENABLED,
 		}},
 	}
-	return windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil) == nil
+	r1, _, e1 := pAdjustPrivs.Call(
+		uintptr(tok),
+		0,
+		uintptr(unsafe.Pointer(&tp)),
+		0,
+		0,
+		0,
+	)
+	return r1 != 0 && e1 == windows.ERROR_SUCCESS
 }
 
 // tokenLUID 查询指定权限名对应的 LUID；未持有该权限时返回错误。
