@@ -723,7 +723,39 @@ func reconnectPeer(ctx context.Context, client *MCPClient, code, server string, 
 
 func (s *Server) upgradeProgress(message string) {
 	message = strings.ReplaceAll(strings.ReplaceAll(message, "\r", " "), "\n", " ")
+	s.AppendLog("upgrade", message)
 	s.broadcast("event: upgrade-progress\ndata: " + message + "\n")
+}
+
+func (s *Server) snapshotUpgradeConn(w http.ResponseWriter) (
+	client *MCPClient, oldCode, oldServer string, oldNoAuth bool, oldMinProto, peerVersion, peerHost, effectiveServer, defaultServer string, ok bool,
+) {
+	s.mu.Lock()
+	client = s.client
+	connected := s.connected
+	oldCode, oldServer, oldNoAuth, oldMinProto = s.lastCode, s.lastServer, s.lastNoAuth, s.lastMinProto
+	peerVersion, peerHost, effectiveServer = s.peerVersion, s.peerHost, s.effectiveSrv
+	defaultServer = s.defaultServer
+	if s.lastIgnoreDefault {
+		defaultServer = ""
+	}
+	if effectiveServer == "" {
+		if oldServer != "" {
+			effectiveServer = oldServer
+		} else {
+			effectiveServer = defaultServer
+		}
+	}
+	s.mu.Unlock()
+	if !connected || client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "当前未连接 share"})
+		return nil, "", "", false, "", "", "", "", "", false
+	}
+	if oldNoAuth {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "standalone/no-auth 暂不支持通道内升级"})
+		return nil, "", "", false, "", "", "", "", "", false
+	}
+	return client, oldCode, oldServer, oldNoAuth, oldMinProto, peerVersion, peerHost, effectiveServer, defaultServer, true
 }
 
 func (s *Server) rejectWhileUpgrading(w http.ResponseWriter) bool {
@@ -750,26 +782,8 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.upgrading.Store(false)
 
-	s.mu.Lock()
-	client := s.client
-	connected := s.connected
-	oldCode, oldServer, oldNoAuth, oldMinProto := s.lastCode, s.lastServer, s.lastNoAuth, s.lastMinProto
-	peerVersion, peerHost, effectiveServer := s.peerVersion, s.peerHost, s.effectiveSrv
-	defaultServer := s.defaultServer
-	if effectiveServer == "" {
-		if oldServer != "" {
-			effectiveServer = oldServer
-		} else {
-			effectiveServer = defaultServer
-		}
-	}
-	s.mu.Unlock()
-	if !connected || client == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "当前未连接 share"})
-		return
-	}
-	if oldNoAuth {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "standalone/no-auth 暂不支持通道内升级"})
+	client, oldCode, oldServer, oldNoAuth, oldMinProto, peerVersion, peerHost, effectiveServer, defaultServer, ok := s.snapshotUpgradeConn(w)
+	if !ok {
 		return
 	}
 
@@ -813,6 +827,12 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	s.executeProbedUpgrade(ctx, w, client, localPath, header.Filename, probe, oldCode, oldServer, oldNoAuth, oldMinProto, effectiveServer, defaultServer, "")
+}
+
+func (s *Server) executeProbedUpgrade(ctx context.Context, w http.ResponseWriter, client *MCPClient,
+	localPath, filename string, probe remoteProcessProbe,
+	oldCode, oldServer string, oldNoAuth bool, oldMinProto, effectiveServer, defaultServer, verifiedSHA string) {
 	// 服务监管的 share 不能走 make-before-break：服务看到子进程退出会再拉起一个，
 	// 升级器自己起的候选会与它并存（正是多进程的来源）。改走「过渡 share 接管通道 →
 	// 换文件 → 结束旧子进程（监管拉起新版）→ 读回协助码」。这一段在探测之后立刻分流，
@@ -841,7 +861,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		if svcName != "" {
 			svc.Name = svcName
 		}
-		s.handleServiceUpgrade(ctx, w, client, localPath, header.Filename, probe, svc, oldCode, oldServer, oldNoAuth, oldMinProto, effectiveServer, defaultServer)
+		s.handleServiceUpgrade(ctx, w, client, localPath, filename, probe, svc, oldCode, oldServer, oldNoAuth, oldMinProto, effectiveServer, defaultServer, verifiedSHA)
 		return
 	}
 	packageArch, err := inspectUpgradeBinary(localPath, probe.OS)
@@ -928,14 +948,24 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 			s.upgradeProgress("清理远端升级暂存目录失败（可手动删除 " + upgradeDir + "）: " + err.Error())
 		}
 	}()
-	s.upgradeProgress("正在分块上传 " + header.Filename)
+	var localSize int64
+	if st, statErr := os.Stat(localPath); statErr == nil {
+		localSize = st.Size()
+	}
+	s.AppendLog("upgrade", fmt.Sprintf("开始分块上传 %s（%.1f MiB）到 %s", filename, float64(localSize)/(1<<20), remoteBinary))
+	s.upgradeMeter("upload", 0, 0, localSize, "正在分块上传 "+filename)
+	s.beginUpgradeUploadTrack(remoteBinary, filename, localSize)
 	var transfer struct {
 		Bytes int64 `json:"bytes"`
 	}
-	if err := callRemoteJSON(ctx, client, "upload_file", map[string]any{"local_path": localPath, "remote_path": remoteBinary}, &transfer); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上传升级包失败，old 通道仍保留: " + err.Error()})
+	uploadErr := callRemoteJSON(ctx, client, "upload_file", map[string]any{"local_path": localPath, "remote_path": remoteBinary}, &transfer)
+	s.endUpgradeUploadTrack()
+	if uploadErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上传升级包失败，old 通道仍保留: " + uploadErr.Error()})
 		return
 	}
+	s.AppendLog("upgrade", fmt.Sprintf("上传完成 %s（%d 字节）", filename, transfer.Bytes))
+	s.upgradeMeter("stage", 100, localSize, localSize, "上传完成，正在校验远端二进制")
 	if probe.OS == "linux" {
 		if _, err := execRemote(ctx, client, []string{"chmod", "0755", remoteBinary}); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "设置升级包执行权限失败: " + err.Error()})
@@ -1113,10 +1143,14 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	s.upgrading.Store(false) // 先开放普通 API，随后 connected 事件触发的 loadDrives 才能成功。
 	s.broadcast("event: connected\n")
-	s.upgradeProgress("升级完成")
+	s.upgradeMeter("done", 100, 0, 0, "升级完成")
+	s.AppendLog("upgrade", fmt.Sprintf("升级完成：%s → %s", probe.Version, candidateVersion))
 	result := map[string]any{
 		"ok": true, "current_version": probe.Version, "new_version": candidateVersion,
 		"peer_version": newMeta.PeerVersion, "replaced_path": probe.Exe,
+	}
+	if verifiedSHA != "" {
+		result["sha256"] = verifiedSHA
 	}
 	if killErr != nil {
 		result["warning"] = "新通道已接管且文件已替换，但终止 old PID 失败: " + killErr.Error()

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -89,10 +90,65 @@ func NewMCPClient(binPath string, args []string) (*MCPClient, error) {
 // 用于把页面能力等「只有持有页面的进程才知道」的信息传给 cli——走环境变量而非命令行旗标，
 // 旧版 cli 不认识也能正常启动（见 helpSpawnEnv）。
 func NewMCPClientEnv(binPath string, args, extraEnv []string) (*MCPClient, error) {
+	return NewMCPClientWithStderr(binPath, args, extraEnv, nil)
+}
+
+// mergeChildEnv 将 extraEnv（"K=V"）合并进父进程环境变量：同名键会覆盖旧值，
+// 值为空（"K="）时直接剔除该变量，避免父进程环境变量（如 REMOTE_RELAY_SERVER）在
+// 用户关闭「自定义中转」后仍泄漏给子进程。
+func mergeChildEnv(base, extra []string) []string {
+	if len(extra) == 0 {
+		return append([]string(nil), base...)
+	}
+	remove := make(map[string]struct{}, len(extra))
+	addVal := make(map[string]string, len(extra))
+	var addOrder []string
+	for _, kv := range extra {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		uk := strings.ToUpper(k)
+		remove[uk] = struct{}{}
+		if v == "" {
+			delete(addVal, uk)
+			continue
+		}
+		if _, seen := addVal[uk]; !seen {
+			addOrder = append(addOrder, uk)
+		}
+		addVal[uk] = kv
+	}
+	out := make([]string, 0, len(base)+len(addVal))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, drop := remove[strings.ToUpper(k)]; drop {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, uk := range addOrder {
+		if kv, ok := addVal[uk]; ok {
+			out = append(out, kv)
+			delete(addVal, uk)
+		}
+	}
+	return out
+}
+
+// NewMCPClientWithStderr 与 NewMCPClientEnv 相同，但可通过 onStderr 逐行接收子进程 stderr
+// （同时继续镜像到 os.Stderr），供 WebUI 汇聚日志与解析实时上传进度。
+// 直接把自定义 io.Writer 赋给 cmd.Stderr（而非 StderrPipe + 独立 goroutine），
+// 由 os/exec 负责在 cmd.Wait() 返回前完整排空，避免管道竞态与超长行阻塞死锁。
+func NewMCPClientWithStderr(binPath string, args, extraEnv []string, onStderr func(line string)) (*MCPClient, error) {
 	full := append([]string{"help", "--mcp-stdio"}, args...)
 	cmd := exec.Command(binPath, full...)
-	cmd.Env = append(os.Environ(), extraEnv...)
-	cmd.Stderr = os.Stderr // 子进程日志直接打到我们的 stderr，便于排查
+	cmd.Env = mergeChildEnv(os.Environ(), extraEnv)
+	if onStderr != nil {
+		cmd.Stderr = newLineCallbackWriter(os.Stderr, onStderr)
+	} else {
+		cmd.Stderr = os.Stderr // 子进程日志直接打到我们的 stderr，便于排查
+	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

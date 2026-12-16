@@ -25,6 +25,7 @@ import (
 
 	"github.com/remote-assist/tool/internal/gui/assets"
 	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/version"
 )
 
 // connectTotalTimeout 一次连接（含最多一次降级重试）的总时限。
@@ -34,6 +35,7 @@ var connectTotalTimeout = 45 * time.Second // 变量仅为便于测试缩短
 type Server struct {
 	binPath       string
 	defaultServer string
+	cliVersion    string // 本地 help cli 版本（优先读 buildinfo，启动时可由 SetCLIVersion 补充）
 	token         string // 启动时随机生成，见 guard
 
 	mu         sync.Mutex
@@ -46,9 +48,10 @@ type Server struct {
 	serverArgs []string
 
 	// 守护：缓存最近一次成功的连接参数，子进程意外退出时自动重连
-	lastCode     string
-	lastServer   string
-	lastNoAuth   bool
+	lastCode          string
+	lastServer        string
+	lastNoAuth        bool
+	lastIgnoreDefault bool
 	connectCancel context.CancelFunc // 正在建立中的 /api/connect，被新连接/取消顶替时调用
 	dropClient      *MCPClient // 与 dropWhy 配对：哪条 client 是因何被 watchPeer 主动关闭的
 	dropWhy         dropInfo
@@ -79,9 +82,22 @@ type Server struct {
 	inputNoticeAt time.Time // 提示产生的时刻，超过 TTL 丢弃
 	inputClient   any       // 测试注入用的 DispatchTool 实现；生产恒为 nil
 
-	// SSE 广播
-	sseMu   sync.Mutex
-	sseSubs map[chan string]struct{}
+	// SSE 广播与日志中心（控制事件与高频日志分离队列，防止日志刷屏挤丢连接状态/升级事件）
+	sseMu      sync.Mutex
+	sseSubs    map[chan string]struct{}
+	sseLogSubs map[chan string]struct{}
+	logs       *logHub
+
+	// 升级上传进度跟踪（解析 CLI stderr 的 [upload] 进度行推送给前端进度条）
+	uploadTrackMu   sync.Mutex
+	uploadTrackPath string
+	uploadTrackName string
+	uploadTrackSize int64
+
+	// 一键升级配置（默认走官方 GitHub Releases，测试可覆盖）
+	upgradeReleaseBase string
+	upgradeCacheDir    string
+	upgradeHTTPClient  *http.Client
 }
 
 type previewLoad struct {
@@ -92,15 +108,36 @@ type previewLoad struct {
 // NewServer 创建一个 GUI 后端。binPath 为 remote 可执行文件路径。defaultServer 是 GUI 进程的 REMOTE_RELAY_SERVER，
 // 只有空白时当作没设（同 CLI，spec 6.1）。
 func NewServer(binPath, defaultServer string) *Server {
-	return &Server{
+	s := &Server{
 		binPath:       binPath,
 		defaultServer: strings.TrimSpace(defaultServer),
+		cliVersion:    localCandidateVersion(binPath),
 		token:         randomToken(),
 		inputSem:      make(chan struct{}, 6),
 		sseSubs:       make(map[chan string]struct{}),
+		sseLogSubs:    make(map[chan string]struct{}),
 		previewCache:  defaultPreviewCacheDir(),
 		previewLoads:  make(map[string]*previewLoad),
 	}
+	s.logs = newLogHub(s.broadcastLog)
+	return s
+}
+
+// CLIVersion 返回已知的本地 help CLI 版本号。
+func (s *Server) CLIVersion() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.helpVersion != "" {
+		return s.helpVersion
+	}
+	return s.cliVersion
+}
+
+// SetCLIVersion 由调用方（cmd/gui）设置本地 help CLI 的版本号（当 buildinfo 读不到时作为兜底）。
+func (s *Server) SetCLIVersion(v string) {
+	s.mu.Lock()
+	s.cliVersion = strings.TrimSpace(v)
+	s.mu.Unlock()
 }
 
 // Token 返回本次进程的访问令牌。调用方（cmd/gui）要把它拼进首页 URL 交给浏览器。
@@ -135,7 +172,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/download", s.handleDownload)
 	mux.HandleFunc("/api/preview", s.handlePreview)
 	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/logs", s.handleLogs)
 	mux.HandleFunc("/api/upgrade", s.handleUpgrade)
+	mux.HandleFunc("/api/upgrade/auto", s.handleUpgradeAuto)
 	return s.guard(mux)
 }
 
@@ -561,9 +600,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	client := s.client
 	connected := s.connected
+	cliVer := s.helpVersion
+	if cliVer == "" {
+		cliVer = s.cliVersion
+	}
 	result := map[string]any{
 		"ok": connected, "connected": connected, "server": s.effectiveSrv, "default_server": s.defaultServer, "session_id": s.sessionID,
-		"peer_host": s.peerHost, "peer_version": s.peerVersion, "help_version": s.helpVersion, "p2p": s.p2p,
+		"peer_host": s.peerHost, "peer_version": s.peerVersion, "help_version": s.helpVersion, "cli_version": cliVer,
+		"webui_version": version.Info(), "p2p": s.p2p,
 		"p2p_path":      s.p2pPath,
 		"proto_version": s.protoVersion,
 	}
@@ -636,6 +680,18 @@ func (s *Server) broadcast(msg string) {
 	}
 }
 
+func (s *Server) broadcastLogEvent(msg string) {
+	msg = normalizeSSEEvent(msg)
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	for ch := range s.sseLogSubs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -669,6 +725,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), connectTotalTimeout)
 	defer cancel()
 	s.mu.Lock()
+	if s.upgrading.Load() {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "正在升级远端 share，请稍候完成"})
+		return
+	}
 	if s.client != nil {
 		s.client.Close()
 		s.client = nil
@@ -690,11 +751,16 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
+	effDefault := s.defaultServer
+	if req.IgnoreDefaultServer {
+		effDefault = ""
+	}
 	// bootstrap 模式：子进程进入等待 connect 工具的状态，不预先传 --code / --no-auth，
 	// 否则会走 NewHelpModeMCP（无 connect 工具）。server/code/no_auth 全部通过 connect
 	// 工具传入，支持动态连接与重连。
-	mc, err := NewMCPClientEnv(s.binPath, helpSpawnArgs(req.Server, s.defaultServer), helpSpawnEnv())
+	mc, err := NewMCPClientWithStderr(s.binPath, helpSpawnArgs(req.Server, effDefault), helpSpawnEnvWith(req.IgnoreDefaultServer), s.handleCLILogLine)
 	if err != nil {
+		s.AppendLog("webui", "启动 CLI 子进程失败: "+err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -724,7 +790,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	policy := fallbackPolicy{
 		MinProto:    req.MinProto,
 		AllowLegacy: req.AllowLegacy,
-		LAN:         isLANRelay(req.Server, s.defaultServer),
+		LAN:         isLANRelay(req.Server, effDefault),
 	}
 	call := func(c context.Context, minProto string) (json.RawMessage, error) {
 		return mc.CallTool(c, "connect", connectToolArgs(req.Code, req.Server, req.NoAuth, minProto))
@@ -757,8 +823,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.client = mc
 	s.connected = true
+	s.lastIgnoreDefault = req.IgnoreDefaultServer
 	// 缓存连接参数，供子进程意外退出时自动重连；降级后沿用 min_proto=1，避免每次重连先失败一次
 	s.recordConnectMetadata(out.Raw, req.Code, req.Server, req.NoAuth, out.MinProto)
+	logHost, logPeerVer, logHelpVer, logSrv := s.peerHost, s.peerVersion, s.helpVersion, s.effectiveSrv
 	if !s.guardStarted {
 		s.guardStarted = true
 		go s.guardLoop()
@@ -766,6 +834,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	go s.watchPeer(context.Background(), mc) // 对端静默消失时主动发现并触发重连
 
+	s.AppendLog("webui", fmt.Sprintf("已连接对端 %s（share %s / help %s / relay %s）", logHost, logPeerVer, logHelpVer, logSrv))
 	s.broadcast("event: connected\n")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": json.RawMessage(out.Raw), "fallback": out.FellBack})
 }
@@ -775,6 +844,11 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	if s.upgrading.Load() {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "正在升级远端 share，请稍候完成"})
+		return
+	}
 	// 无条件自增：即便守护线程已把 client 清成 nil，用户"保持断开"的意图也必须让正在
 	// 途中的自动重连作废，否则重连会把连接凭空恢复。
 	s.connGen++
@@ -793,6 +867,7 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 		s.connectedAt = time.Time{}
 	}
 	s.mu.Unlock()
+	s.AppendLog("webui", "已断开连接")
 	s.broadcast("event: disconnected\n")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -838,6 +913,7 @@ func (s *Server) guardLoop() {
 			continue
 		}
 
+		s.AppendLog("webui", fmt.Sprintf("连接中断（%s），正在尝试自动重连…", why.Text))
 		s.broadcast(sseEventWithInfo("reconnecting", why, nil))
 		outcome, why := s.autoReconnect(why, func() reconnectOutcome {
 			return s.tryReconnect(gen, code, server, noAuth, minProto)
@@ -845,6 +921,7 @@ func (s *Server) guardLoop() {
 		// reconnectSuperseded：用户在退避/连接期间自己接管了连接（主动断开或改连别的
 		// share）。别再广播 lost 盖掉用户当前看到的状态；仅在重连确实彻底失败时才报 lost。
 		if outcome == reconnectFailed {
+			s.AppendLog("webui", fmt.Sprintf("自动重连失败（%s）：%s", why.Text, why.Hint))
 			s.broadcast(sseEventWithInfo("lost", why, nil))
 		}
 	}
@@ -916,6 +993,10 @@ func (s *Server) tryReconnect(gen uint64, code, server string, noAuth bool, minP
 	s.mu.Lock()
 	binPath := s.binPath
 	defSrv := s.defaultServer
+	ignoreDef := s.lastIgnoreDefault
+	if ignoreDef {
+		defSrv = ""
+	}
 	superseded := s.connGen != gen
 	s.mu.Unlock()
 	// 用户已接管：连子进程都不必建。
@@ -923,7 +1004,7 @@ func (s *Server) tryReconnect(gen uint64, code, server string, noAuth bool, minP
 		return reconnectSuperseded
 	}
 
-	client, err := NewMCPClientEnv(binPath, helpSpawnArgs(server, defSrv), helpSpawnEnv())
+	client, err := NewMCPClientWithStderr(binPath, helpSpawnArgs(server, defSrv), helpSpawnEnvWith(ignoreDef), s.handleCLILogLine)
 	if err != nil {
 		return reconnectFailed
 	}
@@ -1083,14 +1164,23 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	ch := make(chan string, 16)
+	ch := make(chan string, 64)
+	logCh := make(chan string, 128)
 	s.sseMu.Lock()
+	if s.sseSubs == nil {
+		s.sseSubs = make(map[chan string]struct{})
+	}
+	if s.sseLogSubs == nil {
+		s.sseLogSubs = make(map[chan string]struct{})
+	}
 	s.sseSubs[ch] = struct{}{}
+	s.sseLogSubs[logCh] = struct{}{}
 	s.sseMu.Unlock()
 
 	defer func() {
 		s.sseMu.Lock()
 		delete(s.sseSubs, ch)
+		delete(s.sseLogSubs, logCh)
 		s.sseMu.Unlock()
 	}()
 
@@ -1102,11 +1192,22 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
+		// 优先排空控制事件队列，避免大量日志刷屏延迟 connected/lost/upgrade-meter 等状态推送。
+		select {
+		case msg := <-ch:
+			fmt.Fprintf(w, "%s\n", msg)
+			flusher.Flush()
+			continue
+		default:
+		}
 		select {
 		case <-r.Context().Done():
 			return
 		case msg := <-ch:
 			fmt.Fprintf(w, "%s\n", msg) // msg 已以换行结尾，再补一个空行作为事件结束
+			flusher.Flush()
+		case msg := <-logCh:
+			fmt.Fprintf(w, "%s\n", msg)
 			flusher.Flush()
 		case <-ticker.C:
 			fmt.Fprintf(w, "event: ping\n\n")
@@ -1138,11 +1239,20 @@ const frontendCapsEnv = "REMOTE_FRONTEND_CAPS"
 
 // helpSpawnEnv 返回追加到 help 子进程环境里的变量。页面能力由本进程声明，子进程不自己猜。
 func helpSpawnEnv() []string {
-	caps := frontendCapabilities()
-	if len(caps) == 0 {
-		return nil
+	return helpSpawnEnvWith(false)
+}
+
+// helpSpawnEnvWith 同 helpSpawnEnv；当 ignoreDefaultServer 为真时清除子进程继承的
+// REMOTE_RELAY_SERVER，确保在前端关闭「自定义中转」后子进程真正按自动模式连接。
+func helpSpawnEnvWith(ignoreDefaultServer bool) []string {
+	var env []string
+	if caps := frontendCapabilities(); len(caps) > 0 {
+		env = append(env, frontendCapsEnv+"="+strings.Join(caps, ","))
 	}
-	return []string{frontendCapsEnv + "=" + strings.Join(caps, ",")}
+	if ignoreDefaultServer {
+		env = append(env, "REMOTE_RELAY_SERVER=")
+	}
+	return env
 }
 
 // helpSpawnArgs 是 help --mcp-stdio 子进程的额外参数。服务器栏填了地址（server）就带 --server；没填时 GUI 自己设了

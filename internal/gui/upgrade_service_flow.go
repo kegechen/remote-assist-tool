@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -45,7 +46,7 @@ func decodeCodeFile(raw string, out *upgradeCodeFile) error {
 // 运行，systemctl stop/start 需要 root/polkit，所以两个平台都只杀主进程、交给监管拉起。
 func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter, client *MCPClient,
 	localPath, filename string, probe remoteProcessProbe, svc *serviceIdentity,
-	oldCode, oldServer string, oldNoAuth bool, oldMinProto, effectiveServer, defaultServer string) {
+	oldCode, oldServer string, oldNoAuth bool, oldMinProto, effectiveServer, defaultServer, verifiedSHA string) {
 
 	packageArch, err := inspectUpgradeBinary(localPath, probe.OS)
 	if err != nil {
@@ -100,14 +101,24 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 		_ = removeRemoteUpgradeDir(cleanCtx, client, probe.OS, upgradeDir)
 	}()
 
-	s.upgradeProgress("正在上传 " + filename)
+	var localSize int64
+	if st, statErr := os.Stat(localPath); statErr == nil {
+		localSize = st.Size()
+	}
+	s.AppendLog("upgrade", fmt.Sprintf("开始分块上传 %s（%.1f MiB）到 %s（服务模式）", filename, float64(localSize)/(1<<20), candidate))
+	s.upgradeMeter("upload", 0, 0, localSize, "正在上传 "+filename)
+	s.beginUpgradeUploadTrack(candidate, filename, localSize)
 	var transfer struct {
 		Bytes int64 `json:"bytes"`
 	}
-	if err := callRemoteJSON(ctx, client, "upload_file", map[string]any{"local_path": localPath, "remote_path": candidate}, &transfer); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上传升级包失败，服务未改动: " + err.Error()})
+	uploadErr := callRemoteJSON(ctx, client, "upload_file", map[string]any{"local_path": localPath, "remote_path": candidate}, &transfer)
+	s.endUpgradeUploadTrack()
+	if uploadErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上传升级包失败，服务未改动: " + uploadErr.Error()})
 		return
 	}
+	s.AppendLog("upgrade", fmt.Sprintf("上传完成 %s（%d 字节）", filename, transfer.Bytes))
+	s.upgradeMeter("stage", 100, localSize, localSize, "上传完成，正在校验远端二进制")
 	if probe.OS == "linux" {
 		if _, err := execRemote(ctx, client, []string{"chmod", "0755", candidate}); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "设置升级包执行权限失败: " + err.Error()})
@@ -251,11 +262,15 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 	s.mu.Unlock()
 	s.upgrading.Store(false)
 	s.broadcast("event: connected\n")
-	s.upgradeProgress("升级完成")
+	s.upgradeMeter("done", 100, 0, 0, "升级完成")
+	s.AppendLog("upgrade", fmt.Sprintf("服务 %s 升级完成：%s → %s", svc.Name, probe.Version, candidateVersion))
 	result := map[string]any{
 		"ok": true, "current_version": probe.Version, "new_version": candidateVersion,
 		"peer_version": svcMeta.PeerVersion, "replaced_path": probe.Exe,
 		"service": svc.Name, "new_code": serviceCode.Code,
+	}
+	if verifiedSHA != "" {
+		result["sha256"] = verifiedSHA
 	}
 	if cleanupNote != "" {
 		result["warning"] = strings.TrimPrefix(cleanupNote, "；")

@@ -7,181 +7,223 @@ var IndexHTML = []byte(`<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Remote Assist GUI</title>
 <style>
-/* ===== 设计 token：扁平玻璃 + 三套主题（浅色/灰色/深色），由 html[data-theme] 切换 ===== */
+/* ===== 设计 token：VS Code Modern 一体式工作台 + 三套主题（浅色/灰色/深色），由 html[data-theme] 切换 ===== */
 :root{
   --ui:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;
   --mono:"Cascadia Mono","JetBrains Mono",Consolas,"Microsoft YaHei UI","Microsoft YaHei",monospace;
-  --blur:blur(18px) saturate(140%);
-  --r-lg:16px;--r-md:10px;--r-sm:8px;--gap:12px;
-  /* 深色（默认，JS 未执行时的兜底） */
+  --r-lg:6px;--r-md:5px;--r-sm:4px;--gap:0px;
+  /* 深色（Dark Modern，默认） */
   color-scheme:dark;
-  --bg:#101113;
-  --glow1:rgba(255,255,255,.055);--glow2:rgba(255,255,255,.035);--glow3:rgba(255,255,255,.03);
-  --text:#e6e7ea;--muted:#b4b8bf;--dim:#8d9199;
-  --accent:#b9c0cc;--accent-ink:#121316;--accent-rgb:185,192,204;
-  --ok:#7fd18b;--ok-rgb:127,209,139;--err:#f0869a;--err-rgb:240,134,154;--warn:#e8c56d;--warn-rgb:232,197,109;--ok-ink:#0b1a10;
-  --glass:rgba(34,35,39,.62);--pop:rgba(40,41,46,.88);--glass-solid:#1f2023;--pop-solid:#26272b;
-  --fill:rgba(255,255,255,.06);--fill-hover:rgba(255,255,255,.11);--field:rgba(0,0,0,.28);--well:#0b0b0c;
-  --line:rgba(255,255,255,.09);--line-hi:rgba(255,255,255,.2);--hl:rgba(255,255,255,.07);
-  --shadow:0 10px 32px rgba(0,0,0,.4);
-  --brand1:#c9cfda;--brand2:#7e8794;--drv:#b7a5df;--toast-bg:#2b2024;
-  --term-bg:#0c0d0f;--term-fg:#e2e4e8;--term-dim:#8d9199;--term-green:#7fd18b;--term-red:#f0869a;--term-yellow:#e8c56d;--term-blue:#b9c0cc;
+  --bg:#181818;--bar-bg:#181818;--side-bg:#181818;--tab-bg:#181818;--editor-bg:#1f1f1f;--panel-bg:#181818;
+  --text:#d4d4d4;--text-hi:#ffffff;--muted:#9d9d9d;--dim:#7d7d7d;
+  --accent:#0078d4;--accent-hi:#3794ff;--accent-ink:#ffffff;--accent-rgb:55,148,255;
+  --ok:#4ec970;--ok-rgb:78,201,112;--err:#f14c4c;--err-rgb:241,76,76;--warn:#cca700;--warn-rgb:204,167,0;--ok-ink:#0b1a10;
+  --glass:#1f1f1f;--pop:#252526;--glass-solid:#252526;--pop-solid:#252526;
+  --fill:rgba(255,255,255,.055);--fill-hover:rgba(255,255,255,.11);--field:#252526;--well:#141414;
+  --line:#2b2b2b;--line-hi:#3e3e42;--hl:transparent;
+  --shadow:0 6px 20px rgba(0,0,0,.42);
+  --brand1:#4ea1ff;--brand2:#0078d4;--drv:#b180d7;--toast-bg:#2a1d1f;
+  --term-bg:#181818;--term-fg:#cccccc;--term-dim:#7d7d7d;--term-green:#4ec970;--term-red:#f14c4c;--term-yellow:#cca700;--term-blue:#3794ff;
 }
 :root[data-theme=gray]{
   color-scheme:dark;
-  --bg:#2b2d30;
-  --glow1:rgba(255,255,255,.05);--glow2:rgba(255,255,255,.035);--glow3:rgba(255,255,255,.03);
-  --text:#e8e9eb;--muted:#bcbfc4;--dim:#a3a7ae;
-  --accent:#c9cdd4;--accent-ink:#1f2124;--accent-rgb:201,205,212;
-  --ok:#86d493;--ok-rgb:134,212,147;--err:#f28fa0;--err-rgb:242,143,160;--warn:#ebcb7a;--warn-rgb:235,203,122;--ok-ink:#0b1a10;
-  --glass:rgba(60,62,66,.66);--pop:rgba(66,68,73,.92);--glass-solid:#3a3c40;--pop-solid:#424449;
-  --fill:rgba(255,255,255,.07);--fill-hover:rgba(255,255,255,.12);--field:rgba(0,0,0,.2);--well:#1f2022;
-  --line:rgba(255,255,255,.12);--line-hi:rgba(255,255,255,.24);--hl:rgba(255,255,255,.09);
-  --shadow:0 10px 28px rgba(0,0,0,.3);
-  --brand1:#d3d7de;--brand2:#8b929d;--drv:#c0b0e6;--toast-bg:#40303a;
-  --term-bg:#1f2022;--term-fg:#e1e3e6;--term-dim:#a3a7ae;--term-green:#86d493;--term-red:#f28fa0;--term-yellow:#ebcb7a;--term-blue:#c9cdd4;
+  --bg:#222428;--bar-bg:#222428;--side-bg:#222428;--tab-bg:#222428;--editor-bg:#282a2e;--panel-bg:#222428;
+  --text:#dcdfe4;--text-hi:#ffffff;--muted:#a4a9b2;--dim:#838892;
+  --accent:#3b8eea;--accent-hi:#58a6ff;--accent-ink:#ffffff;--accent-rgb:88,166,255;
+  --ok:#57c978;--ok-rgb:87,201,120;--err:#f46666;--err-rgb:244,102,102;--warn:#ddb93a;--warn-rgb:221,185,58;--ok-ink:#0b1a10;
+  --glass:#282a2e;--pop:#2d3036;--glass-solid:#2d3036;--pop-solid:#2d3036;
+  --fill:rgba(255,255,255,.06);--fill-hover:rgba(255,255,255,.12);--field:#1e2024;--well:#1a1c20;
+  --line:#34373e;--line-hi:#4a4e58;--hl:transparent;
+  --shadow:0 6px 20px rgba(0,0,0,.36);
+  --brand1:#6cb6ff;--brand2:#3b8eea;--drv:#c09ce6;--toast-bg:#36262a;
+  --term-bg:#212327;--term-fg:#dcdfe4;--term-dim:#838892;--term-green:#57c978;--term-red:#f46666;--term-yellow:#ddb93a;--term-blue:#58a6ff;
 }
 :root[data-theme=light]{
   color-scheme:light;
-  --bg:#f3f4f6;
-  --glow1:rgba(255,255,255,.95);--glow2:rgba(255,255,255,.6);--glow3:rgba(205,210,220,.3);
-  --text:#1d2025;--muted:#484d55;--dim:#656b75;
-  --accent:#3f4a5a;--accent-ink:#fff;--accent-rgb:63,74,90;
-  --ok:#17803a;--ok-rgb:23,128,58;--err:#c42b47;--err-rgb:196,43,71;--warn:#8a5a00;--warn-rgb:138,90,0;--ok-ink:#fff;
-  --glass:rgba(255,255,255,.72);--pop:rgba(255,255,255,.95);--glass-solid:#fbfbfc;--pop-solid:#fff;
-  --fill:rgba(20,25,35,.05);--fill-hover:rgba(20,25,35,.09);--field:rgba(255,255,255,.78);--well:#c4c8ce;
-  --line:rgba(20,25,35,.12);--line-hi:rgba(20,25,35,.26);--hl:rgba(255,255,255,.9);
-  --shadow:0 10px 28px rgba(30,35,45,.12);
-  --brand1:#4b5668;--brand2:#8a93a3;--drv:#6b4fb0;--toast-bg:#fff0f2;
-  --term-bg:#fbfbfc;--term-fg:#1d2025;--term-dim:#656b75;--term-green:#17803a;--term-red:#c42b47;--term-yellow:#8a5a00;--term-blue:#3f4a5a;
+  --bg:#f8f8f8;--bar-bg:#f8f8f8;--side-bg:#f8f8f8;--tab-bg:#f3f3f3;--editor-bg:#ffffff;--panel-bg:#f8f8f8;
+  --text:#333333;--text-hi:#111111;--muted:#616161;--dim:#767676;
+  --accent:#005fb8;--accent-hi:#005fb8;--accent-ink:#ffffff;--accent-rgb:0,95,184;
+  --ok:#16823c;--ok-rgb:22,130,60;--err:#c72e2e;--err-rgb:199,46,46;--warn:#9a6700;--warn-rgb:154,103,0;--ok-ink:#ffffff;
+  --glass:#ffffff;--pop:#ffffff;--glass-solid:#f3f3f3;--pop-solid:#ffffff;
+  --fill:rgba(0,0,0,.045);--fill-hover:rgba(0,0,0,.085);--field:#ffffff;--well:#e8eaed;
+  --line:#e5e5e5;--line-hi:#cecece;--hl:transparent;
+  --shadow:0 6px 20px rgba(0,0,0,.12);
+  --brand1:#0078d4;--brand2:#005fb8;--drv:#6b4fb0;--toast-bg:#fff2f2;
+  --term-bg:#ffffff;--term-fg:#333333;--term-dim:#767676;--term-green:#16823c;--term-red:#c72e2e;--term-yellow:#9a6700;--term-blue:#005fb8;
 }
-:root{--accent-soft:rgba(var(--accent-rgb),.14);--accent-line:rgba(var(--accent-rgb),.38)}
-/* 不支持 backdrop-filter 时用不透明底色兜底，保证可读 */
-@supports not ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
-  :root:root:root{--glass:var(--glass-solid);--pop:var(--pop-solid)}
-}
+:root{--accent-soft:rgba(var(--accent-rgb),.14);--accent-line:rgba(var(--accent-rgb),.45)}
 /* 切换主题时短暂打开过渡，平滑变色（由 JS 加类、150ms 后移除） */
 html.theme-anim *,html.theme-anim *::before,html.theme-anim *::after{transition:background-color .15s ease,color .15s ease,border-color .15s ease,box-shadow .15s ease,fill .15s ease,stroke .15s ease!important}
 *{box-sizing:border-box;margin:0;padding:0}
 *{scrollbar-width:thin;scrollbar-color:var(--line-hi) transparent}
 ::-webkit-scrollbar{width:10px;height:10px}
 ::-webkit-scrollbar-track{background:transparent}
-::-webkit-scrollbar-thumb{background:var(--line-hi);border-radius:5px;border:2px solid transparent;background-clip:content-box}
-::-webkit-scrollbar-thumb:hover{background:var(--dim);background-clip:content-box}
+::-webkit-scrollbar-thumb{background:rgba(128,128,128,.28);border-radius:0;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:rgba(128,128,128,.48);background-clip:content-box}
 ::-webkit-scrollbar-corner{background:transparent}
 /* 拖动分隔条时全局禁选：否则横向拖拽会把界面文字一路选中 */
 body.resizing{user-select:none;cursor:col-resize}
-html,body{height:100%;font-family:var(--ui);font-size:13px;color:var(--text);background-color:var(--bg);
-  background-image:radial-gradient(900px 600px at 8% -8%,var(--glow1),transparent 60%),radial-gradient(800px 560px at 100% 0%,var(--glow2),transparent 60%),radial-gradient(900px 600px at 70% 112%,var(--glow3),transparent 60%);
-  background-attachment:fixed}
-#app{display:flex;flex-direction:column;height:100%;padding:var(--gap);gap:var(--gap);min-width:0}
-/* 玻璃面板：半透明底 + 细描边 + 顶部高光 + 磨砂 */
-header,#tree-panel,#conn-info,#ctxmenu,#upgrade-notice{background:var(--glass);border:1px solid var(--line);box-shadow:var(--shadow),inset 0 1px 0 var(--hl)}
-header,#tree-panel,#conn-info,#ctxmenu{-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur)}
-header{position:relative;z-index:5;padding:9px 12px;border-radius:var(--r-lg);display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
-.brand{display:flex;align-items:center;gap:8px;font-weight:600;letter-spacing:.01em;margin-right:4px}
-.brand svg{width:26px;height:26px;flex:none}
-.hgrp{display:flex;align-items:center;gap:7px}
-.lbl{color:var(--dim);font-size:12px;user-select:none;white-space:nowrap}
+html,body{height:100%;font-family:var(--ui);font-size:13px;color:var(--text);background-color:var(--bg);overflow:hidden}
+#app{display:flex;flex-direction:column;height:100%;padding:0;gap:0;min-width:0;background:var(--bg)}
+/* VS Code 风格一体式区域：通过 1px 细分割线与层级底色区分，无割裂圆角大卡片 */
+#conn-info,#ctxmenu{background:var(--pop);border:1px solid var(--line-hi);box-shadow:var(--shadow)}
+header{position:relative;z-index:5;min-height:44px;padding:6px 12px;background:var(--bar-bg);border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center}
+.brand{display:flex;align-items:center;gap:8px;margin-right:6px;user-select:none}
+.brand svg{width:24px;height:24px;flex:none}
+.brand .bname{font-size:13px;font-weight:600;line-height:1.2;color:var(--text-hi);letter-spacing:.01em;white-space:nowrap}
+.hgrp{display:flex;align-items:center;gap:6px}
+.lbl{color:var(--muted);font-size:12px;user-select:none;white-space:nowrap}
 .hacts{gap:6px}
 input,select,textarea{font-family:inherit}
-header input.server,#treePath,#grepPattern,#grepRoot{background:var(--field);border:1px solid var(--line);color:var(--text);border-radius:var(--r-md);height:32px;padding:0 11px;font-size:13px;outline:0;transition:border-color .15s,box-shadow .15s}
+header input.server,#treePath,#grepPattern,#grepRoot{background:var(--field);border:1px solid var(--line-hi);color:var(--text);border-radius:var(--r-sm);height:28px;padding:0 9px;font-size:12.5px;outline:0;transition:border-color .12s,box-shadow .12s}
 header input.server{width:170px}
-header input.server:focus,#treePath:focus,#grepPattern:focus,#grepRoot:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+header input.server[hidden]{display:none}
+header input.server:focus,#treePath:focus,#grepPattern:focus,#grepRoot:focus{border-color:var(--accent-hi);box-shadow:0 0 0 1px var(--accent-hi)}
 ::placeholder{color:var(--dim);opacity:1}
-.codebox{display:inline-flex;align-items:center;cursor:text;background:var(--field);border:1px solid var(--line);border-radius:var(--r-md);padding:0 10px;height:32px;transition:border-color .15s,box-shadow .15s,opacity .15s}
-.codebox:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
-header .codebox input.cseg{width:calc(14*(1ch + .08em) + 6px);background:transparent;border:0;outline:0;padding:0;text-align:left;color:var(--text);font-family:var(--mono);font-size:13px;letter-spacing:.08em}
+.codebox{display:inline-flex;align-items:center;cursor:text;background:var(--field);border:1px solid var(--line-hi);border-radius:var(--r-sm);padding:0 9px;height:28px;transition:border-color .12s,box-shadow .12s,opacity .15s}
+.codebox:focus-within{border-color:var(--accent-hi);box-shadow:0 0 0 1px var(--accent-hi)}
+header .codebox input.cseg{width:calc(14*(1ch + .08em) + 6px);background:transparent;border:0;outline:0;padding:0;text-align:left;color:var(--text-hi);font-family:var(--mono);font-size:12.5px;letter-spacing:.08em}
 header .codebox input.cseg::placeholder{color:var(--dim);letter-spacing:.08em}
-.codebox.off,.codebox.off:focus-within{opacity:.4;border-color:var(--line);box-shadow:none}
+.codebox.off,.codebox.off:focus-within{opacity:.42;border-color:var(--line);box-shadow:none}
 .codebox.off input.cseg{cursor:not-allowed}
-/* 复选框做成小开关 */
+/* 复选框做成紧凑开关 */
 .chk{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:12px;cursor:pointer;user-select:none;white-space:nowrap}
-.chk input{appearance:none;-webkit-appearance:none;position:relative;width:26px;height:15px;border-radius:8px;background:var(--fill-hover);border:1px solid var(--line);margin:0;cursor:pointer;flex:none;transition:background .15s}
+.chk input{appearance:none;-webkit-appearance:none;position:relative;width:26px;height:15px;border-radius:8px;background:var(--fill-hover);border:1px solid var(--line-hi);margin:0;cursor:pointer;flex:none;transition:background .15s,border-color .15s}
 .chk input::after{content:"";position:absolute;left:2px;top:2px;width:9px;height:9px;border-radius:50%;background:var(--muted);transition:transform .15s,background .15s}
 .chk input:checked{background:var(--accent);border-color:transparent}
 .chk input:checked::after{transform:translateX(11px);background:var(--accent-ink)}
-.chk input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-/* 按钮：主按钮为实色强调色；.sm 为幽灵玻璃按钮；.sec 为危险态 */
-button{font-family:inherit;background:var(--accent);color:var(--accent-ink);border:1px solid transparent;height:32px;padding:0 16px;border-radius:var(--r-md);cursor:pointer;font-weight:600;font-size:13px;transition:filter .15s,background .15s,border-color .15s,transform .1s}
-button:hover{filter:brightness(1.08)}
+.chk input:focus-visible{outline:1px solid var(--accent-hi);outline-offset:2px}
+/* 按钮：VS Code 扁平紧凑桌面风 */
+button{font-family:inherit;background:var(--accent);color:var(--accent-ink);border:1px solid transparent;height:28px;padding:0 13px;border-radius:var(--r-sm);cursor:pointer;font-weight:500;font-size:12.5px;transition:filter .12s,background .12s,border-color .12s,transform .08s}
+button:hover{filter:brightness(1.1)}
 button:active{transform:translateY(1px)}
-button:disabled{opacity:.6;cursor:default}
-button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-button.sec{background:rgba(var(--err-rgb),.16);color:var(--err);border-color:rgba(var(--err-rgb),.4)}
-button.sm{background:var(--fill);color:var(--text);border-color:var(--line);height:28px;padding:0 11px;font-weight:500;font-size:12px}
+button:disabled{opacity:.55;cursor:default}
+button:focus-visible{outline:1px solid var(--accent-hi);outline-offset:1px}
+button.sec{background:rgba(var(--err-rgb),.15);color:var(--err);border-color:rgba(var(--err-rgb),.4)}
+button.sm{background:var(--fill);color:var(--text);border-color:var(--line-hi);height:26px;padding:0 10px;font-weight:500;font-size:12px}
 button.sm:hover{background:var(--fill-hover);border-color:var(--line-hi);filter:none}
-button.ghost{height:32px;padding:0 13px}
-#btnDesk{color:var(--accent);border-color:var(--accent-line);background:var(--accent-soft)}
-#themeBtn{width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;background:var(--fill);color:var(--text);border-color:var(--line)}
-#themeBtn:hover{background:var(--fill-hover);border-color:var(--line-hi);filter:none}
+button.ghost{height:28px;padding:0 11px}
+#btnDesk{color:var(--accent-hi);border-color:var(--accent-line);background:var(--accent-soft)}
+#themeBtn{width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--r-md);background:transparent;color:var(--muted);border-color:transparent}
+#themeBtn:hover{background:var(--fill-hover);border-color:var(--line);color:var(--text-hi);filter:none}
 #themeBtn svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-#themeMenu{display:none;position:fixed;z-index:1001;min-width:140px;padding:5px;border-radius:12px;background:var(--pop);border:1px solid var(--line);box-shadow:var(--shadow),inset 0 1px 0 var(--hl);-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur)}
-#themeMenu .ti{display:flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-radius:8px;font-size:12.5px;color:var(--text);cursor:pointer;white-space:nowrap;user-select:none}
-#themeMenu .ti:hover,#themeMenu .ti:focus-visible{background:var(--fill-hover);outline:0}
-#themeMenu .ti .ck{width:12px;color:var(--accent);font-weight:700;visibility:hidden}
+#themeMenu{display:none;position:fixed;z-index:1001;min-width:140px;padding:4px;border-radius:var(--r-lg);background:var(--pop);border:1px solid var(--line-hi);box-shadow:var(--shadow)}
+#themeMenu .ti{display:flex;align-items:center;gap:8px;height:28px;padding:0 10px;border-radius:var(--r-sm);font-size:12.5px;color:var(--text);cursor:pointer;white-space:nowrap;user-select:none}
+#themeMenu .ti:hover,#themeMenu .ti:focus-visible{background:var(--accent);color:var(--accent-ink);outline:0}
+#themeMenu .ti:hover .ck,#themeMenu .ti:focus-visible .ck{color:var(--accent-ink)}
+#themeMenu .ti .ck{width:12px;color:var(--accent-hi);font-weight:700;visibility:hidden}
 #themeMenu .ti[aria-checked=true]{font-weight:600}
 #themeMenu .ti[aria-checked=true] .ck{visibility:visible}
 #fSave{background:var(--ok);color:var(--ok-ink);border-color:transparent}
 #compat{margin-left:auto;display:inline-flex;align-items:center;gap:6px;color:var(--warn);font-size:12px;font-weight:500;white-space:nowrap}
 #compat[hidden]{display:none}
 #compat:not([hidden])+#status{margin-left:0}
-#status{margin-left:auto;display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 13px;border-radius:14px;background:var(--fill);border:1px solid var(--line);color:var(--muted);font-size:12px;font-weight:500}
+#status{margin-left:auto;display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:var(--r-sm);background:var(--fill);border:1px solid var(--line-hi);color:var(--muted);font-size:12px;font-weight:500}
 #status::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--dim);flex:none}
-#status.ok{background:rgba(var(--ok-rgb),.14);border-color:rgba(var(--ok-rgb),.38);color:var(--ok)}
-#status.ok::before{background:var(--ok);box-shadow:0 0 0 3px rgba(var(--ok-rgb),.2)}
-#status.ok.relay{background:var(--fill);border-color:var(--line-s);color:var(--text)}
-#status.ok.relay::before{background:var(--text);box-shadow:none}
+#status.ok{background:rgba(var(--ok-rgb),.12);border-color:rgba(var(--ok-rgb),.36);color:var(--ok)}
+#status.ok::before{background:var(--ok)}
+#status.ok.relay{background:var(--fill);border-color:var(--line-hi);color:var(--text)}
+#status.ok.relay::before{background:var(--text)}
 #status.bad{background:rgba(var(--err-rgb),.14);border-color:rgba(var(--err-rgb),.4);color:var(--err)}
 #status.bad::before{background:var(--err)}
 #status:disabled{cursor:default;opacity:1}
 #status:not(:disabled){cursor:pointer}
-#status:not(:disabled):hover{filter:brightness(1.15)}
-#conn-info{display:none;position:fixed;right:var(--gap);top:62px;width:min(340px,calc(100vw - 24px));z-index:1000;background:var(--pop);border-radius:14px;padding:10px 14px}
-#conn-info .conn-title{display:flex;align-items:center;justify-content:space-between;padding-bottom:8px;margin-bottom:4px;border-bottom:1px solid var(--line);font-weight:600}
+#status:not(:disabled):hover{filter:brightness(1.12)}
+#conn-info{display:none;position:fixed;right:10px;top:48px;width:min(340px,calc(100vw - 20px));z-index:1000;background:var(--pop);border-radius:var(--r-lg);padding:10px 14px}
+#conn-info .conn-title{display:flex;align-items:center;justify-content:space-between;padding-bottom:8px;margin-bottom:4px;border-bottom:1px solid var(--line);font-weight:600;color:var(--text-hi)}
 #conn-info .conn-row{display:grid;grid-template-columns:78px minmax(0,1fr);gap:8px;padding:4px 0;font-size:12px}
 #conn-info .conn-label{color:var(--dim)}
 #conn-info .conn-value{color:var(--text);overflow-wrap:anywhere;text-align:right}
 #conn-info .transport-p2p{color:var(--ok)}
-#upgrade-notice{display:none;min-height:36px;padding:6px 14px;border-radius:var(--r-md);background:rgba(var(--warn-rgb),.12);border-color:rgba(var(--warn-rgb),.38);color:var(--warn);align-items:center;gap:10px}
-#upgrade-notice .msg{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#upgrade-notice.success{background:rgba(var(--ok-rgb),.12);border-color:rgba(var(--ok-rgb),.38);color:var(--ok)}
-main{flex:1;display:flex;min-height:0;min-width:0}
-#tree-panel{width:260px;min-width:120px;display:flex;flex-direction:column;flex-shrink:0;border-radius:var(--r-lg);overflow:hidden}
-/* 分隔条：12px 透明热区，中间一条细线，悬停/拖动时变强调色 */
-#resizer{width:var(--gap);flex-shrink:0;cursor:col-resize;position:relative;user-select:none;touch-action:none}
-#resizer::after{content:"";position:absolute;left:50%;top:50%;width:3px;height:36px;margin:-18px 0 0 -1.5px;border-radius:2px;background:var(--line-hi);transition:background .15s,height .15s,margin .15s}
-#resizer:hover::after,#resizer.dragging::after{background:var(--accent);height:56px;margin-top:-28px}
-#tree-hdr{padding:10px 12px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim);display:flex;align-items:center;gap:8px}
-#tree-hdr span{font-weight:600;color:var(--muted);letter-spacing:.04em}
-#treeToggle{width:24px;height:24px;display:grid;place-items:center;border:0;border-radius:7px;background:transparent;color:var(--dim);cursor:pointer;padding:0;flex-shrink:0}
-#treeToggle:hover{background:var(--fill-hover);color:var(--text)}
-#treeToggle svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+/* 通栏升级提示条：贴合顶栏下方 */
+#upgrade-notice{display:none;min-height:34px;padding:5px 12px;border-radius:0;border:0;border-bottom:1px solid rgba(var(--warn-rgb),.35);background:rgba(var(--warn-rgb),.11);color:var(--warn);align-items:center;gap:10px;flex-wrap:wrap}
+#upgrade-notice .up-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#upgrade-notice .msg{flex:1 1 220px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}
+#upgrade-notice .up-prog{display:inline-flex;align-items:center;gap:8px;flex:0 1 240px;min-width:160px}
+#upgrade-notice .up-prog[hidden]{display:none}
+#upgrade-notice .up-track{flex:1;height:5px;border-radius:999px;background:var(--field);border:1px solid var(--line);overflow:hidden;position:relative}
+#upgrade-notice .up-fill{height:100%;width:0%;border-radius:999px;background:var(--warn);transition:width .18s ease}
+#upgrade-notice .up-prog.indet .up-fill{width:35%!important;animation:upIndet 1.1s ease-in-out infinite}
+@keyframes upIndet{0%{transform:translateX(-110%)}100%{transform:translateX(310%)}}
+#upgrade-notice .up-pct{font-family:var(--mono);font-size:11.5px;min-width:38px;text-align:right;font-variant-numeric:tabular-nums}
+#upgrade-notice .up-acts{display:flex;align-items:center;gap:6px;flex:none}
+#upgrade-auto{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:500}
+#upgrade-auto:hover{filter:brightness(1.1);background:var(--accent)}
+#upgrade-notice.success{background:rgba(var(--ok-rgb),.11);border-bottom-color:rgba(var(--ok-rgb),.35);color:var(--ok)}
+#upgrade-notice.success .up-fill{background:var(--ok)}
+main{flex:1;display:flex;min-height:0;min-width:0;background:var(--editor-bg)}
+/* 左侧目录树（VS Code Explorer Sidebar） */
+#tree-panel{width:260px;min-width:120px;display:flex;flex-direction:column;flex-shrink:0;border-radius:0;background:var(--side-bg);overflow:hidden}
+/* VS Code Sash 分隔条：1px 视觉细线 + 5px 透明拖曳热区，悬停/拖动亮强调蓝 */
+#resizer{width:1px;flex-shrink:0;cursor:col-resize;position:relative;user-select:none;touch-action:none;background:var(--line);z-index:3}
+#resizer::after{content:"";position:absolute;left:-2px;top:0;bottom:0;width:5px;background:transparent;transition:background .12s}
+#resizer:hover::after,#resizer.dragging::after{background:var(--accent-hi);left:-1px;width:3px}
+#tree-hdr{height:35px;padding:0 10px;border-bottom:1px solid var(--line);font-size:11.5px;color:var(--dim);display:flex;align-items:center;gap:8px}
+#tree-hdr span{font-weight:600;color:var(--muted);letter-spacing:.05em;text-transform:uppercase;white-space:nowrap}
+#treeToggle{width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--r-md);background:transparent;color:var(--muted);border:1px solid transparent;cursor:pointer;flex-shrink:0;transition:background .12s,border-color .12s,color .12s,box-shadow .12s,transform .08s}
+#treeToggle:hover{background:var(--fill-hover);border-color:var(--line);color:var(--text-hi);filter:none}
+#treeToggle:active{transform:translateY(1px) scale(.96)}
+#treeToggle[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-hi);box-shadow:inset 0 1px 2px rgba(0,0,0,.22)}
+#treeToggle[aria-pressed=true]:hover{filter:brightness(1.06)}
+#treeToggle svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+#treeToggle .sb-fill{fill:transparent;stroke:none;transition:fill-opacity .15s,fill .15s}
+#treeToggle[aria-pressed=true] .sb-fill{fill:currentColor;fill-opacity:.32}
 body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
-#treePath{flex:1;min-width:0;height:28px;font-size:12px;border-radius:8px}
-#tree{flex:1;overflow:auto;padding:8px}
-.tdir,.tfile{padding:0 8px;height:28px;cursor:pointer;white-space:nowrap;border-radius:8px;font-size:12.5px;display:flex;align-items:center;gap:6px;transition:background .12s}
+/* ===== 底部可收起/展开日志面板（VS Code Panel / Status Bar） ===== */
+body.log-resizing{user-select:none;cursor:row-resize}
+#log-resizer{height:1px;flex:none;cursor:row-resize;position:relative;user-select:none;touch-action:none;background:var(--line);z-index:3}
+#log-resizer[hidden]{display:none}
+#log-resizer::after{content:"";position:absolute;top:-2px;left:0;right:0;height:5px;background:transparent;transition:background .12s}
+#log-resizer:hover::after,#log-resizer.dragging::after{background:var(--accent-hi);top:-1px;height:3px}
+#log-panel{flex:none;display:flex;flex-direction:column;height:190px;min-height:90px;max-height:55vh;border-radius:0;background:var(--panel-bg);border-top:1px solid var(--line);overflow:hidden}
+#log-panel:not(.collapsed){border-top:0}
+#log-panel.collapsed{height:auto!important;min-height:0}
+#log-hdr{flex:none;height:26px;padding:0 10px;display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--muted);cursor:pointer;user-select:none}
+#log-panel:not(.collapsed) #log-hdr{height:30px;border-bottom:1px solid var(--line)}
+#log-toggle{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 5px;border:0;border-radius:var(--r-sm);background:transparent;color:var(--text);font-weight:600;font-size:11.5px;cursor:pointer}
+#log-toggle:hover{background:var(--fill-hover);filter:none}
+#log-toggle .log-arr{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;transition:transform .15s}
+#log-panel:not(.collapsed) #log-toggle .log-arr{transform:rotate(180deg)}
+.log-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:15px;padding:0 5px;border-radius:999px;background:var(--accent-soft);color:var(--accent-hi);font-size:10px;font-family:var(--mono);font-weight:600}
+.log-badge.has-err{background:rgba(var(--err-rgb),.2);color:var(--err)}
+.log-badge[hidden]{display:none}
+.log-preview{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dim);font-family:var(--mono);font-size:11px}
+.log-acts{display:flex;align-items:center;gap:6px;margin-left:auto;flex:none}
+#log-panel.collapsed .log-acts{display:none}
+.log-act{height:21px!important;padding:0 8px!important;font-size:11px!important}
+#log-body{flex:1;min-height:0;overflow:auto;padding:6px 12px;background:var(--term-bg);color:var(--term-fg);font-family:var(--mono);font-size:12px;line-height:1.5}
+#log-panel.collapsed #log-body{display:none}
+.log-line{display:flex;gap:8px;align-items:baseline;white-space:pre-wrap;word-break:break-all;padding:1px 0}
+.log-ts{color:var(--term-dim);flex:none;font-size:11px}
+.log-src{flex:none;font-size:10px;padding:0 4px;border-radius:3px;background:var(--fill);color:var(--muted);text-transform:uppercase}
+.log-src.cli{color:var(--accent-hi)}
+.log-src.upgrade{color:var(--warn)}
+.log-line.error .log-txt{color:var(--term-red)}
+.log-line.warn .log-txt{color:var(--term-yellow)}
+#treePath{flex:1;min-width:0;height:24px;font-size:12px;border-radius:var(--r-sm);padding:0 7px}
+#tree{flex:1;overflow:auto;padding:4px 6px}
+.tdir,.tfile{padding:0 6px;height:24px;cursor:pointer;white-space:nowrap;border-radius:var(--r-sm);font-size:12.5px;display:flex;align-items:center;gap:5px;transition:background .08s}
 .tdir{user-select:none}
 .tdir:hover,.tfile:hover{background:var(--fill-hover)}
 .tdir .arr{display:inline-block;width:12px;text-align:center;color:var(--dim);font-size:10px;flex-shrink:0}
 .tdir .arr.open::after{content:"\25BE"}
 .tdir .arr.closed::after{content:"\25B8"}
-.ico{width:16px;height:16px;flex:none;display:inline-flex;align-items:center;justify-content:center}
-.ico svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
-.ico.dir{color:var(--accent)}.ico.drv{color:var(--drv)}.ico.fil{color:var(--dim)}
-.tfile{padding-left:26px}
+.ico{width:15px;height:15px;flex:none;display:inline-flex;align-items:center;justify-content:center}
+.ico svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.ico.dir{color:var(--accent-hi)}.ico.drv{color:var(--drv)}.ico.fil{color:var(--dim)}
+.tfile{padding-left:22px}
 .tfile .sz{color:var(--dim);font-size:11px;margin-left:auto;padding-left:8px}
-.tchildren{margin-left:14px;padding-left:4px;border-left:1px solid var(--line)}
+.tchildren{margin-left:11px;padding-left:4px;border-left:1px solid var(--line)}
 .tloading{color:var(--dim);font-size:12px;padding:4px 8px}
-/* 右侧主卡片：内含 canvas，所以这里刻意不加 backdrop-filter，避免远程桌面每帧触发大面积模糊重绘 */
-#right{flex:1;display:flex;flex-direction:column;min-width:0;border-radius:var(--r-lg);overflow:hidden;background:var(--glass);border:1px solid var(--line);box-shadow:var(--shadow),inset 0 1px 0 var(--hl)}
-.tabs{display:flex;gap:4px;padding:8px 10px 0;border-bottom:1px solid var(--line);overflow-x:auto;min-height:42px;align-items:flex-end}
-.tabs .tab{padding:0 14px;height:33px;font-size:12.5px;color:var(--muted);cursor:pointer;border-radius:10px 10px 0 0;display:flex;align-items:center;gap:6px;white-space:nowrap;user-select:none;position:relative;transition:background .12s,color .12s}
+/* 右侧主工作区（VS Code Editor Group）：无缝衔接，无外圆角与阴影 */
+#right{flex:1;display:flex;flex-direction:column;min-width:0;border-radius:0;overflow:hidden;background:var(--editor-bg);border:0;box-shadow:none}
+.tabs{display:flex;gap:0;padding:0;background:var(--tab-bg);border-bottom:1px solid var(--line);overflow-x:auto;min-height:35px;align-items:stretch}
+.tabs .tab{padding:0 12px;height:35px;font-size:12.5px;color:var(--muted);cursor:pointer;border-radius:0;border-right:1px solid var(--line);display:flex;align-items:center;gap:6px;white-space:nowrap;user-select:none;position:relative;transition:background .1s,color .1s}
 .tabs .tab:hover{background:var(--fill);color:var(--text)}
-.tabs .tab.active{color:var(--text);background:var(--fill-hover);font-weight:600}
-.tabs .tab.active::after{content:"";position:absolute;left:12px;right:12px;bottom:0;height:2px;border-radius:2px;background:var(--accent)}
-.tabs .tab .close{font-size:14px;line-height:1;color:var(--dim);margin-left:2px;width:18px;height:18px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
-.tabs .tab .close:hover{color:var(--err);background:rgba(var(--err-rgb),.15)}
+.tabs .tab.active{color:var(--text-hi);background:var(--editor-bg);font-weight:500}
+.tabs .tab.active::after{content:"";position:absolute;left:0;right:0;top:0;height:2px;border-radius:0;background:var(--accent-hi)}
+.tabs .tab .close{font-size:14px;line-height:1;color:var(--dim);margin-left:2px;width:18px;height:18px;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+.tabs .tab .close:hover{color:var(--text-hi);background:var(--fill-hover)}
 .tabcontent{flex:1;display:flex;flex-direction:column;min-height:0;overflow:hidden}
 /* 各面板与其输出区都要 min-height:0：flex 子项默认 min-height:auto，会把自己撑高而不是滚动 */
 #term-box{display:none;flex-direction:column;flex:1;min-height:0}
@@ -202,7 +244,7 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 #search-output{flex:1;min-height:0;overflow:auto;padding:12px 18px;background:var(--field);white-space:pre-wrap}
 #file-box{display:none;flex-direction:column;flex:1;min-height:0}
 #file-hdr{padding:8px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;font-size:12px;min-height:46px}
-#file-hdr .path{color:var(--accent);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)}
+#file-hdr .path{color:var(--accent-hi);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)}
 #file-hdr .info{color:var(--dim);white-space:nowrap}
 #file-hdr .image-tool{display:none;width:30px;padding:0;align-items:center;justify-content:center;font-size:13px}
 #file-hdr #fZoomFit{width:44px}
@@ -223,7 +265,7 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 #procTable{width:100%;table-layout:fixed;border-collapse:collapse;font-family:var(--mono);font-size:12.5px;line-height:1.5}
 #procTable th{position:sticky;top:0;z-index:1;background:var(--glass-solid);text-align:left;font-weight:600;color:var(--muted);padding:7px 10px;border-bottom:1px solid var(--line-hi);white-space:nowrap;cursor:pointer;user-select:none;font-size:12px}
 #procTable th:hover{color:var(--text)}
-#procTable th.sort-active{color:var(--accent)}
+#procTable th.sort-active{color:var(--accent-hi)}
 #procTable th .p-arr{margin-left:4px;font-size:10px}
 #procTable td{padding:5px 10px;border-bottom:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #procTable tbody tr:hover{background:var(--fill-hover)}
@@ -245,47 +287,40 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 #procToast{position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:2500;display:none;max-width:min(560px,calc(100vw - 32px));padding:7px 14px;border-radius:var(--r-md);background:var(--toast-bg);border:1px solid var(--line-hi);color:var(--text);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.4)}
 #procToast.bad{border-color:rgba(var(--err-rgb),.5);color:var(--err)}
 .err{color:var(--err)}.meta{color:var(--muted)}.ok{color:var(--ok)}.cmd{color:var(--ok)}
-/* 右键菜单 */
-#ctxmenu{display:none;position:fixed;background:var(--pop);border-radius:12px;padding:5px;z-index:999;min-width:150px}
-#ctxmenu .ci{padding:0 12px;height:30px;display:flex;align-items:center;font-size:12.5px;cursor:pointer;color:var(--text);white-space:nowrap;border-radius:8px}
-#ctxmenu .ci:hover{background:var(--fill-hover)}
+/* 右键菜单（VS Code 风格） */
+#ctxmenu{display:none;position:fixed;background:var(--pop);border-radius:var(--r-lg);padding:4px;z-index:999;min-width:150px}
+#ctxmenu .ci{padding:0 10px;height:27px;display:flex;align-items:center;font-size:12.5px;cursor:pointer;color:var(--text);white-space:nowrap;border-radius:var(--r-sm)}
+#ctxmenu .ci:hover{background:var(--accent);color:var(--accent-ink)}
 #ctxmenu .ci.danger{color:var(--err)}
+#ctxmenu .ci.danger:hover{background:rgba(var(--err-rgb),.18);color:var(--err)}
 /* ===== 远程桌面页 ===== */
 #desk-box{display:none;flex-direction:column;flex:1;min-height:0}
 #desk-bar{flex:none;display:flex;gap:8px 12px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted);flex-wrap:wrap}
 #desk-bar .dk-grp{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #desk-bar .dk-sep{width:1px;height:16px;background:var(--line-hi)}
 #desk-bar .dk-lbl{color:var(--dim);font-size:12px;user-select:none}
-#deskWho{color:var(--accent);font-size:12px;font-weight:600;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#deskWho{color:var(--accent-hi);font-size:12px;font-weight:600;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #desk-box:fullscreen{background:#000}
 #desk-box:fullscreen #desk-view{padding:0;background:#000}
 #desk-box:fullscreen #deskCv{border-radius:0;box-shadow:none}
 #desk-box:fullscreen #deskCurCv{border-radius:0}
 #desk-box:fullscreen #desk-bar{--text:#e8edf5;--muted:#a4b0c2;--dim:#8490a3;--fill:rgba(255,255,255,.09);--fill-hover:rgba(255,255,255,.16);--field:rgba(0,0,0,.35);--line:rgba(255,255,255,.14);--line-hi:rgba(255,255,255,.24);position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:40;max-width:96vw;padding:6px 12px;gap:6px 10px;border:1px solid rgba(255,255,255,.16);border-top:0;border-radius:0 0 12px 12px;background:rgba(22,24,30,.92);color:var(--text);backdrop-filter:blur(8px);box-shadow:0 8px 28px rgba(0,0,0,.55);transition:transform .2s ease;flex-wrap:nowrap}
-#desk-box:fullscreen #desk-bar #deskPill,#desk-box:fullscreen #desk-bar #deskWho,#desk-box:fullscreen #desk-bar .dk-ctrls,#desk-box:fullscreen #desk-bar #deskGo,#desk-box:fullscreen #desk-bar #deskFit,#desk-box:fullscreen #desk-bar #deskKeys,#desk-box:fullscreen #desk-bar #deskMore,#desk-box:fullscreen #desk-bar .dk-more{display:none}
+#desk-box:fullscreen #desk-bar #deskWho,#desk-box:fullscreen #desk-bar .dk-ctrls,#desk-box:fullscreen #desk-bar #deskGo,#desk-box:fullscreen #desk-bar #deskFit,#desk-box:fullscreen #desk-bar #deskKeys,#desk-box:fullscreen #desk-bar #deskMore,#desk-box:fullscreen #desk-bar .dk-more{display:none}
 #desk-box:fullscreen #deskInfo{--text:#e8edf5;--muted:#a4b0c2;--dim:#8490a3;--line:rgba(255,255,255,.14);--pop-solid:rgba(22,24,30,.96);border-color:rgba(255,255,255,.18)}
 #desk-box:fullscreen #desk-bar.fs-hide{transform:translate(-50%,-100%)}
 #desk-box:fullscreen #desk-bar.fs-hide::after{content:"";position:absolute;left:50%;bottom:-6px;transform:translateX(-50%);width:52px;height:4px;border-radius:2px;background:rgba(255,255,255,.35)}
 #desk-view.dragover::after{content:"松开鼠标上传文件到远端桌面";position:absolute;inset:12px;z-index:35;display:flex;align-items:center;justify-content:center;border:3px dashed var(--accent);border-radius:12px;background:rgba(20,50,95,.72);color:#fff;font-size:20px;font-weight:600;pointer-events:none}
 .dk-num{display:inline-block;text-align:right;font-variant-numeric:tabular-nums}
-.dk-pill{font-variant-numeric:tabular-nums;display:inline-flex;align-items:center;gap:7px;height:26px;padding:0 12px;border-radius:13px;background:var(--fill);border:1px solid var(--line);color:var(--muted);font-size:12px;white-space:nowrap;cursor:default}
 .dk-dot{width:7px;height:7px;border-radius:50%;background:var(--dim);flex:none}
-.dk-pill[data-s=loading] .dk-dot{background:var(--warn);animation:dkPulse 1.2s ease-in-out infinite}
-.dk-pill[data-s=live] .dk-dot{background:var(--ok);box-shadow:0 0 0 3px rgba(var(--ok-rgb),.2)}
-.dk-pill[data-s=live]{color:var(--ok)}
-.dk-pill[data-s=error] .dk-dot{background:var(--err)}
-.dk-pill[data-s=error]{color:var(--err)}
-.dk-pill[data-s=resume] .dk-dot{background:var(--warn);animation:dkPulse 1.2s ease-in-out infinite}
-.dk-pill[data-s=resume]{color:var(--warn)}
 @keyframes dkPulse{0%,100%{opacity:1}50%{opacity:.35}}
 .dk-seg{display:inline-flex;background:var(--field);border:1px solid var(--line);border-radius:var(--r-md);padding:2px;gap:2px}
 #desk-bar .dk-seg button{background:transparent;color:var(--muted);border:0;border-radius:8px;height:24px;min-width:30px;padding:0 10px;font-size:12px;font-weight:500;transition:background .15s,color .15s}
 #desk-bar .dk-seg button:hover{background:var(--fill-hover);color:var(--text);filter:none}
-#desk-bar .dk-seg button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);font-weight:600;box-shadow:inset 0 0 0 1px var(--accent-line)}
+#desk-bar .dk-seg button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-hi);font-weight:600;box-shadow:inset 0 0 0 1px var(--accent-line)}
 #desk-bar .dk-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px;background:var(--fill);color:var(--text);border:1px solid var(--line);border-radius:var(--r-md);font-size:12px;font-weight:500}
 #desk-bar .dk-btn:hover{background:var(--fill-hover);border-color:var(--line-hi);filter:none}
 #desk-bar .dk-btn:disabled{opacity:.45;cursor:default;background:var(--fill);border-color:var(--line)}
-#desk-bar .dk-btn[aria-pressed=true]{color:var(--accent);border-color:var(--accent-line);background:var(--accent-soft)}
+#desk-bar .dk-btn[aria-pressed=true]{color:var(--accent-hi);border-color:var(--accent-line);background:var(--accent-soft)}
 #desk-bar .dk-btn svg,.dk-ov button svg{width:14px;height:14px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 #desk-bar select{appearance:none;-webkit-appearance:none;background:var(--field) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238a9099' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center;color:var(--text);border:1px solid var(--line);border-radius:var(--r-md);height:30px;padding:0 28px 0 11px;font-size:12px;cursor:pointer;transition:border-color .15s}
 #desk-bar select:hover{border-color:var(--line-hi)}
@@ -295,15 +330,22 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 #desk-bar .dk-more{display:none;flex-basis:100%;align-items:center;padding-top:8px;border-top:1px solid var(--line);gap:8px}
 #desk-bar.more-open .dk-more{display:flex}
 #desk-bar .dk-more-btn svg{transition:transform .15s}
-#desk-bar.more-open .dk-more-btn{color:var(--accent);border-color:var(--accent-line);background:var(--accent-soft)}
+#desk-bar.more-open .dk-more-btn{color:var(--accent-hi);border-color:var(--accent-line);background:var(--accent-soft)}
 #desk-bar.more-open .dk-more-btn svg{transform:rotate(180deg)}
-/* 信号 + 连接时长：颜色随链路质量变化 */
-.dk-sig{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:13px;background:var(--fill);border:1px solid var(--line);color:var(--muted);font-size:11.5px;font-variant-numeric:tabular-nums;cursor:pointer}
+/* 合并后的连接状态 + 信号 + 连接时长胶囊：未连/加载/错误显示状态点与文案；live 显示信号格+已连接+时长，颜色随链路质量变化 */
+.dk-sig{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:13px;background:var(--fill);border:1px solid var(--line);color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer}
 .dk-sig:hover{background:var(--fill-hover);border-color:var(--line-hi);filter:none}
-.dk-sig svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}
-.dk-sig[data-s=ok]{color:var(--ok)}
-.dk-sig[data-s=warn]{color:var(--warn)}
-.dk-sig[data-s=bad]{color:var(--err)}
+.dk-sig svg.dk-sig-ico{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;flex:none}
+.dk-sig .dk-sig-sep{opacity:.55}
+.dk-sig[data-state=live] .dk-dot{display:none}
+.dk-sig:not([data-state=live]) .dk-sig-ico,.dk-sig:not([data-state=live]) .dk-sig-sep,.dk-sig:not([data-state=live]) #deskClock{display:none}
+.dk-sig[data-state=loading] .dk-dot,.dk-sig[data-state=resume] .dk-dot{background:var(--warn);animation:dkPulse 1.2s ease-in-out infinite}
+.dk-sig[data-state=loading],.dk-sig[data-state=resume]{color:var(--warn)}
+.dk-sig[data-state=error] .dk-dot{background:var(--err)}
+.dk-sig[data-state=error]{color:var(--err)}
+.dk-sig[data-state=live][data-s=ok]{color:var(--ok);background:rgba(var(--ok-rgb),.11);border-color:rgba(var(--ok-rgb),.3)}
+.dk-sig[data-state=live][data-s=warn]{color:var(--warn);background:rgba(var(--warn-rgb),.11);border-color:rgba(var(--warn-rgb),.3)}
+.dk-sig[data-state=live][data-s=bad]{color:var(--err);background:rgba(var(--err-rgb),.11);border-color:rgba(var(--err-rgb),.3)}
 /* 连接状态浮层 */
 .dk-pop{position:fixed;z-index:80;width:350px;max-width:92vw;padding:11px 13px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--pop-solid);box-shadow:var(--shadow);font-size:12px;color:var(--text)}
 .dk-pop[hidden]{display:none}
@@ -333,10 +375,10 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 .dk-kl .row button.del:hover{color:var(--err)}
 .dk-kl .empty{color:var(--dim)}
 .dk-capture{display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:9px 12px;border:1px dashed var(--line-hi);border-radius:var(--r-md);background:var(--field);color:var(--text);cursor:pointer;user-select:none}
-.dk-capture.on{border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent)}
+.dk-capture.on{border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent-hi)}
 .dk-capture .kbd{font-family:var(--mono);font-weight:600;padding:1px 7px;border:1px solid var(--line-hi);border-radius:5px;background:var(--fill)}
 .dk-capture .msg{margin-left:auto;color:var(--dim);font-size:11.5px}
-.dk-capture.on .msg{color:var(--accent)}
+.dk-capture.on .msg{color:var(--accent-hi)}
 /* 软键盘：全尺寸键盘排列，点击按键加入组合键 */
 .dk-kb{display:flex;flex-direction:column;gap:4px;padding:8px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--field);overflow-x:auto}
 /* 74 列网格（1 列 = 1/4 键位）：每行共用同一组列轨道，键与空隙都落在固定列边界上，
@@ -345,7 +387,7 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 .dk-kb .kcell{grid-column:span var(--t,4);min-width:0;display:inline-flex}
 .dk-kb .k{flex:1 1 auto;min-width:0;height:30px;margin:0 2px;padding:0 2px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:5px;background:var(--fill);color:var(--text);font-size:11.5px;font-family:var(--mono);cursor:pointer;white-space:nowrap;overflow:hidden;user-select:none}
 .dk-kb .k:hover{background:var(--fill-hover);border-color:var(--line-hi)}
-.dk-kb .k.mod.pressed{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent)}
+.dk-kb .k.mod.pressed{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-hi)}
 .dk-kb .k.taken{opacity:.72}
 .dk-keys-panel .ft{display:flex;align-items:center;gap:8px;margin-top:10px;justify-content:flex-end}
 .dk-keys-panel .ft .err{color:var(--err);margin-right:auto;min-height:1em}
@@ -422,13 +464,12 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 .tip b{color:var(--warn)}
 @media (max-width:900px){#connToast{padding:12px 14px}}
 /* 窄窗口：头部换行、工具栏紧凑，不出现横向溢出 */
-@media (max-width:1100px){.brand .bname{display:none}}
+@media (max-width:960px){.brand .bname{display:none}}
 @media (max-width:900px){
-  #app{padding:8px;gap:8px}
-  header{padding:8px 10px}
+  header{padding:6px 8px}
   header input.server{width:130px}
   #tree-panel{width:180px}
-  #conn-info{top:8px}
+  #conn-info{top:46px}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after,html.theme-anim *,html.theme-anim *::before,html.theme-anim *::after{animation:none!important;transition:none!important}}
 </style>
@@ -453,17 +494,17 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
 <body>
 <div id="app">
   <header>
-    <div class="brand"><svg viewBox="0 0 28 28" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:var(--brand1)"/><stop offset="1" style="stop-color:var(--brand2)"/></linearGradient></defs><rect x="1" y="1" width="26" height="26" rx="8" fill="url(#lg)" fill-opacity=".22" stroke="url(#lg)" stroke-width="1.4"/><path d="M8 10.5h12v7H8z" fill="none" stroke="url(#lg)" stroke-width="1.6" stroke-linejoin="round"/><path d="M11.5 20.5h5" stroke="url(#lg)" stroke-width="1.6" stroke-linecap="round"/></svg><span class="bname">Remote Assist</span></div>
+    <div class="brand" id="brand"><svg viewBox="0 0 28 28" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:var(--brand1)"/><stop offset="1" style="stop-color:var(--brand2)"/></linearGradient></defs><rect x="1" y="1" width="26" height="26" rx="6" fill="url(#lg)" fill-opacity=".18" stroke="url(#lg)" stroke-width="1.4"/><path d="M8 10.5h12v7H8z" fill="none" stroke="url(#lg)" stroke-width="1.6" stroke-linejoin="round"/><path d="M11.5 20.5h5" stroke="url(#lg)" stroke-width="1.6" stroke-linecap="round"/></svg><span class="bname">Remote Assist</span></div>
     <div class="hgrp"><span class="lbl">协助码</span><span class="codebox" id="codeBox" title="协助码：直接输入或粘贴整串，自动按 4 位加“-”（也可粘贴 协助码@host:port）"><input class="cseg" id="codeInput" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="协助码" placeholder="XXXX-XXXX-XXXX"></span><input type="hidden" id="code"></div>
-    <div class="hgrp"><span class="lbl">中转地址</span><input class="server" id="server" placeholder="host:port" title="中转服务地址，如 127.0.0.1:28443。留空时按协助码自动找中转（设了 REMOTE_RELAY_SERVER 时用它）；填过的地址连接成功后会被记住"></div>
+    <div class="hgrp" id="relayGrp"><label class="chk" title="默认关闭（按协助码自动选择中转）；开启后可输入自定义中转地址"><input type="checkbox" id="customRelay"><span>自定义中转</span></label><input class="server" id="server" hidden placeholder="host:port" title="自定义中转服务地址，如 127.0.0.1:28443；关闭左侧开关时将按协助码自动找中转"></div>
     <label class="chk"><input type="checkbox" id="noauth" aria-describedby="tipNoauth"><span>NoAuth</span></label><button type="button" class="qm" id="qmNoauth" data-tip="tipNoauth" aria-label="NoAuth 说明" aria-describedby="tipNoauth" aria-expanded="false">?</button>
     <div class="hgrp hacts"><button id="connect">连接</button><button class="sm ghost" id="btnProc">进程</button><button class="sm ghost" id="btnDesk" title="查看并操控对端桌面（对端需 share --enable-desktop，且在已登录的图形会话中运行）">远程桌面</button></div>
     <span id="compat" hidden><span class="cm-txt">当前为兼容模式连接</span><button type="button" class="qm" id="qmCompat" data-tip="tipCompat" aria-label="兼容模式说明" aria-describedby="tipCompat" aria-expanded="false">?</button></span>
-    <button id="status" title="连接详情" disabled>未连接</button>
-    <button id="treeToggle" title="收起 / 展开远端目录树" aria-label="收起远端目录树" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="M5.5 3v10"/></svg></button>
+    <button id="status" title="连接状态与版本信息">未连接</button>
+    <button class="sm" id="treeToggle" title="收起远端目录树" aria-label="收起远端目录树" aria-pressed="true"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><rect class="sb-fill" x="2.2" y="3.2" width="3.6" height="9.6" rx="1"/><path d="M6 2.5v11"/></svg></button>
     <button class="sm" id="themeBtn" title="主题" aria-label="切换主题" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor"/></svg></button>
   </header>
-  <div id="upgrade-notice"><span class="msg" id="upgrade-msg"></span><button class="sm" id="upgrade-select">选择升级包</button><input type="file" id="upgrade-file" style="display:none"></div>
+  <div id="upgrade-notice"><div class="up-main"><span class="msg" id="upgrade-msg"></span><div class="up-prog" id="upgrade-prog" hidden><div class="up-track"><div class="up-fill" id="upgrade-prog-fill"></div></div><span class="up-pct" id="upgrade-prog-pct">0%</span></div></div><div class="up-acts"><button class="sm" id="upgrade-auto" title="自动下载对端系统架构对应的最新官方版本、校验 SHA256 后升级">一键升级</button><button class="sm" id="upgrade-select">选择升级包</button><input type="file" id="upgrade-file" style="display:none"></div></div>
   <main>
     <div id="tree-panel">
       <div id="tree-hdr"><span>远端</span><input id="treePath" placeholder="路径回车跳转"></div>
@@ -476,11 +517,21 @@ body.tree-collapsed #tree-panel,body.tree-collapsed #resizer{display:none}
         <div id="term-box"><div id="pty-keys" role="toolbar" aria-label="终端快捷键"><button type="button" id="ptyK-ctrl-c" data-b="3" title="发送 Ctrl+C（中断）">Ctrl+C</button><button type="button" id="ptyK-ctrl-d" data-b="4" title="发送 Ctrl+D（EOF）">Ctrl+D</button><button type="button" id="ptyK-ctrl-z" data-b="26" title="发送 Ctrl+Z（挂起）">Ctrl+Z</button><button type="button" id="ptyK-esc" data-b="27" title="发送 Esc">Esc</button><button type="button" id="ptyK-tab" data-b="9" title="发送 Tab">Tab</button><span class="pk-msg" id="ptyKeyMsg" role="status" aria-live="polite"></span></div><div id="term-output"><div id="term-log"></div><div class="input-row"><span class="prompt" id="termPrompt">$</span><input id="termInput" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="命令输入"></div></div><div id="term-status"><span id="term-state" class="meta">未连接</span><button id="termStop" class="sec" type="button">中断 (Ctrl+C)</button><span class="spacer"></span><span class="meta" id="termNote"></span></div></div>
         <div id="search-box"><div class="sp"><label>正则:</label><input id="grepPattern" placeholder="TODO"><label>目录:</label><input id="grepRoot" placeholder="C:\\"><button class="sm" id="grepRun">搜索</button></div><div id="search-output"></div></div>
         <div id="proc-box"><div id="proc-bar"><input id="procQ" placeholder="搜索名称 / 命令行 / 用户 / PID" aria-label="搜索进程"><select id="procSize" aria-label="每页条数"><option value="20">每页 20</option><option value="50">每页 50</option><option value="100">每页 100</option></select><button class="sm" id="procRefresh" type="button">刷新</button><span class="meta" id="procMeta"></span></div><div id="proc-wrap"><table id="procTable"><colgroup id="procCols"></colgroup><thead id="procHead"></thead><tbody id="procBody"></tbody></table></div><div id="procPager"><button class="sm" id="procPrev" type="button">‹ 上一页</button><span class="meta" id="procPage"></span><button class="sm" id="procNext" type="button">下一页 ›</button></div></div>
-        <div id="desk-box"><div id="desk-bar"><div class="dk-grp dk-status-grp"><span class="dk-pill" id="deskPill" data-s="idle"><i class="dk-dot"></i><span id="deskPillTxt">未连接</span></span><button type="button" class="dk-sig" id="deskSig" data-s="idle" aria-haspopup="true" aria-expanded="false" aria-controls="deskInfo" title="信号与连接状态"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13v-2.6M5.9 13V8.4M9.3 13V5.6M12.7 13V2.8"/></svg><span id="deskClock">00:00:00</span></button><span id="deskWho" title="远端主机"></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">清晰度</span><select id="deskW" aria-label="清晰度" title="清晰度"><option value="0" selected>自动</option><option value="1280">流畅</option><option value="1920">高清</option><option value="2560">超清</option><option value="3840">原画</option></select><span class="dk-lbl">帧率</span><select id="deskFps" aria-label="帧率" title="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><span class="dk-stat dk-hide" id="deskStat" aria-live="off"></span></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskShot" title="截取当前画面并保存为 PNG">截屏</button><button class="dk-btn" id="deskRec" title="录屏（H.264/H.265 零重编码导出 MP4，JPEG 模式用 WebM）">录屏</button><button class="dk-btn" id="deskUpload" title="上传文件到远端桌面（也可直接把文件拖进画面）">传文件</button><input type="file" id="deskFileIn" multiple hidden><button class="dk-btn" id="deskFull" title="全屏（顶部悬停唤出工具栏，支持拦截系统键）"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label><button type="button" class="dk-btn dk-more-btn" id="deskMore" data-open="false" aria-expanded="false" aria-controls="deskMoreRow" title="展开更多工具"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6"/></svg><span id="deskMoreTxt">更多</span></button></div><div class="dk-grp dk-more" id="deskMoreRow"><span class="dk-lbl dk-hide" id="deskDispLbl">显示器</span><select id="deskDisp" class="dk-hide" aria-label="显示器"><option value="0">显示器 1（主）</option></select><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><span class="dk-sep"></span><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><span id="deskKeyBtns" class="dk-keys-edit" role="group" aria-label="快捷键按钮"></span><button type="button" class="dk-btn" id="deskKeysEdit" title="编辑快捷键：增删快捷键，或点软键盘挑选按键" aria-haspopup="dialog" aria-expanded="false" aria-controls="deskKeysPanel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5l8-8 2 2-8 8H2.5z"/><path d="M10 3.5l2 2"/></svg>编辑</button></div></div><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="deskInfo" class="dk-pop" role="dialog" aria-label="连接状态" hidden></div><div id="deskKeysPanel" class="dk-keys-panel" role="dialog" aria-label="编辑快捷键" hidden><div class="hd"><span>编辑快捷键</span><button type="button" class="x" id="deskKeysClose" aria-label="关闭">×</button></div><div class="hint">点「录制」后按下一个组合键，或直接在下方软键盘上点按键（可连续点单键，再点「添加」）。组合键必须至少含一个修饰键（Ctrl / Alt / Shift / Win，含右侧键），单键只允许 Esc、Tab、F1–F24 等系统键；Ctrl+Alt+Del 由系统安全桌面独占、普通注入伪造不了，因此不作为快捷键提供。配置保存在本机浏览器。</div><div class="dk-capture" id="deskKeyCapture" role="button" tabindex="0" aria-label="录制快捷键"><span class="kbd" id="deskKeyCaptureTxt">录制</span><span class="msg" id="deskKeyCaptureMsg">点此并按下组合键</span></div><div class="dk-kl" id="deskKeyList"></div><div class="dk-kb" id="deskKbSoft"></div><div class="ft"><span class="err" id="deskKeysErr"></span><button type="button" class="dk-btn" id="deskKeysClear">清空组合</button><button type="button" class="dk-btn" id="deskKeysAdd">添加</button><button type="button" class="dk-btn" id="deskKeysReset">恢复默认</button></div></div><div id="desk-view" data-s="idle"><div id="deskStage"><canvas id="deskCv" width="640" height="360"></canvas><canvas id="deskCurCv" width="640" height="360"></canvas></div><div id="deskKb" tabindex="0" role="application" aria-label="remote keyboard input"></div><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
+        <div id="desk-box"><div id="desk-bar"><div class="dk-grp dk-status-grp"><button type="button" class="dk-sig" id="deskSig" data-s="idle" data-state="idle" aria-haspopup="true" aria-expanded="false" aria-controls="deskInfo" title="连接状态与信号详情"><i class="dk-dot"></i><svg class="dk-sig-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13v-2.6M5.9 13V8.4M9.3 13V5.6M12.7 13V2.8"/></svg><span id="deskPillTxt">未连接</span><span class="dk-sig-sep" aria-hidden="true">·</span><span id="deskClock">00:00:00</span></button><span id="deskWho" title="远端主机"></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">清晰度</span><select id="deskW" aria-label="清晰度" title="清晰度"><option value="0" selected>自动</option><option value="1280">流畅</option><option value="1920">高清</option><option value="2560">超清</option><option value="3840">原画</option></select><span class="dk-lbl">帧率</span><select id="deskFps" aria-label="帧率" title="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option></select><span class="dk-stat dk-hide" id="deskStat" aria-live="off"></span></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskShot" title="截取当前画面并保存为 PNG">截屏</button><button class="dk-btn" id="deskRec" title="录屏（H.264/H.265 零重编码导出 MP4，JPEG 模式用 WebM）">录屏</button><button class="dk-btn" id="deskUpload" title="上传文件到远端桌面（也可直接把文件拖进画面）">传文件</button><input type="file" id="deskFileIn" multiple hidden><button class="dk-btn" id="deskFull" title="全屏（顶部悬停唤出工具栏，支持拦截系统键）"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label><button type="button" class="dk-btn dk-more-btn" id="deskMore" data-open="false" aria-expanded="false" aria-controls="deskMoreRow" title="展开更多工具"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6"/></svg><span id="deskMoreTxt">更多</span></button></div><div class="dk-grp dk-more" id="deskMoreRow"><span class="dk-lbl dk-hide" id="deskDispLbl">显示器</span><select id="deskDisp" class="dk-hide" aria-label="显示器"><option value="0">显示器 1（主）</option></select><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><span class="dk-sep"></span><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><span id="deskKeyBtns" class="dk-keys-edit" role="group" aria-label="快捷键按钮"></span><button type="button" class="dk-btn" id="deskKeysEdit" title="编辑快捷键：增删快捷键，或点软键盘挑选按键" aria-haspopup="dialog" aria-expanded="false" aria-controls="deskKeysPanel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5l8-8 2 2-8 8H2.5z"/><path d="M10 3.5l2 2"/></svg>编辑</button></div></div><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="deskInfo" class="dk-pop" role="dialog" aria-label="连接状态" hidden></div><div id="deskKeysPanel" class="dk-keys-panel" role="dialog" aria-label="编辑快捷键" hidden><div class="hd"><span>编辑快捷键</span><button type="button" class="x" id="deskKeysClose" aria-label="关闭">×</button></div><div class="hint">点「录制」后按下一个组合键，或直接在下方软键盘上点按键（可连续点单键，再点「添加」）。组合键必须至少含一个修饰键（Ctrl / Alt / Shift / Win，含右侧键），单键只允许 Esc、Tab、F1–F24 等系统键；Ctrl+Alt+Del 由系统安全桌面独占、普通注入伪造不了，因此不作为快捷键提供。配置保存在本机浏览器。</div><div class="dk-capture" id="deskKeyCapture" role="button" tabindex="0" aria-label="录制快捷键"><span class="kbd" id="deskKeyCaptureTxt">录制</span><span class="msg" id="deskKeyCaptureMsg">点此并按下组合键</span></div><div class="dk-kl" id="deskKeyList"></div><div class="dk-kb" id="deskKbSoft"></div><div class="ft"><span class="err" id="deskKeysErr"></span><button type="button" class="dk-btn" id="deskKeysClear">清空组合</button><button type="button" class="dk-btn" id="deskKeysAdd">添加</button><button type="button" class="dk-btn" id="deskKeysReset">恢复默认</button></div></div><div id="desk-view" data-s="idle"><div id="deskStage"><canvas id="deskCv" width="640" height="360"></canvas><canvas id="deskCurCv" width="640" height="360"></canvas></div><div id="deskKb" tabindex="0" role="application" aria-label="remote keyboard input"></div><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
         <div id="file-box"><div id="file-hdr"><span class="path" id="fpath"></span><span class="info" id="finfo"></span><button class="sm image-tool" id="fZoomOut" title="缩小" aria-label="缩小">−</button><button class="sm image-tool" id="fZoomFit" title="适合窗口">适配</button><button class="sm image-tool" id="fZoomIn" title="放大" aria-label="放大">+</button><button class="sm image-tool" id="fDownload" title="另存为" aria-label="另存为">⇩</button><button class="sm" id="fEdit" style="display:none">编辑</button><button class="sm" id="fSave" style="display:none">保存</button><button class="sm" id="fCancel" style="display:none">取消</button></div><div id="file-content"></div><div id="file-editor"><textarea id="fEditor"></textarea></div></div>
       </div>
     </div>
   </main>
+  <div id="log-resizer" hidden title="拖动调整日志区域高度"></div>
+  <section id="log-panel" class="collapsed" aria-label="运行日志">
+    <div id="log-hdr">
+      <button type="button" id="log-toggle" aria-expanded="false" aria-controls="log-body" title="展开 / 收起运行日志"><svg class="log-arr" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 10L8 6.5L11.5 10"/></svg><span>运行日志</span></button>
+      <span id="log-badge" class="log-badge" hidden>0</span>
+      <span id="log-preview" class="log-preview">点击展开查看 WebUI 与 CLI 日志</span>
+      <div class="log-acts"><button type="button" class="sm log-act" id="log-copy" title="复制全部日志">复制</button><button type="button" class="sm log-act" id="log-clear" title="清空日志">清空</button></div>
+    </div>
+    <div id="log-body" role="log" aria-live="off"></div>
+  </section>
 </div>
 <div id="connToast" role="status" aria-live="polite" data-state=""><div class="ct-row"><span class="spin" aria-hidden="true"></span><span class="ct-ico" aria-hidden="true">!</span><div><div class="ct-msg" id="connToastMsg"></div><div class="ct-sub" id="connToastSub"></div></div></div><div class="ct-act c"><button type="button" class="sm" id="connCancel">取消连接 (Esc)</button></div><div class="ct-act f"><button type="button" class="sm" id="connLegacyNo">取消</button><button type="button" id="connLegacyOk">以兼容模式继续</button></div></div>
 <div id="procToast" role="status" aria-live="polite"></div>
@@ -498,13 +549,23 @@ const $=s=>document.querySelector(s),status=$('#status');
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
 function withToken(path){return path+(path.includes('?')?'&':'?')+'token='+encodeURIComponent(TOKEN)}
 let connecting=null,protoLegacy=false;
-let connected=false,cmdHistory=[],histIdx=-1,currentFilePath='',peerVersion='',helpVersion='',peerHost='';
+let connected=false,cmdHistory=[],histIdx=-1,currentFilePath='',peerVersion='',helpVersion='',peerHost='',webuiVersion='',cliVersion='',defaultServerFromBackend='';
 let tabs=[],activeTab=null;
+function renderVersionBadge(w,c){
+  if(w!==undefined&&w!=='')webuiVersion=String(w);
+  if(c!==undefined&&c!=='')cliVersion=String(c);
+  const brand=$('#brand');
+  if(!brand)return;
+  const parts=[];
+  if(webuiVersion)parts.push('WebUI 版本: '+webuiVersion);
+  if(cliVersion)parts.push('Help CLI 版本: '+cliVersion);
+  brand.title=parts.join('\n');
+}
 const ICO={dir:'<svg viewBox="0 0 16 16"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.5 1.7H13c.7 0 1.2.5 1.2 1.2v6c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z"/></svg>',drv:'<svg viewBox="0 0 16 16"><rect x="1.8" y="8" width="12.4" height="5" rx="1.4"/><path d="M3 8l1.6-4.5c.2-.5.6-.8 1.1-.8h4.6c.5 0 .9.3 1.1.8L13 8"/><path d="M11 10.5h.01"/></svg>',fil:'<svg viewBox="0 0 16 16"><path d="M4 1.8h5.2L12.6 5.2V13c0 .7-.5 1.2-1.2 1.2H4.6c-.7 0-1.2-.5-1.2-1.2V3c0-.7.5-1.2 1.2-1.2z"/><path d="M9 1.9v3.4h3.4"/></svg>'};
 function mkIco(k){const e=document.createElement('span');e.className='ico '+k;e.innerHTML=ICO[k];return e}
 
 function setCompat(on){const c=$('#compat');if(!c)return;if(!on){const q=$('#qmCompat'),t=$('#tipCompat');t.style.display='none';q.classList.remove('on');q.setAttribute('aria-expanded','false');q._pin=false}c.hidden=!on}
-function setStatus(ok,text){connected=ok;setCompat(ok&&protoLegacy);status.textContent=text;status.className=ok?'ok':(text==='未连接'?'':'bad');status.disabled=!ok;if(!ok)$('#conn-info').style.display='none';renderConnBtn()}
+function setStatus(ok,text){connected=ok;setCompat(ok&&protoLegacy);status.textContent=text;status.className=ok?'ok':(text==='未连接'?'':'bad');status.disabled=false;renderConnBtn()}
 // 连接与断开共用一个按钮：连上了它就是「断开」，没连就是「连接」。
 function renderConnBtn(){const b=$('#connect');if(!b)return;
   if(connecting){b.disabled=true;b.className='loading';b.innerHTML='<span class="spin" aria-hidden="true"></span>连接中…';b.setAttribute('aria-busy','true');return}
@@ -526,7 +587,16 @@ function dropFromErr(s){
   if(/not_connected/.test(s))return dropInfo?dropInfo.text+'：'+dropInfo.hint:'连接已断开，请重新连接';
   return '';
 }
-es.addEventListener('connected',()=>{dropInfo=null;setStatus(true,'已连接');loadDrives();termOnConnected();refreshProto()});
+es.addEventListener('connected',()=>{
+  dropInfo=null;setStatus(true,'已连接');loadDrives();termOnConnected();refreshProto();scheduleTransportPoll();
+  if(activeTab==='desk'){
+    if(document.hidden===true){desk.pausedByHidden=true}
+    else{
+      if(desk.running){if(desk.ac){desk.ac.abort();desk.ac=null}desk.loopId++;desk.running=false}
+      deskStart();
+    }
+  }
+});
 function applyTransportBadge(r){
   if(!connected||!r||!r.connected)return;
   const direct=!!(r.p2p&&r.p2p_path!=='udp_relay');
@@ -545,6 +615,7 @@ async function refreshProto(){
   const r=await api('/api/status?probe=0',{});
   if(!connected||!r||!r.connected)return;
   if(r.peer_host){peerHost=r.peer_host;const w=$('#deskWho');if(w)w.textContent=peerHost.split(' ')[0]}
+  if(r.webui_version||r.help_version||r.cli_version)renderVersionBadge(r.webui_version,r.help_version||r.cli_version);
   if(typeof r.latency_ms==='number')desk.rtt=r.latency_ms;
   if(r.proto_version){protoLegacy=String(r.proto_version)==='1';setCompat(protoLegacy)}
   applyTransportBadge(r);
@@ -568,7 +639,19 @@ es.addEventListener('lost',e=>{
   if(d&&d.reason==='blocked'){termLog('<span class="err">'+esc(d.hint)+'</span>');return}
   termLog('<span class="err">自动重连失败'+(d?'：'+esc(d.text)+'。'+esc(d.hint):'')+'；请处理后重新点击连接</span>');
 });
-es.addEventListener('upgrade-progress',e=>{const n=$('#upgrade-notice');n.style.display='flex';n.className='';$('#upgrade-msg').textContent=e.data});
+es.addEventListener('upgrade-progress',e=>{const n=$('#upgrade-notice');if(n.className==='success')return;n.style.display='flex';n.className='';const m=$('#upgrade-msg');m.textContent=e.data;m.title=e.data||''});
+es.addEventListener('upgrade-meter',e=>{
+  try{
+    const m=JSON.parse(e.data||'{}');
+    if(m.phase==='done'){setUpgradeMeter(100,false);return}
+    const n=$('#upgrade-notice');
+    if(n.className==='success')return;
+    n.style.display='flex';
+    n.className='';
+    if(m.message){const el=$('#upgrade-msg');el.textContent=m.message;el.title=m.message}
+    setUpgradeMeter(m.percent,true);
+  }catch(_){}
+});
 es.onerror=()=>{};
 
 // ===== 主题菜单 =====
@@ -579,7 +662,7 @@ es.onerror=()=>{};
   const NAMES={auto:'跟随系统',light:'浅色',gray:'灰色',dark:'深色'};
   function sync(){const p=T.get();btn.title='主题：'+NAMES[p]+(p==='auto'?'（当前'+NAMES[T.eff()]+'）':'');menu.querySelectorAll('.ti').forEach(e=>e.setAttribute('aria-checked',e.dataset.v===p?'true':'false'))}
   function close(){menu.style.display='none';btn.setAttribute('aria-expanded','false')}
-  function open(){const r=btn.getBoundingClientRect();menu.style.display='block';menu.style.top=(r.bottom+6)+'px';menu.style.right=Math.max(8,innerWidth-r.right)+'px';btn.setAttribute('aria-expanded','true');sync();const c=menu.querySelector('[aria-checked=true]');if(c)c.focus()}
+  function open(){const ci=$('#conn-info');if(ci)ci.style.display='none';const r=btn.getBoundingClientRect();menu.style.display='block';menu.style.top=(r.bottom+6)+'px';menu.style.right=Math.max(8,innerWidth-r.right)+'px';btn.setAttribute('aria-expanded','true');sync();const c=menu.querySelector('[aria-checked=true]');if(c)c.focus()}
   btn.addEventListener('click',e=>{e.stopPropagation();menu.style.display==='block'?close():open()});
   menu.addEventListener('click',e=>{e.stopPropagation();const t=e.target.closest('.ti');if(!t)return;T.set(t.dataset.v);close();btn.focus()});
   menu.addEventListener('keydown',e=>{
@@ -600,19 +683,50 @@ function formatConnectedTime(seconds){
   seconds=Math.max(0,Number(seconds)||0);if(seconds<60)return seconds+' 秒';if(seconds<3600)return Math.floor(seconds/60)+' 分钟';return Math.floor(seconds/3600)+' 小时 '+Math.floor(seconds%3600/60)+' 分钟';
 }
 function connectionRow(label,value,cls){return'<div class="conn-row"><span class="conn-label">'+esc(label)+'</span><span class="conn-value '+(cls||'')+'">'+esc(value||'—')+'</span></div>'}
+let connInfoSeq=0;
+function placeConnectionInfo(){
+  const panel=$('#conn-info');
+  if(!panel||!status||typeof status.getBoundingClientRect!=='function')return;
+  const r=status.getBoundingClientRect();
+  if(r&&r.bottom>0){
+    panel.style.top=Math.round(r.bottom+6)+'px';
+    panel.style.right=Math.max(8,Math.round((window.innerWidth||0)-r.right))+'px';
+  }
+}
 async function showConnectionInfo(){
-  if(!connected)return;const panel=$('#conn-info');panel.style.display='block';panel.innerHTML='<div class="conn-title"><span>连接状态</span><span class="meta">测量中...</span></div>';
-  const r=await api('/api/status',{});if(!r.connected){panel.innerHTML='<div class="conn-title"><span>连接状态</span></div>'+connectionRow('状态','已断开');return}
+  const panel=$('#conn-info'),tm=$('#themeMenu');
+  if(tm){tm.style.display='none';const tb=$('#themeBtn');if(tb)tb.setAttribute('aria-expanded','false')}
+  const seq=++connInfoSeq;
+  panel.style.display='block';
+  placeConnectionInfo();
+  panel.innerHTML='<div class="conn-title"><span>连接状态</span><span class="meta">'+(connected?'测量中...':'读取中...')+'</span></div>';
+  const r=await api(connected?'/api/status':'/api/status?probe=0',{});
+  if(seq!==connInfoSeq||panel.style.display!=='block')return;
+  if(r&&(r.webui_version||r.help_version||r.cli_version))renderVersionBadge(r.webui_version,r.help_version||r.cli_version);
+  if(!r||!r.connected){
+    const wv=(r&&r.webui_version)||webuiVersion,hv=(r&&(r.help_version||r.cli_version))||cliVersion;
+    const srv=(r&&(r.server||r.default_server))||defaultServerFromBackend||'';
+    const stLabel=(status&&status.textContent)||'未连接';
+    panel.innerHTML='<div class="conn-title"><span>连接状态</span><span class="meta">'+esc(stLabel)+'</span></div>'+
+      connectionRow('服务器',srv)+connectionRow('传输','')+connectionRow('往返延迟','')+
+      connectionRow('远端主机','')+connectionRow('远端版本','')+connectionRow('工具协议','')+
+      connectionRow('Help 版本',hv)+connectionRow('WebUI 版本',wv)+
+      connectionRow('会话 ID','')+connectionRow('已连接','');
+    return;
+  }
   applyTransportBadge(r);
   const mode=r.p2p?(r.p2p_path==='udp_relay'?'UDP 中继':'P2P 直连'):'中继转发',latency=r.latency_ms!==undefined?r.latency_ms+' ms':'不可用';
   panel.innerHTML='<div class="conn-title"><span>连接状态</span><span class="ok">'+esc(mode)+'</span></div>'+
     connectionRow('服务器',r.server)+connectionRow('传输',mode,r.p2p&&r.p2p_path!=='udp_relay'?'transport-p2p':'')+connectionRow('往返延迟',latency)+
-    connectionRow('远端主机',r.peer_host)+connectionRow('远端版本',r.peer_version)+connectionRow('工具协议',r.proto_version?('v'+r.proto_version+(r.proto_version==='1'?'（兼容模式，安全防护已降级）':'')):'')+connectionRow('Help 版本',r.help_version)+
+    connectionRow('远端主机',r.peer_host)+connectionRow('远端版本',r.peer_version)+connectionRow('工具协议',r.proto_version?('v'+r.proto_version+(r.proto_version==='1'?'（兼容模式，安全防护已降级）':'')):'')+connectionRow('Help 版本',r.help_version||r.cli_version||cliVersion)+
+    connectionRow('WebUI 版本',r.webui_version||webuiVersion)+
     connectionRow('会话 ID',r.session_id)+connectionRow('已连接',formatConnectedTime(r.connected_seconds));
 }
-status.onclick=e=>{e.stopPropagation();const panel=$('#conn-info');if(panel.style.display==='block')panel.style.display='none';else showConnectionInfo()};
+status.onclick=e=>{e.stopPropagation();const panel=$('#conn-info');if(panel.style.display==='block'){connInfoSeq++;panel.style.display='none'}else showConnectionInfo()};
 $('#conn-info').onclick=e=>e.stopPropagation();
-document.addEventListener('click',()=>{$('#conn-info').style.display='none'});
+document.addEventListener('click',()=>{connInfoSeq++;$('#conn-info').style.display='none'});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#conn-info').style.display==='block'){connInfoSeq++;$('#conn-info').style.display='none'}});
+window.addEventListener('resize',()=>{if($('#conn-info').style.display==='block')placeConnectionInfo()});
 
 // ========== 协助码输入 ==========
 // 一个输入框：输入/粘贴时自动按 4 位加“-”显示（XXXX-XXXX-XXXX）。隐藏的 #code 始终是数据源：
@@ -686,22 +800,42 @@ $('#connLegacyNo').onclick=()=>{connToastHide();setStatus(false,'未连接')};
 $('#connLegacyOk').onclick=()=>{connToastHide();doConnect(true)};
 es.addEventListener('connect-fallback',()=>{if(connecting)connToastShow('retry','对端是旧版，正在以兼容模式重试…','仅限可信网络；兼容模式安全性较低')});
 
-// 中转地址记忆：连接成功后保存，下次打开页面自动带出。失败/无存储时静默忽略。
-function loadServerMemo(){try{const v=localStorage.getItem('ra-relay');const e=document.getElementById('server');if(v&&e&&!e.value)e.value=v}catch(_){}}
+// 中转地址开关：默认收起（按协助码自动找中转），打开后显示输入框；若启动时通过 --server / REMOTE_RELAY_SERVER 指定了中转，则自动展开并填充。
+function loadServerMemo(){try{return localStorage.getItem('ra-relay')||''}catch(_){return ''}}
 function saveServerMemo(v){try{if(v)localStorage.setItem('ra-relay',v);else localStorage.removeItem('ra-relay')}catch(_){}}
-loadServerMemo();
-// 同步后端环境变量 REMOTE_RELAY_SERVER 到界面输入框与占位提示，避免输入框看似为空却在后台暗中连向其它中转。
+let relayUserTouched=false;
+function syncCustomRelayUI(focusInput){
+  const chk=$('#customRelay'),inp=$('#server');
+  if(!chk||!inp)return;
+  const on=!!chk.checked;
+  inp.hidden=!on;
+  if(on){
+    if(!inp.value){const memo=defaultServerFromBackend||loadServerMemo();if(memo)inp.value=memo}
+    if(focusInput){inp.focus();if(inp.select)inp.select()}
+  }
+}
+if($('#customRelay')){$('#customRelay').addEventListener('change',()=>{relayUserTouched=true;syncCustomRelayUI(true)});syncCustomRelayUI(false)}
+if($('#server')){$('#server').addEventListener('input',()=>{relayUserTouched=true});$('#server').addEventListener('keydown',e=>{if(!e.isComposing&&e.key==='Enter'){e.preventDefault();if(!connected)$('#connect').click()}})}
+// 同步后端版本与默认中转地址（--server / REMOTE_RELAY_SERVER）到界面。
 if(TOKEN&&typeof fetch==='function'){
-  fetch('/api/status',{headers:{'X-Auth-Token':TOKEN}}).then(r=>r.ok?r.json():null).then(d=>{
-    if(!d||!d.default_server)return;
-    const e=document.getElementById('server');if(!e)return;
-    e.placeholder='默认: '+d.default_server;
-    if(!e.value)e.value=d.default_server;
+  fetch('/api/status?probe=0',{headers:{'X-Auth-Token':TOKEN}}).then(r=>r.ok?r.json():null).then(d=>{
+    if(!d)return;
+    renderVersionBadge(d.webui_version,d.help_version||d.cli_version);
+    if(d.default_server){
+      defaultServerFromBackend=d.default_server;
+      const e=$('#server'),chk=$('#customRelay');
+      if(e)e.placeholder='默认: '+d.default_server;
+      if(!relayUserTouched){
+        if(e&&!e.value)e.value=d.default_server;
+        if(chk){chk.checked=true;syncCustomRelayUI(false)}
+      }
+    }
   }).catch(()=>{});
 }
 async function doConnect(allowLegacy){
   if(connecting)return;
-  const code=$('#code').value.trim(),server=$('#server').value.trim(),noauth=$('#noauth').checked;
+  const code=$('#code').value.trim(),customOn=$('#customRelay')?!!$('#customRelay').checked:true,server=customOn?$('#server').value.trim():'',noauth=$('#noauth').checked;
+  const ignoreDefault=!customOn&&(!!defaultServerFromBackend||relayUserTouched);
   const label=connectLabel(server,code);
   const ctrl=new AbortController();connecting={ctrl};
   // 发起新连接时后端会先关掉旧连接：同样先停终端会话，避免取消/失败后残留红色中断字样
@@ -713,13 +847,15 @@ async function doConnect(allowLegacy){
   const timer=setTimeout(()=>{timedOut=true;ctrl.abort()},CONNECT_ABORT_MS);
   let r;
   try{
+    const reqBody={code,server,no_auth:noauth,allow_legacy:!!allowLegacy};
+    if(ignoreDefault)reqBody.ignore_default_server=true;
     const resp=await fetch('/api/connect',{method:'POST',headers:{'Content-Type':'application/json','X-Auth-Token':TOKEN},
-      body:JSON.stringify({code,server,no_auth:noauth,allow_legacy:!!allowLegacy}),signal:ctrl.signal});
+      body:JSON.stringify(reqBody),signal:ctrl.signal});
     r=await resp.json();
   }catch(e){r=ctrl.signal.aborted?(timedOut?{ok:false,code:'timeout',reason:'连接超时'}:{ok:false,code:'canceled'}):{ok:false,code:'other',reason:'请求失败',error:String(e)}}
   clearTimeout(timer);connecting=null;renderConnBtn();
   if(r.ok){
-    saveServerMemo(server);
+    if(customOn&&server)saveServerMemo(server);
     const d=parseMCP(r.result);
     protoLegacy=String(d.proto_version||'')==='1';
     setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();window.PtyTerm&&PtyTerm.connected();openTerm();termOnConnected();refreshProto();scheduleTransportPoll();
@@ -789,7 +925,8 @@ function resetRemoteState(){
   desk.encId=0;desk.capId=0;desk.mode='';desk.dec={h265:'',h264:''};desk.rtt=0;desk.h265Codec='';desk.h264Codec='';
   desk.pausedByHidden=false;desk.lastPos=null;desk.pressed.clear();if(desk.downBtns)desk.downBtns.clear();
   const clk=$('#deskClock');if(clk)clk.textContent='00:00:00';
-  const sig=$('#deskSig');if(sig)sig.dataset.s='idle';
+  const sig=$('#deskSig');if(sig){sig.dataset.s='idle';sig.dataset.state='idle';sig.title='连接状态与信号详情'}
+  const ptxt=$('#deskPillTxt');if(ptxt)ptxt.textContent='未连接';
   const inf=$('#deskInfo');if(inf)inf.hidden=true;
   procAutoStop();
 }
@@ -860,15 +997,103 @@ function peerHostIsWindows(h){
   const sys=f.slice(0,-1),w=x=>String(x||'').toLowerCase()==='windows';
   return w(sys[sys.length-1])||(sys.length>=2&&w(sys[sys.length-2]));
 }
+function setUpgradeMeter(percent,show){
+  const p=$('#upgrade-prog'),f=$('#upgrade-prog-fill'),t=$('#upgrade-prog-pct');
+  if(!p||!f||!t)return;
+  if(!show){p.hidden=true;p.classList.remove('indet');f.style.width='0%';t.textContent='';return}
+  p.hidden=false;
+  if(typeof percent!=='number'||percent<0||!Number.isFinite(percent)){
+    p.classList.add('indet');t.textContent='…';return;
+  }
+  const v=Math.max(0,Math.min(100,percent));
+  p.classList.remove('indet');
+  f.style.width=v.toFixed(1)+'%';
+  t.textContent=Math.round(v)+'%';
+}
 function setUpgradeInfo(meta){
   peerVersion=meta.peer_version||'';helpVersion=meta.help_version||'';peerHost=meta.peer_host||'';
+  if(helpVersion)renderVersionBadge(undefined,helpVersion);
   // 对端系统影响快捷键显示（macOS 用 Cmd），连上后按新 peerHost 重渲染按钮。
   if(typeof deskKeysRender==='function')deskKeysRender();
-  const n=$('#upgrade-notice');n.className='';
+  const n=$('#upgrade-notice');n.className='';setUpgradeMeter(0,false);
   if(!isVersionOlder(peerVersion,helpVersion)){n.style.display='none';return}
   $('#upgrade-msg').textContent='远端 share '+peerVersion+'，当前 help '+helpVersion;
-  n.style.display='flex';$('#upgrade-select').disabled=false;$('#upgrade-select').style.display='inline-block';
+  n.style.display='flex';
+  const sel=$('#upgrade-select'),auto=$('#upgrade-auto');
+  if(sel){sel.disabled=false;sel.style.display='inline-block'}
+  if(auto){auto.disabled=false;auto.style.display='inline-block'}
 }
+function finishUpgradeUI(r,statusCode){
+  const sel=$('#upgrade-select'),auto=$('#upgrade-auto');
+  if(!r||!r.ok){
+    setUpgradeMeter(0,false);
+    const em=(r&&r.error)||('升级失败: HTTP '+statusCode);
+    $('#upgrade-msg').textContent=em;$('#upgrade-msg').title=em;
+    if(sel)sel.disabled=false;
+    if(auto)auto.disabled=false;
+    return;
+  }
+  const newVersion=r.peer_version||r.new_version||peerVersion;
+  if(sel)sel.style.display='none';
+  if(auto)auto.style.display='none';
+  resetRemoteState();
+  $('#upgrade-notice').style.display='flex';$('#upgrade-notice').className='success';
+  setUpgradeMeter(100,false);
+  peerVersion=newVersion;
+  const shaNote=r.sha256?'（SHA256 已校验）':'';
+  const okMsg='share 已升级到 '+newVersion+shaNote+(r.warning?'；'+r.warning:'');
+  $('#upgrade-msg').textContent=okMsg;$('#upgrade-msg').title=okMsg;
+  loadDrives();
+}
+function uploadUpgradeXHR(file){
+  return new Promise((resolve,reject)=>{
+    const form=new FormData();form.append('binary',file,file.name);
+    if(typeof XMLHttpRequest!=='function'){
+      fetch('/api/upgrade',{method:'POST',headers:{'X-Auth-Token':TOKEN},body:form})
+        .then(async resp=>resolve({status:resp.status,data:await resp.json()})).catch(reject);
+      return;
+    }
+    const xhr=new XMLHttpRequest();
+    xhr.open('POST','/api/upgrade');
+    xhr.setRequestHeader('X-Auth-Token',TOKEN);
+    if(xhr.upload){
+      xhr.upload.onprogress=e=>{
+        if(e.lengthComputable&&e.total>0){
+          const pct=e.loaded*100/e.total;
+          $('#upgrade-msg').textContent='正在提交本地升级包 '+file.name+' ('+Math.round(pct)+'%)';
+          setUpgradeMeter(pct,true);
+        }
+      };
+    }
+    xhr.onload=()=>{
+      let data={ok:false,error:'HTTP '+xhr.status};
+      try{data=JSON.parse(xhr.responseText)}catch(_){}
+      resolve({status:xhr.status,data});
+    };
+    xhr.onerror=()=>reject(new Error('网络错误'));
+    xhr.send(form);
+  });
+}
+if($('#upgrade-auto'))$('#upgrade-auto').onclick=async()=>{
+  const defenderNote=peerHostIsWindows(peerHost)?'\n\n注意：Windows Defender 可能把 share 误报为威胁，结束进程并隔离文件，导致升级中断。建议先为 share 所在目录添加排除项。':'';
+  if(!confirm('将自动下载对端系统架构对应的最新官方版本、校验 SHA256 后上传并热升级远端 share。继续吗？'+defenderNote))return;
+  const sel=$('#upgrade-select'),auto=$('#upgrade-auto'),connBtn=$('#connect');
+  if(sel)sel.disabled=true;if(auto)auto.disabled=true;connBtn.disabled=true;
+  $('#upgrade-notice').className='';$('#upgrade-notice').style.display='flex';
+  $('#upgrade-msg').textContent='正在准备一键升级…';setUpgradeMeter(-1,true);
+  try{
+    const resp=await fetch('/api/upgrade/auto',{method:'POST',headers:{'Content-Type':'application/json','X-Auth-Token':TOKEN},body:'{}'});
+    const raw=await resp.text();
+    let r={ok:false,error:raw.trim()||('HTTP '+resp.status)};
+    try{const parsed=JSON.parse(raw);if(parsed&&typeof parsed==='object')r=parsed}catch(_){}
+    finishUpgradeUI(r,resp.status);
+  }catch(e){
+    setUpgradeMeter(0,false);
+    const em='一键升级请求失败: '+String(e);
+    $('#upgrade-msg').textContent=em;$('#upgrade-msg').title=em;
+    if(sel)sel.disabled=false;if(auto)auto.disabled=false;
+  }finally{connBtn.disabled=false;renderConnBtn()}
+};
 $('#upgrade-select').onclick=()=>$('#upgrade-file').click();
 $('#upgrade-file').onchange=async()=>{
   const input=$('#upgrade-file'),file=input.files&&input.files[0];if(!file)return;
@@ -876,19 +1101,18 @@ $('#upgrade-file').onchange=async()=>{
   // Windows 上 Defender 可能把 share 当威胁结束进程并隔离文件，升级会停在半途；先提醒加排除项。
   const defenderNote=peerHostIsWindows(peerHost)?'\n\n注意：Windows Defender 可能把 share 误报为威胁，结束进程并隔离文件，导致升级中断。建议先为 share 所在目录添加排除项。':'';
   if(!confirm('将 '+file.name+' 传到远端，验证后以先建后断方式升级 share。继续吗？'+defenderNote))return;
-  const btn=$('#upgrade-select'),connBtn=$('#connect');btn.disabled=true;connBtn.disabled=true;
+  const sel=$('#upgrade-select'),auto=$('#upgrade-auto'),connBtn=$('#connect');
+  if(sel)sel.disabled=true;if(auto)auto.disabled=true;connBtn.disabled=true;
   $('#upgrade-notice').className='';$('#upgrade-notice').style.display='flex';
-  $('#upgrade-msg').textContent='正在准备升级...';
-  const form=new FormData();form.append('binary',file,file.name);
+  $('#upgrade-msg').textContent='正在准备上传升级包…';setUpgradeMeter(0,true);
   try{
-    const resp=await fetch('/api/upgrade',{method:'POST',headers:{'X-Auth-Token':TOKEN},body:form});
-    const r=await resp.json();
-    if(!r.ok){$('#upgrade-msg').textContent=r.error||('升级失败: HTTP '+resp.status);btn.disabled=false;return}
-    const newVersion=r.peer_version||r.new_version||peerVersion;
-    btn.style.display='none';resetRemoteState();$('#upgrade-notice').style.display='flex';$('#upgrade-notice').className='success';
-    peerVersion=newVersion;$('#upgrade-msg').textContent='share 已升级到 '+newVersion+(r.warning?'；'+r.warning:'');loadDrives();
-  }catch(e){$('#upgrade-msg').textContent='升级请求失败: '+String(e);btn.disabled=false}
-  finally{connBtn.disabled=false;renderConnBtn()}
+    const {status:st,data:r}=await uploadUpgradeXHR(file);
+    finishUpgradeUI(r,st);
+  }catch(e){
+    setUpgradeMeter(0,false);
+    $('#upgrade-msg').textContent='升级请求失败: '+String(e);
+    if(sel)sel.disabled=false;if(auto)auto.disabled=false;
+  }finally{connBtn.disabled=false;renderConnBtn()}
 };
 
 // ========== Tabs ==========
@@ -1035,6 +1259,144 @@ function makeFileDecoder(){
 $('#term-output').addEventListener('mouseup',e=>{if(!String(window.getSelection()).length&&e.target!==$('#termInput'))$('#termInput').focus()});
 function openTerm(){openTab('term','终端','term-box',()=>{if(window.PtyTerm&&PtyTerm.show())return;$('#termInput').focus()},true)}
 function termHasSelection(){return String(window.getSelection()).length>0}
+// 命令行模式 Tab 路径补全：从光标前提取当前参数 token（支持未闭合与紧贴的已闭合引号）、
+// 解析目录与前缀，调远端 list_dir 完成唯一匹配补全 / 最长公共前缀补全 / 候选列表展示。
+function termParseTabToken(line,cursor){
+  const pos=typeof cursor==='number'?Math.max(0,Math.min(cursor,line.length)):line.length;
+  const before=line.slice(0,pos);
+  let quote='',qStart=-1,lastClosed=null;
+  for(let i=0;i<before.length;i++){
+    const ch=before[i];
+    if(quote){if(ch===quote){lastClosed={start:qStart,end:i,quote};quote=''}}
+    else if(ch==='"'||ch==="'"){quote=ch;qStart=i;lastClosed=null}
+  }
+  if(quote)return{start:qStart,token:before.slice(qStart+1),quote,pos};
+  // 光标紧贴在刚闭合的引号之后（例如 ls "app"|）：按该引号内 token 继续补全，避免把引号本身当文件名。
+  if(lastClosed&&lastClosed.end===pos-1&&(lastClosed.start===0||/\s/.test(before[lastClosed.start-1]))){
+    return{start:lastClosed.start,token:before.slice(lastClosed.start+1,lastClosed.end),quote:lastClosed.quote,pos};
+  }
+  let start=pos;
+  while(start>0&&!/\s/.test(before[start-1]))start--;
+  return{start,token:before.slice(start),quote:'',pos};
+}
+function termSplitPathPrefix(token,cwd,home,isWin){
+  let lastSep=-1;
+  for(let i=token.length-1;i>=0;i--){
+    const ch=token[i];
+    if(ch==='/'||(isWin&&ch==='\\')){lastSep=i;break}
+  }
+  const dirPart=lastSep>=0?token.slice(0,lastSep+1):'';
+  const namePrefix=lastSep>=0?token.slice(lastSep+1):token;
+  const sep=isWin?(dirPart.indexOf('/')>=0&&dirPart.indexOf('\\')<0?'/':'\\'):'/';
+  const baseCwd=cwd||(isWin?'.':'/');
+  let remoteDir=baseCwd;
+  if(dirPart){
+    if(dirPart.indexOf('~/')===0||(isWin&&dirPart.indexOf('~\\')===0)){
+      if(home){
+        const h=home.replace(/[\\\/]+$/,'');
+        remoteDir=h+dirPart.slice(1);
+      }else{
+        remoteDir=dirPart;
+      }
+    }else if(isWin?(/^[A-Za-z]:[\\\/]|^\\\\/.test(dirPart)):dirPart.startsWith('/')){
+      remoteDir=dirPart;
+    }else if(isWin&&/^[\\\/]/.test(dirPart)){
+      const dm=/^[A-Za-z]:/.exec(baseCwd);
+      remoteDir=(dm?dm[0]:'')+dirPart;
+    }else{
+      const base=baseCwd.replace(/[\\\/]+$/,'');
+      remoteDir=base+(isWin?'\\':'/')+dirPart;
+    }
+  }
+  return{dirPart,namePrefix,remoteDir,sep};
+}
+function termCommonPrefix(names,ci){
+  if(!names.length)return '';
+  let pref=names[0];
+  for(let i=1;i<names.length&&pref;i++){
+    const cur=names[i];
+    let j=0,lim=Math.min(pref.length,cur.length);
+    while(j<lim){
+      const a=ci?pref[j].toLowerCase():pref[j];
+      const b=ci?cur[j].toLowerCase():cur[j];
+      if(a!==b)break;
+      j++;
+    }
+    pref=pref.slice(0,j);
+  }
+  return pref;
+}
+let termTabGen=0,termTabCtl=null;
+function termAbortTab(){termTabGen++;if(termTabCtl){try{termTabCtl.abort()}catch(_){}termTabCtl=null}}
+async function termTabComplete(){
+  if(!connected||termRunning)return;
+  const inp=$('#termInput');
+  if(!inp)return;
+  const snapVal=inp.value;
+  const snapPos=typeof inp.selectionStart==='number'?inp.selectionStart:snapVal.length;
+  const snapEnd=typeof inp.selectionEnd==='number'?inp.selectionEnd:snapPos;
+  const parsed=termParseTabToken(snapVal,snapPos);
+  const isWin=remoteOS?remoteOS==='windows':peerHostIsWindows(peerHost);
+  const sp=termSplitPathPrefix(parsed.token,termCwd,termHome,isWin);
+  termAbortTab();
+  const myGen=termTabGen;
+  const ctl=new AbortController();
+  termTabCtl=ctl;
+  const timer=setTimeout(()=>ctl.abort(),5000);
+  try{
+    const r=await api('/api/call',{tool:'list_dir',args:{path:sp.remoteDir,max_entries:500}},ctl.signal);
+    if(myGen!==termTabGen||!r.ok||!connected||termRunning)return;
+    const curPos=typeof inp.selectionStart==='number'?inp.selectionStart:inp.value.length;
+    const curEnd=typeof inp.selectionEnd==='number'?inp.selectionEnd:curPos;
+    if(inp.value!==snapVal||curPos!==snapPos||curEnd!==snapEnd)return; // 查询期间用户继续键入了，不覆盖输入
+    const d=parseMCP(r.result);
+    if(!d||!Array.isArray(d.entries))return;
+    const wantLow=sp.namePrefix.toLowerCase();
+    const matches=d.entries.filter(e=>{
+      if(!e||!e.name||e.name==='.'||e.name==='..')return false;
+      if(!sp.namePrefix&&e.name.startsWith('.'))return false; // 空前缀默认不刷隐藏文件，输入 "." 后再显示
+      return isWin?e.name.toLowerCase().startsWith(wantLow):e.name.startsWith(sp.namePrefix);
+    }).sort((a,b)=>a.name.localeCompare(b.name));
+    if(!matches.length)return;
+    const beforeStart=snapVal.slice(0,parsed.start);
+    let after=snapVal.slice(parsed.pos);
+    // 若光标位于已闭合引号内部，补全时消费掉原右引号，避免出现重复引号。
+    if(parsed.quote&&after.startsWith(parsed.quote))after=after.slice(1);
+    // quoteInside=true（目录或公共前缀）时仍保持引号成对闭合，但把光标放在右引号之前：
+    // 这样用户直接按回车可合法执行，继续按 Tab/打字也仍在引号内部。
+    const applyReplace=(text,isDir,quoteInside)=>{
+      let q=parsed.quote;
+      if(!q&&(/\s/.test(text)||text.indexOf('"')>=0||text.indexOf("'")>=0)){
+        q=(!isWin&&text.indexOf('"')>=0&&text.indexOf("'")<0)?"'":'"';
+      }
+      let rep=text,cursorOffset=text.length;
+      if(q){
+        const body=(q==='"'&&!isWin)?text.replace(/"/g,'\\"'):text;
+        rep=q+body+q;
+        cursorOffset=quoteInside?(rep.length-1):rep.length;
+      }
+      if(!isDir&&!quoteInside&&!(after&&/^\s/.test(after))){rep+=' ';cursorOffset=rep.length}
+      inp.value=beforeStart+rep+after;
+      const np=beforeStart.length+cursorOffset;
+      if(inp.setSelectionRange)inp.setSelectionRange(np,np);
+    };
+    if(matches.length===1){
+      const m=matches[0],isDir=m.kind==='dir';
+      applyReplace(sp.dirPart+m.name+(isDir?sp.sep:''),isDir,isDir);
+      return;
+    }
+    const lcp=termCommonPrefix(matches.map(m=>m.name),isWin);
+    if(lcp.length>sp.namePrefix.length){
+      applyReplace(sp.dirPart+lcp,true,true);
+      return;
+    }
+    const MAX_SHOW=60;
+    const shown=matches.slice(0,MAX_SHOW).map(m=>esc(m.name+(m.kind==='dir'?sp.sep:''))).join('  ');
+    const more=matches.length>MAX_SHOW?('  ...（共 '+matches.length+' 项）'):'';
+    termLog('<span class="cmd">'+esc(termPromptText()+' '+snapVal)+'</span>');
+    termLog('<span class="meta">'+shown+more+'</span>');
+  }finally{clearTimeout(timer);if(termTabCtl===ctl)termTabCtl=null}
+}
 $('#termInput').addEventListener('keydown',e=>{
   const inp=$('#termInput');
   if(e.ctrlKey&&!e.altKey&&!e.metaKey&&(e.key==='c'||e.key==='C')){
@@ -1046,6 +1408,7 @@ $('#termInput').addEventListener('keydown',e=>{
     inp.value='';histIdx=-1;return;
   }
   if(e.ctrlKey&&!e.altKey&&!e.metaKey&&(e.key==='l'||e.key==='L')){e.preventDefault();termClear();return}
+  if(e.key==='Tab'&&!e.ctrlKey&&!e.altKey&&!e.metaKey){if(e.isComposing)return;e.preventDefault();if(!e.shiftKey)termTabComplete();return}
   if(e.key==='Enter'){e.preventDefault();if(termRunning)return;const v=inp.value;inp.value='';if(v.trim())execCmd(v);else termLog('<span class="cmd">'+esc(termPromptText())+'</span>')}
   else if(e.key==='ArrowUp'){e.preventDefault();if(cmdHistory.length){histIdx=Math.min(cmdHistory.length-1,histIdx+1);inp.value=cmdHistory[cmdHistory.length-1-histIdx]||''}}
   else if(e.key==='ArrowDown'){e.preventDefault();histIdx=Math.max(-1,histIdx-1);inp.value=histIdx<0?'':cmdHistory[cmdHistory.length-1-histIdx]||''}
@@ -1110,13 +1473,14 @@ async function termOnConnected(){
     }else{
       termLog('<span class="ok">已连接对端</span><span class="meta">（未能探测系统信息：'+esc((d&&d.error)||r.error||'无输出')+'）</span>');
     }
-    termLog('<span class="meta">提示：Ctrl+C 中断命令，Ctrl+L 清屏，上下键翻历史。</span>');
+    termLog('<span class="meta">提示：Tab 补全路径，Ctrl+C 中断命令，Ctrl+L 清屏，上下键翻历史。</span>');
     termProbeAt=Date.now();
   }catch(e){termLog('<span class="err">探测远端失败: '+esc(String(e))+'</span>')}
   finally{termProbeBusy=false;termRenderPrompt()}
 }
 function termOnDisconnected(){
   termProbeAt=0;
+  termAbortTab();
   if(termRunning)termInterrupt();
   termRenderPrompt();
 }
@@ -1201,10 +1565,23 @@ async function execStream(argv){
   }
 }
 
+function isSudoNoTTYText(s){
+  return /sudo:\s*(no tty present|a terminal is required|a password is required)/i.test(String(s||''));
+}
+function trackSudoNoTTY(decs,stream,txt){
+  if(!decs||!txt)return;
+  const k=stream==='stderr'?'stderr':'stdout';
+  if(!decs._tail)decs._tail={};
+  const next=((decs._tail[k]||'')+txt).slice(-160);
+  decs._tail[k]=next;
+  if(isSudoNoTTYText(next))decs._sudoNoTTY=true;
+}
 function execEvent(ev,decs){
   if(ev.type==='chunk'){
     const dec=decs[ev.stream]||decs.stdout;
-    termAppend(dec(b64bytes(ev.data||'')),ev.stream==='stderr'?'err':'');
+    const txt=dec(b64bytes(ev.data||''));
+    trackSudoNoTTY(decs,ev.stream,txt);
+    termAppend(txt,ev.stream==='stderr'?'err':'');
     return;
   }
   if(ev.type==='error'){
@@ -1218,9 +1595,14 @@ function execEvent(ev,decs){
     // 渲染不会重复输出。
     const d=parseMCP(ev.result);
     if(d.stdout)termAppend(d.stdout);
-    if(d.stderr)termAppend(d.stderr,'err');
+    if(d.stderr){trackSudoNoTTY(decs,'stderr',d.stderr);termAppend(d.stderr,'err')}
     if(d.error)termLog('<span class="err">无法执行: '+esc(d.error)+'</span>'); // 命令没能启动的原因
-    if(d.exit_code)termLog('<span class="err">[退出码 '+esc(d.exit_code)+']</span>');
+    if(d.exit_code){
+      termLog('<span class="err">[退出码 '+esc(d.exit_code)+']</span>');
+      if(decs&&decs._sudoNoTTY){
+        termLog('<span class="meta">提示：当前为非交互命令行模式（无 TTY），请改用 echo &lt;密码&gt; | sudo -S &lt;命令&gt;（或在被控端加 --allow-pty 启用真终端）。</span>');
+      }
+    }
   }
 }
 
@@ -1508,11 +1890,9 @@ async function callTool(tool,args){
   return await api('/api/call',{tool,args});
 }
 function decodeToolText(v){
-  if(typeof v==='string'){
-    // exec 的 stdout 在 MCP 结果里是普通文本（少数路径才是 base64 / 字节数组）。
-    if(/^[\s]*[\[{]/.test(v)||!/^[A-Za-z0-9+/=\r\n]+$/.test(v))return v;
-    try{return new TextDecoder().decode(b64bytes(v))}catch(e){return v}
-  }
+  // MCP humanizeExec 已把 exec 的 stdout/stderr 转为明文 UTF-8 字符串，切勿按正则猜 base64：
+  // Unix 路径（如 /home/Admin/Desktop）全由 [A-Za-z0-9+/] 组成，误当 base64 解码会变成乱码。
+  if(typeof v==='string')return v;
   if(Array.isArray(v))return new TextDecoder().decode(new Uint8Array(v));
   return '';
 }
@@ -1743,7 +2123,7 @@ async function killProc(pid,pname){
     const argv=peerHostIsWindows(peerHost)?['taskkill','/PID',String(pid),'/F']:['kill','-KILL',String(pid)];
     try{r=await api('/api/call',{tool:'exec',args:{argv,timeout_ms:15000}})}catch(err){r={ok:false,error:String(err)}}
     if(r.ok){const d=parseMCP(r.result);
-      r={ok:true,result:JSON.stringify({ok:Number(d.exit_code||0)===0,message:d.exit_code===0?'':new TextDecoder().decode(b64bytes(d.stderr||''))})};
+      r={ok:true,result:JSON.stringify({ok:Number(d.exit_code||0)===0,message:d.exit_code===0?'':decodeToolText(d.stderr)})};
     }
   }
   if(!r.ok){procToast('结束进程 '+pid+' 失败：'+(r.error||'请求失败'),true);return}
@@ -1931,7 +2311,8 @@ let driveLoadGeneration=0;
 // 上传更阴，/tmp + '\' + a.txt 会在根目录建出一个名为 "tmp\a.txt" 的文件，静默传错地方。
 function joinRemote(dir,name){
   const base=dir.replace(/[\\\/]$/,'');
-  return base+(remoteOS==='windows'?'\\':'/')+name;
+  const isWin=remoteOS?remoteOS==='windows':peerHostIsWindows(peerHost);
+  return base+(isWin?'\\':'/')+name;
 }
 async function fetchDirResult(path){
   const k=path.replace(/[\\\/]$/,'')||path;if(Object.prototype.hasOwnProperty.call(treeCache,k))return{ok:true,entries:treeCache[k]};
@@ -2051,11 +2432,37 @@ function ctxUpload(p){
     const file=input.files[0];if(!file)return;
     const remotePath=joinRemote(p,file.name);
     termLog('<span class="meta">上传中: '+esc(file.name)+' ('+formatSize(file.size)+')</span>');
-    // 走 arrayBuffer 而不是 file.text()：后者按 UTF-8 解码，二进制文件必坏。
-    const content=b64FromBytes(new Uint8Array(await file.arrayBuffer()));
-    const r=await api('/api/call',{tool:'write_file',args:{path:remotePath,content,create:true}});
-    if(r.ok){termLog('<span class="ok">上传完成: '+esc(remotePath)+'</span>');delete treeCache[p.replace(/[\\\/]$/,'')]}
-    else termLog('<span class="err">上传失败: '+esc(r.error)+'</span>');
+    procToast('上传中: '+file.name+' (0%)',false);
+    // 按块切片读取而不是一次性 file.arrayBuffer()，避免大文件占满内存，并控制在合理分块大小避免堵死通道。
+    const CH=256*1024;
+    let ok=true,errMsg='';
+    desk.uploading=(desk.uploading||0)+1;
+    try{
+      let full=null,size=typeof file.size==='number'?file.size:-1;
+      if(size<0){full=new Uint8Array(await file.arrayBuffer());size=full.length}
+      if(!connected){ok=false;errMsg='连接已断开'}
+      else if(size<=CH){
+        const chunk=full||await readFileSlice(file,0,size);
+        const r=await api('/api/call',{tool:'write_file',args:{path:remotePath,content:b64FromBytes(chunk),create:true}});
+        if(!r.ok){ok=false;errMsg=r.error||'上传失败'}
+      }else{
+        for(let off=0;off<size;off+=CH){
+          if(!connected){ok=false;errMsg='连接已断开';break}
+          const end=Math.min(size,off+CH);
+          const chunk=full?full.subarray(off,end):await readFileSlice(file,off,end);
+          const args={path:remotePath,content:b64FromBytes(chunk)};
+          // 同时携带 at 与 append：新版 share 走 WriteAt（幂等），旧版 share 忽略未知 at 后走 O_APPEND，避免重复截断。
+          if(off===0)args.create=true;else{args.at=off;args.append=true}
+          const r=await api('/api/call',{tool:'write_file',args});
+          if(!r.ok){ok=false;errMsg=r.error||'上传失败';break}
+          const pct=Math.min(100,Math.round((end/Math.max(1,size))*100));
+          procToast('上传中: '+file.name+' ('+pct+'%)',false);
+        }
+      }
+    }catch(e){ok=false;errMsg='读取本地文件失败: '+String((e&&e.message)||e)}
+    finally{desk.uploading=Math.max(0,(desk.uploading||1)-1)}
+    if(ok){procToast('上传完成: '+file.name,false);termLog('<span class="ok">上传完成: '+esc(remotePath)+'</span>');delete treeCache[p.replace(/[\\\/]$/,'')]}
+    else{procToast('上传失败: '+errMsg,true);termLog('<span class="err">上传失败: '+esc(errMsg)+'</span>')}
   };
   input.click();
 }
@@ -2075,7 +2482,7 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // ========== 远程桌面 ==========
 // 画面：循环调用 screen_capture（请求-应答，串行，不堆积）；操控：鼠标/键盘事件排队，
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
-const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),downBtns:new Set(),lastPos:null,pausedByHidden:false,frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
+const desk={running:false,loopId:0,queue:[],sending:false,uploading:0,pressed:new Set(),downBtns:new Set(),lastPos:null,pausedByHidden:false,frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
   sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:'',h264Codec:'',
   cursor:null,curSeq:-1,cursorSw:0,cursorSh:0,cursorOff:null,cursorShape:null,cursorOffReady:false};
 function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false);if(typeof deskKeysRender==='function')deskKeysRender()}
@@ -2091,7 +2498,14 @@ const DESK_PILL={idle:'未连接',loading:'连接中…',resume:'恢复中…',l
 function deskState(st,msg){
   $('#desk-view').dataset.s=st;
   if(st==='live'&&!desk.sessStart)desk.sessStart=Date.now();
-  const p=$('#deskPill');p.dataset.s=st;p.title=msg||'';
+  const sig=$('#deskSig');
+  if(sig){
+    sig.dataset.state=st;
+    sig.title=msg||'连接状态与信号详情';
+    if(st==='idle')sig.dataset.s='idle';
+    else if(st==='error')sig.dataset.s='bad';
+    else if(st==='live')sig.dataset.s=(desk.rtt>=200?'bad':(desk.rtt>=80?'warn':'ok'));
+  }
   $('#deskPillTxt').textContent=DESK_PILL[st]||st;
   if(st!=='live')$('#deskStat').textContent='';
   deskKeysSync();
@@ -2224,7 +2638,7 @@ function deskParseBinaryFrame(u8){
 }
 // 解码自愈的退避表与恢复看门狗窗口。DESK_DEC_RECOVER_MS 取 2×GOP：后端 -g fps*2（30fps→2s），
 // 重建解码器后最多要等一个新 GOP 才有下一个 IDR（静止画面下更是只能等看门狗兜底）。
-const DESK_DEC_BACKOFF=[1000,2000],DESK_DEC_RECOVER_MS=4000;
+const DESK_DEC_BACKOFF=[1000,2000],DESK_DEC_RECOVER_MS=4000,DESK_WAIT_KEY_MS=5000;
 // deskDecodeBackoff：连续失败次数 → 下次允许重建前的等待毫秒数；返回 -1 表示该 codec 判废，
 // 调用方应把它加入 badCodecs 并走"换 codec / 降 JPEG"的原有路径。纯函数，边界可单独验证。
 // 1→2s 两档、第 3 次放弃：再多档也与验收目标（2s 内恢复）不符，且第 3 次已该换 codec。
@@ -2612,9 +3026,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   // DESK_DEC_RECOVER_MS 内还没出画才算「没恢复」，记一次失败。不能从失败那一刻就起——
   // 画面静止时后端只发 36 字节心跳、本身就不产生新帧，提前起表会把「静止」误判成「解码器仍坏」，
   // 用户在静止画面上偶发一次抖动就会被连记三次失败、把好 codec 判废。
-  let decFails=0,decReadyAt=0,decWatchTimer=0,decNeedWatch=false,decCodec=0;
+  let decFails=0,decReadyAt=0,decWatchTimer=0,decNeedWatch=false,decCodec=0,waitKeySince=0;
   const clearDecWatch=()=>{if(decWatchTimer){clearTimeout(decWatchTimer);decWatchTimer=0}};
-  const resetDecHeal=()=>{closeVdec();clearDecWatch();decFails=0;decReadyAt=0;decNeedWatch=false;decCodec=0};
+  const resetDecHeal=()=>{closeVdec();clearDecWatch();decFails=0;decReadyAt=0;decNeedWatch=false;decCodec=0;waitKeySince=0};
   const armDecWatch=(cName)=>{
     clearDecWatch();
     decWatchTimer=setTimeout(()=>{
@@ -2707,7 +3121,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
       const bbuf=deskCreateByteBuf();
       let curMode='JPEG';
       try{
-        while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
+        while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted&&!restart){
           const {value,done}=await reader.read();
           if(done)break;
           if(value&&value.byteLength)bbuf.push(value);
@@ -2748,8 +3162,19 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 if(decCodec&&decCodec!==f.codec){resetDecHeal()}
                 decCodec=f.codec;
                 if(!vdecConfigured||vdecCodec!==f.codec){
-                  if(!isKey)continue;
+                  if(!isKey){
+                    // 持续只收到 P 帧却未初始化解码器（例如首帧 IDR 丢失且画面变化少、久等不到下一个 GOP）：
+                    // 超时后主动重开流让对端立即发新关键帧，避免画面永久停留在旧帧；后台标签页时清零计时，切回前台重算。
+                    if(document.hidden===true){waitKeySince=0}
+                    else{
+                      const nowK=performance.now();
+                      if(!waitKeySince)waitKeySince=Math.max(nowK,decReadyAt);
+                      else if(nowK-waitKeySince>=DESK_WAIT_KEY_MS){waitKeySince=0;onChange();break}
+                    }
+                    continue;
+                  }
                   if(performance.now()<decReadyAt)continue; // 退避窗口内先不重建，等时间到再看下一个关键帧
+                  waitKeySince=0;
                   closeVdec();
                   try{
                     // 解码器实例比较：error 回调是异步的，触发时 vdec 可能已指向重建后的新实例，
@@ -2797,10 +3222,16 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                   // 解码队列积压背压：软解/弱机来不及消化时跳过非关键帧并等下一个关键帧恢复，
                   // 既避免累积数秒延迟或 OOM，又保证不把断裂的 P 帧参考链喂给解码器报错。
                   let skipDecode=false;
-                  if(isKey){vdecDropUntilKey=false}
+                  if(isKey){vdecDropUntilKey=false;waitKeySince=0}
                   else if(vdecDropUntilKey||(typeof vdec.decodeQueueSize==='number'&&vdec.decodeQueueSize>=DESK_DEC_MAX_QUEUE)){
                     vdecDropUntilKey=true;
                     skipDecode=true;
+                    if(document.hidden===true){waitKeySince=0}
+                    else{
+                      const nowK=performance.now();
+                      if(!waitKeySince)waitKeySince=nowK;
+                      else if(nowK-waitKeySince>=DESK_WAIT_KEY_MS){waitKeySince=0;onChange();break}
+                    }
                   }
                   if(!skipDecode){
                     tsUs+=33333;
@@ -2830,6 +3261,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
                 if($('#desk-view').dataset.s!=='live')deskState('live','已连接（JPEG）');
               }
+            }else if(waitKeySince&&(!vdecConfigured||vdecDropUntilKey)){
+              if(document.hidden===true){waitKeySince=0}
+              else if(performance.now()-waitKeySince>=DESK_WAIT_KEY_MS){waitKeySince=0;onChange();break}
             }
             const now=performance.now();
             if(now-lastStat>=500){
@@ -2849,7 +3283,8 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
               const qAuto=!+$('#deskQ').value;
               if(!qAuto){upStreak=0;downStreak=0;statT0=now;desk.drawnWin=0;lastFrameAt=now}
               else{
-                const active=now-lastFrameAt<1500;
+                // 文件上传期间带宽被临时占用，暂停自动降档窗口，避免反复中止重开桌面流导致卡顿。
+                const active=now-lastFrameAt<1500&&!(desk.uploading>0);
                 if(!active){statT0=now;desk.drawnWin=0;upStreak=0;downStreak=0}
                 else{
                   const winSec=(now-statT0)/1000;
@@ -3019,7 +3454,7 @@ async function deskStart(){
       const lowT=anyAuto&&level?' · 已降质':'',stillT=still>=5?' · 静止':'';
       const st=fpsT+' fps · '+spT+' '+spU+' · '+sw+'x'+sh+stillT+lowT;
       $('#deskStat').textContent=fpsT+' fps · '+spT+' '+spU+' · '+resT+' · JPEG(轮询)'+stillT+lowT;
-      $('#deskPill').title=st+'\n画面更新 '+fpsT+' 帧/秒，请求 '+reqT+' 次/秒；往返 '+rtt+' ms'+(proc>=0?'（被控端处理 '+proc+' ms，网络 '+net+' ms）':'');
+      $('#deskSig').title=st+'\n画面更新 '+fpsT+' 帧/秒，请求 '+reqT+' 次/秒；往返 '+rtt+' ms'+(proc>=0?'（被控端处理 '+proc+' ms，网络 '+net+' ms）':'');
       if(sec>=5){desk.frames=0;desk.drawn=0;desk.bytes=0;desk.t0=now} // 滚动窗口，反映最近的帧率
     }
   }
@@ -3380,42 +3815,65 @@ async function deskFlush(){
   };
   let deskDropHost='',deskDropDir='';
   async function resolveDeskUploadDir(){
-    if(deskDropDir&&deskDropHost===peerHost)return deskDropDir;
+    if(deskDropDir&&deskDropHost&&deskDropHost===peerHost)return deskDropDir;
     const win=peerHostIsWindows(peerHost);
+    // Linux 桌面目录可能是 ~/Desktop 或中文系统的 ~/桌面，且非交互式 sh 通常未导出 XDG_DESKTOP_DIR；
+    // 优先 xdg-user-dir DESKTOP / user-dirs.dirs，并确认目标目录真实存在，最后回退 $HOME 或 /tmp。
+    const unixScript=[
+      'd=""',
+      'if command -v xdg-user-dir >/dev/null 2>&1; then d=$(xdg-user-dir DESKTOP 2>/dev/null || true); fi',
+      'if [ -z "$d" ] && [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" ]; then d=$(sed -n \'s/^XDG_DESKTOP_DIR="\\(.*\\)"$/\\1/p\' "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" | head -n 1 | sed "s|\\$HOME|$HOME|g"); fi',
+      'for c in "$d" "$XDG_DESKTOP_DIR" "$HOME/Desktop" "$HOME/桌面" "$HOME" "/tmp"; do if [ -n "$c" ] && [ -d "$c" ]; then printf "%s" "$c"; exit 0; fi; done',
+      'printf "/tmp"'
+    ].join('; ');
     const r=await api('/api/call',{tool:'exec',args:win
       ?{argv:['powershell','-NoProfile','-Command','[Environment]::GetFolderPath("Desktop")'],timeout_ms:5000}
-      :{argv:['sh','-c','echo "${XDG_DESKTOP_DIR:-$HOME/Desktop}"'],timeout_ms:5000}});
-    const dir=(r.ok?execResultText(r):'').trim();
-    if(dir){deskDropHost=peerHost;deskDropDir=dir;return dir}
+      :{argv:['sh','-c',unixScript],timeout_ms:5000}});
+    const dir=(r.ok?execResultText(r):'').replace(/[\r\n]+/g,'').trim();
+    const valid=dir&&(win?/^[A-Za-z]:[\\\/]|^\\\\/.test(dir):dir.startsWith('/'));
+    if(valid){deskDropHost=peerHost;deskDropDir=dir;return dir}
     return win?'C:\\Users\\Public\\Desktop':'/tmp';
   }
   async function deskUploadFiles(fileList){
     if(!connected||!fileList||!fileList.length)return;
-    const dir=await resolveDeskUploadDir();
-    const CH=512*1024;
-    for(const file of fileList){
-      const safeName=String(file.name||'upload.bin').replace(/[\\\/]+/g,'_');
-      const remotePath=joinRemote(dir,safeName);
-      deskToast('上传中: '+file.name+' (0%)');
-      const bytes=new Uint8Array(await file.arrayBuffer());
-      let ok=true,errMsg='';
-      if(bytes.length<=CH){
-        const r=await api('/api/call',{tool:'write_file',args:{path:remotePath,content:b64FromBytes(bytes),create:true}});
-        if(!r.ok){ok=false;errMsg=r.error||'上传失败'}
-      }else{
-        for(let off=0;off<bytes.length;off+=CH){
-          const chunk=bytes.subarray(off,Math.min(bytes.length,off+CH));
-          const args={path:remotePath,content:b64FromBytes(chunk)};
-          if(off===0)args.create=true;else args.at=off;
-          const r=await api('/api/call',{tool:'write_file',args});
-          if(!r.ok){ok=false;errMsg=r.error||'上传失败';break}
-          const pct=Math.min(100,Math.round(((off+chunk.length)/bytes.length)*100));
-          deskToast('上传中: '+file.name+' ('+pct+'%)');
-        }
+    desk.uploading=(desk.uploading||0)+1;
+    try{
+      const dir=await resolveDeskUploadDir();
+      // 128 KiB 原始块经 base64+AEAD 后约 228 KiB（~164 个 UDP 包），可落进单个 P2P 发送窗口
+      // （maxInflight=256），不长时间死占 P2PConn 写锁，保证上传期间键鼠与桌面流仍可穿插响应。
+      const CH=128*1024;
+      for(const file of fileList){
+        const safeName=String(file.name||'upload.bin').replace(/[\\\/]+/g,'_');
+        const remotePath=joinRemote(dir,safeName);
+        deskToast('上传中: '+file.name+' (0%)');
+        let ok=true,errMsg='';
+        try{
+          let full=null,size=typeof file.size==='number'?file.size:-1;
+          if(size<0){full=new Uint8Array(await file.arrayBuffer());size=full.length}
+          if(!connected){ok=false;errMsg='连接已断开'}
+          else if(size<=CH){
+            const chunk=full||await readFileSlice(file,0,size);
+            const r=await api('/api/call',{tool:'write_file',args:{path:remotePath,content:b64FromBytes(chunk),create:true}});
+            if(!r.ok){ok=false;errMsg=r.error||'上传失败'}
+          }else{
+            for(let off=0;off<size;off+=CH){
+              if(!connected){ok=false;errMsg='连接已断开';break}
+              const end=Math.min(size,off+CH);
+              const chunk=full?full.subarray(off,end):await readFileSlice(file,off,end);
+              const args={path:remotePath,content:b64FromBytes(chunk)};
+              // 同时携带 at 与 append：新版 share 走 WriteAt，旧版 share 忽略未知 at 后走 O_APPEND。
+              if(off===0)args.create=true;else{args.at=off;args.append=true}
+              const r=await api('/api/call',{tool:'write_file',args});
+              if(!r.ok){ok=false;errMsg=r.error||'上传失败';break}
+              const pct=Math.min(100,Math.round((end/Math.max(1,size))*100));
+              deskToast('上传中: '+file.name+' ('+pct+'%)');
+            }
+          }
+        }catch(e){ok=false;errMsg='读取本地文件失败（暂不支持直接拖入文件夹）: '+String((e&&e.message)||e)}
+        if(ok){deskToast('已上传到: '+remotePath);termLog('<span class="ok">远程桌面上传完成: '+esc(remotePath)+'</span>')}
+        else{deskToast('上传失败: '+errMsg);termLog('<span class="err">远程桌面上传失败: '+esc(errMsg)+'</span>')}
       }
-      if(ok){deskToast('已上传到: '+remotePath);termLog('<span class="ok">远程桌面上传完成: '+esc(remotePath)+'</span>')}
-      else{deskToast('上传失败: '+errMsg);termLog('<span class="err">远程桌面上传失败: '+esc(errMsg)+'</span>')}
-    }
+    }finally{desk.uploading=Math.max(0,(desk.uploading||1)-1)}
   }
   const upBtn=$('#deskUpload'),fileIn=$('#deskFileIn');
   if(upBtn&&fileIn){
@@ -3670,6 +4128,11 @@ function b64FromBytes(bytes){
   return btoa(bin);
 }
 function b64FromText(s){return b64FromBytes(new TextEncoder().encode(s))}
+async function readFileSlice(file,off,end){
+  if(file&&typeof file.slice==='function')return new Uint8Array(await file.slice(off,end).arrayBuffer());
+  const all=new Uint8Array(await file.arrayBuffer());
+  return all.subarray(off,end);
+}
 
 // ========== 目录树宽度拖拽 ==========
 // 之前这里只有 CSS（col-resize 光标 + 一个没人加过的 .dragging 样式），根本没有 JS，
@@ -3682,9 +4145,11 @@ function b64FromText(s){return b64FromBytes(new TextEncoder().encode(s))}
   const toggle=$('#treeToggle');
   if(toggle)toggle.onclick=()=>{
     const collapsed=document.body.classList.toggle('tree-collapsed');
+    // 展开（可见）为按下态 aria-pressed=true，收起为弹起态 aria-pressed=false
     toggle.setAttribute('aria-label',collapsed?'展开远端目录树':'收起远端目录树');
-    toggle.setAttribute('aria-pressed',collapsed?'true':'false');
+    toggle.setAttribute('aria-pressed',collapsed?'false':'true');
     toggle.title=collapsed?'展开远端目录树':'收起远端目录树';
+    if(typeof deskLayout==='function')deskLayout();
   };
   let dragging=false;
   rz.addEventListener('pointerdown',e=>{
@@ -3709,6 +4174,131 @@ function b64FromText(s){return b64FromBytes(new TextEncoder().encode(s))}
   };
   rz.addEventListener('pointerup',stop);
   rz.addEventListener('pointercancel',stop);
+})();
+
+// ========== 底部可收起/展开日志面板 ==========
+(function(){
+  const panel=$('#log-panel'),hdr=$('#log-hdr'),toggle=$('#log-toggle'),body=$('#log-body'),
+    badge=$('#log-badge'),preview=$('#log-preview'),rz=$('#log-resizer'),
+    copyBtn=$('#log-copy'),clearBtn=$('#log-clear');
+  if(!panel||!toggle||!body)return;
+  const MAX_LOG_LINES=1500;
+  let lastSeq=0,unread=0,unreadErr=false,lines=[];
+  function isCollapsed(){return panel.classList.contains('collapsed')}
+  function syncBadge(){
+    if(!badge)return;
+    if(unread>0&&isCollapsed()){
+      badge.textContent=unread>99?'99+':String(unread);
+      badge.classList.toggle('has-err',unreadErr);
+      badge.hidden=false;
+    }else{
+      badge.hidden=true;
+      badge.classList.remove('has-err');
+    }
+  }
+  function setCollapsed(col){
+    panel.classList.toggle('collapsed',col);
+    toggle.setAttribute('aria-expanded',col?'false':'true');
+    if(rz)rz.hidden=col;
+    if(!col){
+      unread=0;unreadErr=false;syncBadge();
+      body.scrollTop=body.scrollHeight;
+    }
+    if(typeof deskLayout==='function')deskLayout();
+  }
+  function appendLogEntry(entry){
+    if(!entry||!entry.text)return;
+    if(entry.seq&&entry.seq<=lastSeq)return;
+    if(entry.seq)lastSeq=entry.seq;
+    const atBottom=body.scrollHeight-body.scrollTop-body.clientHeight<24;
+    const row=document.createElement('div');
+    row.className='log-line'+(entry.level==='error'?' error':(entry.level==='warn'?' warn':''));
+    const ts=document.createElement('span');ts.className='log-ts';ts.textContent=entry.time||'';row.appendChild(ts);
+    const src=document.createElement('span');src.className='log-src '+(entry.source||'webui');src.textContent=entry.source||'webui';row.appendChild(src);
+    const txt=document.createElement('span');txt.className='log-txt';txt.textContent=entry.text;row.appendChild(txt);
+    body.appendChild(row);
+    lines.push((entry.time?entry.time+' ':'')+'['+(entry.source||'webui')+'] '+entry.text);
+    while(lines.length>MAX_LOG_LINES){lines.shift();if(body.firstChild)body.removeChild(body.firstChild)}
+    if(preview)preview.textContent='['+(entry.source||'webui')+'] '+entry.text;
+    if(isCollapsed()){
+      unread++;if(entry.level==='error')unreadErr=true;
+      syncBadge();
+    }else if(atBottom){
+      body.scrollTop=body.scrollHeight;
+    }
+  }
+  function copyLogText(text){
+    if(!text){procToast('当前没有可复制的日志',false);return}
+    const fallback=()=>{
+      try{
+        const ta=document.createElement('textarea');
+        ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+        document.body.appendChild(ta);ta.select();
+        const ok=document.execCommand&&document.execCommand('copy');
+        ta.remove();
+        procToast(ok?('已复制 '+lines.length+' 条日志'):'复制失败，请手动选中复制',!ok);
+      }catch(_){procToast('复制失败，请手动选中复制',true)}
+    };
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(()=>procToast('已复制 '+lines.length+' 条日志',false)).catch(fallback);
+    }else{fallback()}
+  }
+  let historyLoaded=false,pendingLogs=[],clearGen=0;
+  toggle.addEventListener('click',()=>{setCollapsed(!isCollapsed())});
+  if(hdr)hdr.addEventListener('click',e=>{if(e.target.closest&&e.target.closest('button'))return;setCollapsed(!isCollapsed())});
+  if(copyBtn)copyBtn.addEventListener('click',()=>{copyLogText(lines.join('\n'))});
+  if(clearBtn)clearBtn.addEventListener('click',()=>{
+    clearGen++;pendingLogs=[];historyLoaded=true;
+    body.innerHTML='';lines=[];unread=0;unreadErr=false;syncBadge();
+    if(preview)preview.textContent='日志已清空';
+    if(TOKEN&&typeof fetch==='function')fetch('/api/logs',{method:'DELETE',headers:{'X-Auth-Token':TOKEN}}).catch(()=>{});
+  });
+  if(rz){
+    let dragging=false,startY=0,startH=0;
+    rz.addEventListener('pointerdown',e=>{
+      if(isCollapsed())return;
+      dragging=true;startY=e.clientY;startH=panel.getBoundingClientRect().height||190;
+      rz.classList.add('dragging');document.body.classList.add('log-resizing');
+      if(rz.setPointerCapture)rz.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    rz.addEventListener('pointermove',e=>{
+      if(!dragging)return;
+      const h=startH+(startY-e.clientY);
+      const maxH=Math.max(140,Math.floor((window.innerHeight||800)*0.55));
+      panel.style.height=Math.max(90,Math.min(h,maxH))+'px';
+      if(typeof deskLayout==='function')deskLayout();
+    });
+    const stop=e=>{
+      if(!dragging)return;
+      dragging=false;rz.classList.remove('dragging');document.body.classList.remove('log-resizing');
+      if(rz.releasePointerCapture&&e.pointerId!==undefined){try{rz.releasePointerCapture(e.pointerId)}catch(_){}}
+    };
+    rz.addEventListener('pointerup',stop);
+    rz.addEventListener('pointercancel',stop);
+  }
+  function onStreamLog(entry){
+    if(!entry||!entry.text)return;
+    if(!historyLoaded){pendingLogs.push(entry);return}
+    appendLogEntry(entry);
+  }
+  es.addEventListener('log',e=>{try{onStreamLog(JSON.parse(e.data||'{}'))}catch(_){}});
+  if(TOKEN&&typeof fetch==='function'){
+    const myGen=clearGen;
+    fetch('/api/logs',{headers:{'X-Auth-Token':TOKEN}}).then(r=>r.ok?r.json():null).then(d=>{
+      if(myGen!==clearGen)return;
+      const init=(d&&Array.isArray(d.logs))?d.logs:[];
+      const merged=init.concat(pendingLogs).sort((a,b)=>(a.seq||0)-(b.seq||0));
+      pendingLogs=[];historyLoaded=true;
+      merged.forEach(appendLogEntry);
+    }).catch(()=>{
+      if(myGen!==clearGen)return;
+      const rest=pendingLogs.slice().sort((a,b)=>(a.seq||0)-(b.seq||0));
+      pendingLogs=[];historyLoaded=true;
+      rest.forEach(appendLogEntry);
+    });
+  }else{historyLoaded=true}
+  window.__logPanel={append:appendLogEntry,setCollapsed,isCollapsed};
 })();
 
 openTerm();

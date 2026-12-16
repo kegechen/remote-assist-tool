@@ -232,7 +232,42 @@ for (const sel of ['#term-output', '#file-content', '#search-output', '#proc-wra
   check('已移除独立的断开按钮', !realIds.has('disconnect'));
   check('已移除终端按钮', !realIds.has('btnTerm'));
   check('已移除顶部搜索按钮', !realIds.has('btnSearch'));
-  check('已移除底部日志框', !realIds.has('log'));
+  check('底部可收起日志面板已提供', realIds.has('log-panel') && realIds.has('log-toggle') && realIds.has('log-body'));
+  check('品牌悬停提示与连接详情包含 WebUI 与 CLI 版本', (() => {
+    ctx.renderVersionBadge('v1.5.0', 'v1.5.1');
+    const tip = els.get('brand').title || '';
+    return /WebUI 版本: v1\.5\.0/.test(tip) && /Help CLI 版本: v1\.5\.1/.test(tip) && /WebUI 版本/.test(js);
+  })());
+  check('自定义中转默认关闭且输入框隐藏', !els.get('customRelay').checked && els.get('server').hidden === true);
+  check('打开自定义中转后显示输入框', (() => {
+    els.get('customRelay').checked = true;
+    els.get('customRelay')._fire('change', {});
+    const shown = els.get('server').hidden === false;
+    els.get('customRelay').checked = false;
+    els.get('customRelay')._fire('change', {});
+    return shown && els.get('server').hidden === true;
+  })());
+  check('升级条提供一键升级按钮与进度条', realIds.has('upgrade-auto') && realIds.has('upgrade-prog') && realIds.has('upgrade-prog-fill'));
+  check('升级进度条更新百分比', (() => {
+    ctx.setUpgradeMeter(62.4, true);
+    return els.get('upgrade-prog').hidden === false && els.get('upgrade-prog-fill').style.width === '62.4%' && els.get('upgrade-prog-pct').textContent === '62%';
+  })());
+  check('远程桌面已合并已连接与信号胶囊', !realIds.has('deskPill') && realIds.has('deskSig') && realIds.has('deskPillTxt') && realIds.has('deskClock'));
+  check('目录树按钮与主题按钮尺寸一致且区分按下/弹起', /#treeToggle\{[^}]*width:30px;height:30px/.test(css) && /#treeToggle svg\{[^}]*width:16px;height:16px/.test(css) && /#treeToggle\[aria-pressed=true\]/.test(css));
+  check('底部日志面板支持追加、未读提示与展开清空', (() => {
+    els.get('log-panel').classList.add('collapsed');
+    ctx.window.__logPanel.append({ seq: 1, time: '10:00:00', source: 'webui', level: 'info', text: '启动完成' });
+    const hasBadge = els.get('log-badge').hidden === false && els.get('log-badge').textContent === '1';
+    ctx.window.__logPanel.setCollapsed(false);
+    const cleared = els.get('log-badge').hidden === true && !ctx.window.__logPanel.isCollapsed();
+    ctx.window.__logPanel.setCollapsed(true);
+    return hasBadge && cleared;
+  })());
+  check('decodeToolText 不把 Unix 路径误当 Base64 解码', (
+    ctx.decodeToolText('/home/Admin/Desktop\n') === '/home/Admin/Desktop\n' &&
+    ctx.decodeToolText('/tmp\n') === '/tmp\n' &&
+    ctx.decodeToolText('/home/Admin/桌面\n') === '/home/Admin/桌面\n'
+  ));
 }
 
 // ---------- 9. 目录菜单搜索与二进制文本试读 ----------
@@ -473,6 +508,123 @@ const keysChecks = (async () => {
   await ctx.doConnect(true);
   check('用户确认后带 allow_legacy=true', !!lastConnect() && lastConnect().body.allow_legacy === true);
   check('降级成功时终端显示警告', /\[警告\].*兼容模式/.test(term.innerHTML));
+
+  // ---------- 15. 上传期间保护远程桌面流与首帧关键帧恢复 ----------
+  const mockBuf = new Uint8Array([1, 2, 3, 4, 5, 6]).buffer;
+  const sliced = await ctx.readFileSlice({ slice: (a, b) => ({ arrayBuffer: async () => mockBuf.slice(a, b) }) }, 2, 5);
+  check('readFileSlice 优先按块切片读取', sliced.length === 3 && sliced[0] === 3 && sliced[2] === 5, String(Array.from(sliced)));
+  const fallbackSliced = await ctx.readFileSlice({ arrayBuffer: async () => mockBuf }, 1, 4);
+  check('readFileSlice 兼容无 slice 的对象', fallbackSliced.length === 3 && fallbackSliced[0] === 2 && fallbackSliced[2] === 4, String(Array.from(fallbackSliced)));
+  check('桌面上传期间暂停自动降档重开流', /desk\.uploading>0/.test(js) && /desk\.uploading=\(desk\.uploading\|\|0\)\+1/.test(js));
+  check('视频流缺失关键帧时带超时自动重开保护', /DESK_WAIT_KEY_MS=5000/.test(js) && /waitKeySince/.test(js));
+  check('桌面上传使用 128 KiB 柔和分块避免打满 P2P 窗口', /const CH=128\*1024;/.test(js));
+
+  // ---------- 16. 命令行模式 Tab 路径补全与 sudo 无 TTY 提示 ----------
+  {
+    const p1 = ctx.termParseTabToken('dpkg -i com.if', 14);
+    check('Tab token 解析普通参数', p1.start === 8 && p1.token === 'com.if' && p1.quote === '', JSON.stringify(p1));
+    const p2 = ctx.termParseTabToken('cd "Program Fi', 14);
+    check('Tab token 解析带引号参数', p2.start === 3 && p2.token === 'Program Fi' && p2.quote === '"', JSON.stringify(p2));
+    const p3 = ctx.termParseTabToken('ls "app"', 8);
+    check('Tab token 识别紧贴闭合引号参数', p3.start === 3 && p3.token === 'app' && p3.quote === '"', JSON.stringify(p3));
+    const sp1 = ctx.termSplitPathPrefix('~/Des', '/home/Admin', '/home/Admin', false);
+    check('Tab 路径拆分支持 Unix ~/', sp1.dirPart === '~/' && sp1.namePrefix === 'Des' && sp1.remoteDir === '/home/Admin/' && sp1.sep === '/', JSON.stringify(sp1));
+    const spRoot = ctx.termSplitPathPrefix('~/etc', '/', '/', false);
+    check('Tab 路径拆分支持 HOME=/ 展开为 /', spRoot.remoteDir === '/', JSON.stringify(spRoot));
+    const sp2 = ctx.termSplitPathPrefix('sub\\fi', 'C:\\Users\\Admin', 'C:\\Users\\Admin', true);
+    check('Tab 路径拆分支持 Windows 相对路径', sp2.dirPart === 'sub\\' && sp2.namePrefix === 'fi' && sp2.remoteDir === 'C:\\Users\\Admin\\sub\\' && sp2.sep === '\\', JSON.stringify(sp2));
+    const spWinRoot = ctx.termSplitPathPrefix('\\Win', 'C:\\Users\\Admin', 'C:\\Users\\Admin', true);
+    check('Tab 路径拆分支持 Windows 盘根相对路径', spWinRoot.remoteDir === 'C:\\', JSON.stringify(spWinRoot));
+    const spWinHome = ctx.termSplitPathPrefix('~\\Des', 'D:\\work', 'C:\\Users\\Admin', true);
+    check('Tab 路径拆分支持 Windows ~\\', spWinHome.remoteDir === 'C:\\Users\\Admin\\', JSON.stringify(spWinHome));
+    check('最长公共前缀（大小写敏感）', ctx.termCommonPrefix(['com.iflytek.a.deb', 'com.iflytek.b.deb'], false) === 'com.iflytek.');
+    check('最长公共前缀（Windows 忽略大小写）', ctx.termCommonPrefix(['Program Files', 'programdata'], true) === 'Program');
+
+    // 模拟端到端补全：唯一文件 / 唯一目录 / 带空格目录引号闭合 / 已有右引号不重复 / 多候选
+    vm.runInContext('connected=true;termRunning=false;remoteOS="unix";termCwd="/home/Admin";termHome="/home/Admin";', ctx);
+    let mockEntries = [];
+    ctx.fetch = async (p, opts) => {
+      const body = JSON.parse(opts.body || '{}');
+      if (p === '/api/call' && body.tool === 'list_dir') {
+        return { json: async () => ({ ok: true, result: mcpText({ entries: mockEntries }) }) };
+      }
+      return { json: async () => ({ ok: true, result: {} }) };
+    };
+    const tinp = els.get('termInput');
+    let lastRange = null;
+    tinp.setSelectionRange = (a, b) => { lastRange = [a, b]; tinp.selectionStart = a; tinp.selectionEnd = b; };
+
+    // 1) 唯一文件匹配：补全文件名并带空格
+    mockEntries = [{ name: 'com.iflytek.teaching_1.0.deb', kind: 'file' }, { name: 'other.txt', kind: 'file' }];
+    tinp.value = 'sudo dpkg -i com.if';
+    tinp.selectionStart = tinp.selectionEnd = tinp.value.length;
+    await ctx.termTabComplete();
+    check('Tab 唯一文件补全成功', tinp.value === 'sudo dpkg -i com.iflytek.teaching_1.0.deb ', tinp.value);
+
+    // 2) 唯一目录匹配：末尾补 / 且不加空格，便于继续按 Tab 进入子目录
+    mockEntries = [{ name: 'Desktop', kind: 'dir' }, { name: 'Documents', kind: 'dir' }];
+    tinp.value = 'cd Des';
+    tinp.selectionStart = tinp.selectionEnd = tinp.value.length;
+    await ctx.termTabComplete();
+    check('Tab 唯一目录补全末尾带 /', tinp.value === 'cd Desktop/', tinp.value);
+
+    // 3) 带空格目录：成对闭合引号且光标停在右引号之前，回车可直接执行、再按 Tab 可继续补全
+    mockEntries = [{ name: 'My Folder', kind: 'dir' }];
+    tinp.value = 'cd My';
+    tinp.selectionStart = tinp.selectionEnd = tinp.value.length;
+    await ctx.termTabComplete();
+    check('Tab 带空格目录生成成对引号且光标在右引号内', tinp.value === 'cd "My Folder/"' && lastRange && lastRange[0] === tinp.value.length - 1, `${tinp.value} @ ${JSON.stringify(lastRange)}`);
+
+    // 4) 已闭合引号内补全文件：不产生重复右引号
+    mockEntries = [{ name: 'hello world.txt', kind: 'file' }];
+    tinp.value = 'cat "hello wo"';
+    tinp.selectionStart = tinp.selectionEnd = 13;
+    await ctx.termTabComplete();
+    check('Tab 已闭合引号内补全不重复右引号', tinp.value === 'cat "hello world.txt" ', tinp.value);
+
+    // 5) 多候选：第一次补公共前缀，第二次打印候选清单
+    mockEntries = [{ name: 'app_v1.deb', kind: 'file' }, { name: 'app_v2.deb', kind: 'file' }];
+    tinp.value = 'ls a';
+    tinp.selectionStart = tinp.selectionEnd = tinp.value.length;
+    await ctx.termTabComplete();
+    check('Tab 多候选先补全公共前缀', tinp.value === 'ls app_v', tinp.value);
+    term.innerHTML = '';
+    tinp.selectionStart = tinp.selectionEnd = tinp.value.length;
+    await ctx.termTabComplete();
+    check('Tab 公共前缀已齐时列出候选清单', /app_v1\.deb/.test(term.innerHTML) && /app_v2\.deb/.test(term.innerHTML), term.innerHTML);
+
+    // 6) keydown 必须拦截 Tab 默认切换焦点行为（用 shiftKey=true 避免触发悬空异步请求）
+    let prevented = false;
+    tinp.value = '';
+    tinp.selectionStart = tinp.selectionEnd = 0;
+    tinp._fire('keydown', { key: 'Tab', ctrlKey: false, altKey: false, metaKey: false, shiftKey: true, isComposing: false, preventDefault() { prevented = true; } });
+    check('终端输入框按 Tab 阻止浏览器切焦点', prevented === true);
+
+    // 7) sudo 无 TTY 失败时自动提示 echo <密码> | sudo -S（含跨 chunk 切分）
+    term.innerHTML = '';
+    const decs = { stdout: ctx.makeDecoder(), stderr: ctx.makeDecoder() };
+    ctx.execEvent({ type: 'chunk', stream: 'stderr', data: Buffer.from('sudo: ').toString('base64') }, decs);
+    ctx.execEvent({ type: 'chunk', stream: 'stderr', data: Buffer.from('no tty present and no askpass program specified\n').toString('base64') }, decs);
+    ctx.execEvent({ type: 'result', result: mcpText({ exit_code: 1 }) }, decs);
+    check('sudo 无 TTY 跨 chunk 失败时提示改用 sudo -S', /sudo -S/.test(term.innerHTML) && /--allow-pty/.test(term.innerHTML), term.innerHTML);
+  }
+
+  // ---------- 17. 未连接状态也可点开连接状态面板查看本端版本 ----------
+  {
+    ctx.setStatus(false, '未连接');
+    check('未连接状态按钮仍可点击', els.get('status').disabled === false && !/<button id="status"[^>]*disabled/.test(html));
+    ctx.fetch = async (p) => {
+      if (String(p).startsWith('/api/status')) {
+        return { json: async () => ({ ok: false, connected: false, webui_version: 'v1.9.1', cli_version: 'v1.9.1' }) };
+      }
+      return { json: async () => ({ ok: true }) };
+    };
+    await ctx.showConnectionInfo();
+    const infoHtml = els.get('conn-info').innerHTML;
+    check('未连接面板展示本端 WebUI/Help 版本与占位符', els.get('conn-info').style.display === 'block'
+      && /未连接/.test(infoHtml) && /v1\.9\.1/.test(infoHtml) && /—/.test(infoHtml), infoHtml);
+    els.get('conn-info').style.display = 'none';
+  }
 
   console.log(failed ? `\n${failed} 项失败` : '\n全部通过');
   process.exit(failed ? 1 : 0);

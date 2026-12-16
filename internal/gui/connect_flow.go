@@ -91,6 +91,8 @@ type connectRequest struct {
 	MinProto string `json:"min_proto"`
 	// AllowLegacy 用户已确认以兼容模式（v1）连接。
 	AllowLegacy bool `json:"allow_legacy"`
+	// IgnoreDefaultServer 用户显式关闭了「自定义中转」开关：即便进程带了 --server / REMOTE_RELAY_SERVER，本次也走自动模式。
+	IgnoreDefaultServer bool `json:"ignore_default_server,omitempty"`
 }
 
 // fallbackPolicy 自动降级的策略输入。
