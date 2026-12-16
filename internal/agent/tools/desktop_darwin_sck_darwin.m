@@ -22,6 +22,85 @@
 #define RAT_DEALLOC_SUPER() [super dealloc]
 #endif
 
+// RATSCKWaitState 托管异步 completionHandler 与同步等待方之间的共享结果，
+// 通过标准引用计数确保超时返回后延迟回调仍可安全执行而无 UAF 或数据竞争。
+API_AVAILABLE(macos(12.3))
+@interface RATSCKWaitState : NSObject {
+    pthread_mutex_t _lock;
+    BOOL _timedOut;
+    BOOL _started;
+    SCDisplay *_display;
+    dispatch_semaphore_t _sem;
+}
+- (void)finishWithDisplay:(SCDisplay * _Nullable)disp;
+- (void)finishStarted:(BOOL)ok;
+- (void)signalOnly;
+- (BOOL)waitMillis:(int64_t)ms outDisplay:(SCDisplay * _Nullable * _Nullable)outDisp outStarted:(BOOL * _Nullable)outStarted;
+@end
+
+@implementation RATSCKWaitState
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_lock, NULL);
+        _sem = dispatch_semaphore_create(0);
+    }
+    return self;
+}
+
+- (void)dealloc {
+    pthread_mutex_lock(&_lock);
+    SCDisplay *d = _display;
+    _display = nil;
+    pthread_mutex_unlock(&_lock);
+    RAT_RELEASE(d);
+    pthread_mutex_destroy(&_lock);
+    RAT_RELEASE(_sem);
+    RAT_DEALLOC_SUPER();
+}
+
+- (void)finishWithDisplay:(SCDisplay * _Nullable)disp {
+    pthread_mutex_lock(&_lock);
+    if (!_timedOut && disp != nil) {
+        _display = RAT_RETAIN(disp);
+    }
+    pthread_mutex_unlock(&_lock);
+    dispatch_semaphore_signal(_sem);
+}
+
+- (void)finishStarted:(BOOL)ok {
+    pthread_mutex_lock(&_lock);
+    if (!_timedOut) {
+        _started = ok;
+    }
+    pthread_mutex_unlock(&_lock);
+    dispatch_semaphore_signal(_sem);
+}
+
+- (void)signalOnly {
+    dispatch_semaphore_signal(_sem);
+}
+
+- (BOOL)waitMillis:(int64_t)ms outDisplay:(SCDisplay * _Nullable * _Nullable)outDisp outStarted:(BOOL * _Nullable)outStarted {
+    long rc = dispatch_semaphore_wait(_sem, dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC));
+    pthread_mutex_lock(&_lock);
+    BOOL ok = (rc == 0);
+    if (!ok) {
+        _timedOut = YES;
+    }
+    if (outDisp != NULL) {
+        *outDisp = ok ? RAT_RETAIN(_display) : nil;
+    }
+    if (outStarted != NULL) {
+        *outStarted = ok ? _started : NO;
+    }
+    pthread_mutex_unlock(&_lock);
+    return ok;
+}
+
+@end
+
 API_AVAILABLE(macos(12.3))
 @interface RATSCKSession : NSObject <SCStreamOutput, SCStreamDelegate> {
     pthread_mutex_t _lock;
@@ -177,13 +256,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     SCStream *s = RAT_RETAIN(self.stream);
     self.stream = nil;
     if (s != nil) {
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        RATSCKWaitState *ws = [[RATSCKWaitState alloc] init];
         [s stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {
             (void)err;
-            dispatch_semaphore_signal(sem);
+            [ws signalOnly];
         }];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)));
-        RAT_RELEASE(sem);
+        [ws waitMillis:500 outDisplay:NULL outStarted:NULL];
+        RAT_RELEASE(ws);
         RAT_RELEASE(s);
     }
 }
@@ -196,23 +275,24 @@ static NSMutableDictionary<NSNumber *, id> *g_sck_sessions = nil;
 // 返回 +1 拥有的 RATSCKSession（调用方负责 RAT_RELEASE）。
 API_AVAILABLE(macos(12.3))
 static RATSCKSession *rat_sck_create_session(CGDirectDisplayID displayID) {
-    __block SCDisplay *target = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    RATSCKWaitState *contentWS = [[RATSCKWaitState alloc] init];
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                onScreenWindowsOnly:YES
                                                  completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+        SCDisplay *found = nil;
         if (error == nil && content != nil) {
             for (SCDisplay *d in content.displays) {
                 if (d.displayID == displayID) {
-                    target = RAT_RETAIN(d);
+                    found = d;
                     break;
                 }
             }
         }
-        dispatch_semaphore_signal(sem);
+        [contentWS finishWithDisplay:found];
     }];
-    BOOL okWait = (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))) == 0);
-    RAT_RELEASE(sem);
+    SCDisplay *target = nil;
+    BOOL okWait = [contentWS waitMillis:2000 outDisplay:&target outStarted:NULL];
+    RAT_RELEASE(contentWS);
     if (!okWait || target == nil) {
         RAT_RELEASE(target);
         return nil;
@@ -241,14 +321,13 @@ static RATSCKSession *rat_sck_create_session(CGDirectDisplayID displayID) {
     sess.stream = stream;
     RAT_RELEASE(stream);
 
-    __block BOOL started = NO;
-    dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+    RATSCKWaitState *startWS = [[RATSCKWaitState alloc] init];
     [sess.stream startCaptureWithCompletionHandler:^(NSError * _Nullable error) {
-        started = (error == nil);
-        dispatch_semaphore_signal(startSem);
+        [startWS finishStarted:(error == nil)];
     }];
-    BOOL startWaitOK = (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))) == 0);
-    RAT_RELEASE(startSem);
+    BOOL started = NO;
+    BOOL startWaitOK = [startWS waitMillis:2000 outDisplay:NULL outStarted:&started];
+    RAT_RELEASE(startWS);
     if (!startWaitOK || !started) {
         [sess stopSync];
         RAT_RELEASE(sess);
