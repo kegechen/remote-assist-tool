@@ -323,6 +323,13 @@ func sendKeyRaw(vk, scan uint16, flags uint32) error {
 func sendRaw(p unsafe.Pointer, size uintptr) error {
 	r, _, e := pSendInput.Call(1, uintptr(p), size)
 	if r != 1 {
+		// UAC/锁屏桌面刚弹出的瞬间输入线程可能还停留在旧桌面：若能切到新输入桌面，原地重试一次。
+		if winInputLane.resyncOnLane() {
+			r, _, e = pSendInput.Call(1, uintptr(p), size)
+			if r == 1 {
+				return nil
+			}
+		}
 		return fmt.Errorf("SendInput: %v（目标窗口可能是管理员权限/UAC 安全桌面）", e)
 	}
 	return nil
@@ -332,6 +339,11 @@ func winMouse(kind string, x, y int, button string, delta int) error {
 	switch kind {
 	case "move":
 		if r, _, e := pSetCursorPos.Call(uintptr(x), uintptr(y)); r == 0 {
+			if winInputLane.resyncOnLane() {
+				if r2, _, _ := pSetCursorPos.Call(uintptr(x), uintptr(y)); r2 != 0 {
+					return nil
+				}
+			}
 			return fmt.Errorf("SetCursorPos 失败: %v（当前前台窗口可能是管理员权限/UAC 安全桌面或已锁屏，需以管理员身份运行 share）", e)
 		}
 		return nil
@@ -528,12 +540,15 @@ func platformDesktopOps() *DesktopOps {
 			return err
 		},
 		Lock: func() error {
-			// user32!LockWorkStation 在用户会话内直接生效，不依赖组策略。
-			r, _, e := pLockWorkStation.Call()
-			if r == 0 {
-				return fmt.Errorf("LockWorkStation 失败: %w", e)
-			}
-			return nil
+			var err error
+			// 放入 winInputLane，确保在活跃交互桌面 OS 线程上调用 LockWorkStation。
+			winInputLane.do(func() {
+				r, _, e := pLockWorkStation.Call()
+				if r == 0 {
+					err = fmt.Errorf("LockWorkStation 失败: %w", e)
+				}
+			})
+			return err
 		},
 		ListWindows: func() ([]WindowInfo, error) {
 			var (

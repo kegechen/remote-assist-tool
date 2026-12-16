@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -53,12 +54,19 @@ const (
 		0x0100   // DESKTOP_SWITCHDESKTOP
 )
 
+// winDeskRespawnCooldown 限制 SetThreadDesktop 返回 ERROR_BUSY 时的线程重建最小间隔，防止极端死循环。
+const winDeskRespawnCooldown = 200 * time.Millisecond
+
 // winDeskLane 代表一条固定在单个 OS 线程上的桌面操作队列。
 type winDeskLane struct {
-	once    sync.Once
-	started atomic.Bool
-	reqCh   chan func()
-	onEnter func() // 可选：每次桌面切换成功后在当前 OS 线程上执行的清理钩子
+	once        sync.Once
+	started     atomic.Bool
+	workerTID   atomic.Uint32 // 当前活跃 worker 的 OS 线程 ID（供 resyncOnLane 校验防止跨线程竞态）
+	reqCh       chan func()
+	onEnter     func() // 可选：每次桌面切换成功后在当前 OS 线程上执行的清理钩子
+	syncFn      func(*winDeskState) (switched bool, busy bool) // 可选测试钩子，nil 时走 syncInputDesktopDetailed
+	st          winDeskState // 仅由当前唯一活跃 worker 串行读写
+	lastRespawn time.Time    // 仅由当前唯一活跃 worker 串行读写
 }
 
 type winDeskState struct {
@@ -79,28 +87,95 @@ var (
 	winInputLane = &winDeskLane{}
 )
 
+func (l *winDeskLane) syncDesktop() (switched bool, busy bool) {
+	if l.syncFn != nil {
+		return l.syncFn(&l.st)
+	}
+	return syncInputDesktopDetailed(&l.st)
+}
+
 func (l *winDeskLane) start() {
 	l.once.Do(func() {
 		l.reqCh = make(chan func())
 		l.started.Store(true)
-		go func() {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			var st winDeskState
-			// 记录初始线程桌面名，避免首次即不必要地调用 SetThreadDesktop。
-			if tid, _, _ := pGetCurrentThreadId.Call(); tid != 0 {
-				if hCur, _, _ := pGetThreadDesktop.Call(tid); hCur != 0 {
-					st.curName = desktopName(hCur)
-				}
-			}
-			for fn := range l.reqCh {
-				if syncInputDesktop(&st) && l.onEnter != nil {
-					l.onEnter()
-				}
-				fn()
-			}
-		}()
+		go l.runWorker(nil)
 	})
+}
+
+// runWorker 在独立 OS 线程上运行任务循环。
+// 特别注意：此处刻意不使用 defer runtime.UnlockOSThread()；当 SetThreadDesktop 返回
+// ERROR_BUSY (170)（说明当前 OS 线程因 D3D/COM/隐式窗口无法原地切换桌面）时，先清理
+// 旧资源并派生新 worker 接管当前任务，当前 goroutine 直接 return 不解锁，令 Go runtime
+// 销毁该“脏”OS 线程，新 worker 在全新干净 OS 线程上立即绑定目标安全桌面。
+func (l *winDeskLane) runWorker(firstFn func()) {
+	runtime.LockOSThread()
+	tid, _, _ := pGetCurrentThreadId.Call()
+	l.workerTID.Store(uint32(tid))
+	// 记录初始线程桌面名，避免首次即不必要地调用 SetThreadDesktop。
+	l.st = winDeskState{}
+	if tid != 0 {
+		if hCur, _, _ := pGetThreadDesktop.Call(tid); hCur != 0 {
+			l.st.curName = desktopName(hCur)
+		}
+	}
+
+	execOne := func(fn func()) (respawned bool) {
+		switched, busy := l.syncDesktop()
+		if busy && time.Since(l.lastRespawn) >= winDeskRespawnCooldown {
+			if l.onEnter != nil {
+				l.onEnter()
+			}
+			if l.st.hDesk != 0 {
+				pCloseDesktop.Call(l.st.hDesk)
+				l.st.hDesk = 0
+			}
+			l.st.curName = ""
+			l.lastRespawn = time.Now()
+			l.workerTID.Store(0)
+			// 把尚未执行的 fn 交接给全新干净 OS 线程（不解锁当前线程直接返回，由 runtime 销毁）。
+			go l.runWorker(fn)
+			return true
+		}
+		if switched && l.onEnter != nil {
+			l.onEnter()
+		}
+		fn()
+		return false
+	}
+
+	if firstFn != nil {
+		if execOne(firstFn) {
+			return
+		}
+	}
+	for fn := range l.reqCh {
+		if execOne(fn) {
+			return
+		}
+	}
+	if l.st.hDesk != 0 {
+		pCloseDesktop.Call(l.st.hDesk)
+		l.st.hDesk = 0
+	}
+	l.workerTID.Store(0)
+	runtime.UnlockOSThread()
+}
+
+// resyncOnLane 供已在当前 lane OS 线程上运行的代码（如 SendInput/SetCursorPos 失败重试）
+// 原地重检一次输入桌面。若当前不在本 lane 线程上，直接安全返回 false，绝不重入 reqCh 或竞态读写 st。
+func (l *winDeskLane) resyncOnLane() bool {
+	if !l.started.Load() {
+		return false
+	}
+	tid, _, _ := pGetCurrentThreadId.Call()
+	if tid == 0 || uint32(tid) != l.workerTID.Load() {
+		return false
+	}
+	switched, _ := l.syncDesktop()
+	if switched && l.onEnter != nil {
+		l.onEnter()
+	}
+	return switched
 }
 
 // do 在该 lane 绑定的 OS 线程上同步执行 fn，执行前自动同步到当前输入桌面。
@@ -147,24 +222,30 @@ func desktopName(hDesk uintptr) string {
 // syncInputDesktop 检查当前活跃输入桌面是否变化；若变化则尝试将当前 OS 线程切过去。
 // 返回 true 表示本次成功切换到了新桌面（调用方应重建依赖旧桌面的 GDI/DXGI 资源）。
 func syncInputDesktop(st *winDeskState) bool {
+	switched, _ := syncInputDesktopDetailed(st)
+	return switched
+}
+
+// syncInputDesktopDetailed 返回 switched（是否切到新桌面）及 busy（SetThreadDesktop 是否返回 ERROR_BUSY）。
+func syncInputDesktopDetailed(st *winDeskState) (switched bool, busy bool) {
 	hIn, _, _ := pOpenInputDesktop.Call(0, 0, desktopAccessAll)
 	if hIn == 0 {
 		// 非 SYSTEM 进程在锁屏/UAC 桌面下会返回 ACCESS_DENIED，静默保持现状。
-		return false
+		return false, false
 	}
 	name := desktopName(hIn)
 	if name == "" || name == st.curName {
 		pCloseDesktop.Call(hIn)
-		return false
+		return false, false
 	}
-	if r, _, _ := pSetThreadDesktop.Call(hIn); r == 0 {
+	if r, _, e := pSetThreadDesktop.Call(hIn); r == 0 {
 		pCloseDesktop.Call(hIn)
-		return false
+		return false, e == windows.ERROR_BUSY
 	}
 	if st.hDesk != 0 {
 		pCloseDesktop.Call(st.hDesk)
 	}
 	st.hDesk = hIn
 	st.curName = name
-	return true
+	return true, false
 }
