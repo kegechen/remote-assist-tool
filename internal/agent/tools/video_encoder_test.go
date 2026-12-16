@@ -262,3 +262,40 @@ func TestFFmpegRealEncodeH264AndH265(t *testing.T) {
 		})
 	}
 }
+
+// TestFFmpegReconfigureClearsCachedParamSets 验证 Reconfigure 重启新分辨率编码器前
+// 必须清空旧的 cachedVPS/SPS/PPS 与 pipeDepth，避免把旧分辨率参数集拼接到新流 IDR 前。
+func TestFFmpegReconfigureClearsCachedParamSets(t *testing.T) {
+	ffmpegProbeMu.Lock()
+	oldProbed, oldPath, oldEnc := ffmpegProbed, ffmpegPath, ffmpegEncoders
+	ffmpegProbed, ffmpegPath, ffmpegEncoders = true, "", nil
+	ffmpegProbeMu.Unlock()
+	t.Cleanup(func() {
+		ffmpegProbeMu.Lock()
+		ffmpegProbed, ffmpegPath, ffmpegEncoders = oldProbed, oldPath, oldEnc
+		ffmpegProbeMu.Unlock()
+	})
+
+	enc := &ffmpegVideoEncoder{
+		family:    "h265",
+		name:      "libx265",
+		w:         1280,
+		h:         720,
+		primed:    true,
+		pipeDepth: 4,
+		cachedVPS: []byte{0x40, 0x01},
+		cachedSPS: []byte{0x42, 0x01},
+		cachedPPS: []byte{0x44, 0x01},
+	}
+	// 无可用 ffmpeg 时 Reconfigure 会返回 errNoVideoEncoder，但在此之前必须已完成旧状态清零。
+	if err := enc.Reconfigure(1920, 1080, 2_000_000, 30); err != errNoVideoEncoder {
+		t.Fatalf("期望 errNoVideoEncoder，实际: %v", err)
+	}
+	if enc.primed || enc.pipeDepth != 0 {
+		t.Fatalf("Reconfigure 后 primed=%v pipeDepth=%d，应全部清零", enc.primed, enc.pipeDepth)
+	}
+	if enc.cachedVPS != nil || enc.cachedSPS != nil || enc.cachedPPS != nil {
+		t.Fatalf("Reconfigure 后旧参数集应清空，实际 vps=%v sps=%v pps=%v",
+			enc.cachedVPS, enc.cachedSPS, enc.cachedPPS)
+	}
+}

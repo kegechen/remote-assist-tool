@@ -921,6 +921,10 @@ func (e *ffmpegVideoEncoder) Reconfigure(w, h, bitrateBps, fps int) error {
 	e.procMu.Unlock()
 	e.w, e.h, e.bitrateBps, e.fps = w, h, clampBitrate(bitrateBps), fps
 	e.primed = false
+	e.pipeDepth = 0
+	e.psMu.Lock()
+	e.cachedVPS, e.cachedSPS, e.cachedPPS = nil, nil, nil
+	e.psMu.Unlock()
 	bin, _ := probeFFmpegEncoders()
 	if bin == "" {
 		return errNoVideoEncoder

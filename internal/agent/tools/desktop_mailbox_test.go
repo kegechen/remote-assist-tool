@@ -119,3 +119,55 @@ func TestMailboxPutIfEmpty(t *testing.T) {
 		t.Fatal("关闭后 putIfEmpty 应返回 false")
 	}
 }
+
+// TestMailboxPutFrameReusesSeqAndIgnoresHeartbeatDrop 验证：
+// 1. 覆盖 36 字节心跳帧不算丢数据帧（dropped=false, reusedSeq=false）；
+// 2. 覆盖尚未发出的 RATF 数据帧时返回 dropped=true 且新帧复用旧帧的 Seq（reusedSeq=true），
+//    确保真正发上链路的帧序号连续无空洞，避免重排层白等 150ms 并误降级。
+func TestMailboxPutFrameReusesSeqAndIgnoresHeartbeatDrop(t *testing.T) {
+	mb := newDesktopLatestMailbox()
+	defer mb.close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	hb := EncodeDesktopFrame(DesktopFrameHeader{
+		Version: desktopFrameVersion,
+		Codec:   DesktopCodecJPEG,
+		Flags:   DesktopFlagUnchanged,
+		Seq:     4,
+	}, nil)
+	if !mb.putIfEmpty(hb) {
+		t.Fatal("写入心跳帧失败")
+	}
+	f5 := EncodeDesktopFrame(DesktopFrameHeader{
+		Version: desktopFrameVersion,
+		Codec:   DesktopCodecJPEG,
+		Flags:   DesktopFlagKeyframe,
+		Seq:     5,
+	}, []byte("jpeg-5"))
+	if dropped, reused := mb.putFrame(f5); dropped || reused {
+		t.Fatalf("覆盖心跳帧不应算丢帧或复用序号: dropped=%v reused=%v", dropped, reused)
+	}
+	// 槽中此时为尚未发出的 f5（Seq=5），再塞 f6（Seq=6）覆盖它：应复用 Seq=5。
+	f6 := EncodeDesktopFrame(DesktopFrameHeader{
+		Version: desktopFrameVersion,
+		Codec:   DesktopCodecJPEG,
+		Flags:   DesktopFlagDelta,
+		Seq:     6,
+	}, []byte("jpeg-6"))
+	dropped, reused := mb.putFrame(f6)
+	if !dropped || !reused {
+		t.Fatalf("覆盖未发出数据帧应返回 dropped=true reused=true，实际 dropped=%v reused=%v", dropped, reused)
+	}
+	got, ok := mb.take(ctx)
+	if !ok {
+		t.Fatal("take 失败")
+	}
+	hdr, payload, err := DecodeDesktopFrame(got)
+	if err != nil {
+		t.Fatalf("DecodeDesktopFrame 失败: %v", err)
+	}
+	if hdr.Seq != 5 || string(payload) != "jpeg-6" {
+		t.Fatalf("应发出新负载并沿用旧序号 5，实际 seq=%d payload=%q", hdr.Seq, payload)
+	}
+}

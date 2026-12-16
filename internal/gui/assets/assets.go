@@ -2771,9 +2771,8 @@ function deskLevelNext(level,fpsNow,target,downStreak,upStreak){
 function deskFrameMeta(f){
   const seq=Number(f.seq)||0;
   if(seq){
-    if(desk.lastSeq&&seq>desk.lastSeq){desk.seqGot++;if(seq>desk.lastSeq+1)desk.seqGap+=seq-desk.lastSeq-1}
-    else if(!desk.lastSeq)desk.seqGot++;
-    desk.lastSeq=seq;
+    if(desk.lastSeq&&seq>desk.lastSeq){desk.seqGot++;if(seq>desk.lastSeq+1)desk.seqGap+=seq-desk.lastSeq-1;desk.lastSeq=seq}
+    else if(!desk.lastSeq){desk.seqGot++;desk.lastSeq=seq}
   }
   if(f.reserved){desk.encId=f.reserved&0x0f;desk.capId=(f.reserved>>4)&0x0f}
   if(f.proc_ms)desk.procMs=f.proc_ms;
@@ -3173,7 +3172,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                     }
                     continue;
                   }
-                  if(performance.now()<decReadyAt)continue; // 退避窗口内先不重建，等时间到再看下一个关键帧
+                  if(performance.now()<decReadyAt){if(!waitKeySince)waitKeySince=decReadyAt;continue} // 退避窗口内先不重建，等时间到再看下一个关键帧；若随后画面静止则由超时看门狗兜底重开流
                   waitKeySince=0;
                   closeVdec();
                   try{

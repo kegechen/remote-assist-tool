@@ -517,7 +517,17 @@ const keysChecks = (async () => {
   check('readFileSlice 兼容无 slice 的对象', fallbackSliced.length === 3 && fallbackSliced[0] === 2 && fallbackSliced[2] === 4, String(Array.from(fallbackSliced)));
   check('桌面上传期间暂停自动降档重开流', /desk\.uploading>0/.test(js) && /desk\.uploading=\(desk\.uploading\|\|0\)\+1/.test(js));
   check('视频流缺失关键帧时带超时自动重开保护', /DESK_WAIT_KEY_MS=5000/.test(js) && /waitKeySince/.test(js));
+  check('解码退避窗内跳过关键帧时仍启动超时恢复计时', /performance\.now\(\)<decReadyAt\)\{if\(!waitKeySince\)waitKeySince=decReadyAt;continue\}/.test(js));
   check('桌面上传使用 128 KiB 柔和分块避免打满 P2P 窗口', /const CH=128\*1024;/.test(js));
+  {
+    vm.runInContext('desk.lastSeq=0;desk.seqGot=0;desk.seqGap=0;', ctx);
+    ctx.deskFrameMeta({ seq: 10 });
+    ctx.deskFrameMeta({ seq: 11 });
+    ctx.deskFrameMeta({ seq: 10 }); // 模拟双通道乱序到达的旧心跳帧
+    ctx.deskFrameMeta({ seq: 12 });
+    const st = vm.runInContext('({lastSeq:desk.lastSeq,seqGot:desk.seqGot,seqGap:desk.seqGap})', ctx);
+    check('乱序旧心跳不倒拨 desk.lastSeq 且不产生虚假 seqGap', st.lastSeq === 12 && st.seqGot === 3 && st.seqGap === 0, JSON.stringify(st));
+  }
 
   // ---------- 16. 命令行模式 Tab 路径补全与 sudo 无 TTY 提示 ----------
   {

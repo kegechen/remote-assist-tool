@@ -37,6 +37,14 @@ const (
 
 var desktopFrameMagic = [4]byte{'R', 'A', 'T', 'F'}
 
+// desktopStreamCaptureRetryWait / desktopStreamCaptureMaxRetries 控制推流中途偶发抓屏失败
+// （如 Windows 锁屏/解锁/UAC 切换 Default<->Winlogon 瞬间的 BitBlt/DXGI 报错）时的容忍窗口。
+// 仅在已发出首帧之后生效；持续失败超过上限仍返回原错误，避免隐藏真正的权限/会话故障。
+var (
+	desktopStreamCaptureRetryWait  = 100 * time.Millisecond
+	desktopStreamCaptureMaxRetries = 20 // 约 2s
+)
+
 // DesktopFrameHeader 36 字节大端二进制帧头。
 type DesktopFrameHeader struct {
 	Version  uint8
@@ -227,20 +235,49 @@ func newDesktopLatestMailbox() *desktopLatestMailbox {
 	}
 }
 
+func isDesktopFrameMagic(pkt []byte) bool {
+	return len(pkt) >= desktopFrameHeaderSize &&
+		pkt[0] == desktopFrameMagic[0] && pkt[1] == desktopFrameMagic[1] &&
+		pkt[2] == desktopFrameMagic[2] && pkt[3] == desktopFrameMagic[3]
+}
+
+func isHeartbeatDesktopFrame(pkt []byte) bool {
+	return len(pkt) == desktopFrameHeaderSize && isDesktopFrameMagic(pkt)
+}
+
+func isDataDesktopFrame(pkt []byte) bool {
+	return len(pkt) > desktopFrameHeaderSize && isDesktopFrameMagic(pkt)
+}
+
 func (m *desktopLatestMailbox) put(pkt []byte) (dropped bool) {
+	dropped, _ = m.putFrame(pkt)
+	return dropped
+}
+
+// putFrame 把一帧放入画面槽（最新覆盖）。
+//   - 若槽里压的是 36 字节保活心跳帧，覆盖不算丢数据帧（dropped=false），不触发全帧重编；
+//   - 若槽里压的是尚未发出的 RATF 数据帧，新数据帧复用旧帧的帧头 Seq（reusedSeq=true），
+//     使真正上链路的每一帧序号连续无空洞，避免接收端重排层因邮箱覆盖白等 150ms 并误降级。
+func (m *desktopLatestMailbox) putFrame(pkt []byte) (dropped, reusedSeq bool) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return false
+		return false, false
 	}
-	dropped = m.pending != nil
+	if m.pending != nil && !isHeartbeatDesktopFrame(m.pending) {
+		dropped = true
+		if isDataDesktopFrame(m.pending) && isDataDesktopFrame(pkt) {
+			copy(pkt[8:16], m.pending[8:16])
+			reusedSeq = true
+		}
+	}
 	m.pending = pkt
 	m.mu.Unlock()
 	select {
 	case m.notify <- struct{}{}:
 	default:
 	}
-	return dropped
+	return dropped, reusedSeq
 }
 
 // putIfEmpty 仅在画面槽为空且邮箱未关闭时写入（用于静止保活心跳）。
@@ -533,8 +570,12 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	}
 	var (
 		sentSeq       uint64
+		fcSince       uint64 // fc 内与当前已发送画面对应的版本号；走 DXGI 快速路径后清零，避免回退 fc 时误判未变
 		sentFrames    uint64
 		lastSendAt    time.Time
+		lastRect      image.Rectangle
+		lastDisplays  = 1
+		captureErrs   int
 		idleRounds    int
 		flushRemain   int // FFmpeg 管线尾帧冲刷计数：画面刚静止时立刻把压在管线里的最新画面顶出来
 		needFullFrame = true
@@ -638,9 +679,41 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			img, rect, err = ops.Capture(a.Display)
 		}
 		if err != nil {
+			if sentFrames > 0 && captureErrs < desktopStreamCaptureMaxRetries {
+				captureErrs++
+				if !lastSendAt.IsZero() && time.Since(lastSendAt) >= desktopStreamHeartbeatWait {
+					hb := EncodeDesktopFrame(DesktopFrameHeader{
+						Version:  desktopFrameVersion,
+						Codec:    DesktopCodecJPEG,
+						Flags:    DesktopFlagUnchanged,
+						Displays: clampU8(lastDisplays),
+						Seq:      sentSeq,
+						ScreenW:  clampU16(lastRect.Dx()),
+						ScreenH:  clampU16(lastRect.Dy()),
+						ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
+						Reserved: desktopReserved(venc),
+					}, nil)
+					if mb.putIfEmpty(hb) {
+						lastSendAt = time.Now()
+					}
+				}
+				timer := time.NewTimer(desktopStreamCaptureRetryWait)
+				select {
+				case <-streamCtx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+				continue
+			}
 			mb.close()
 			<-sendErrCh
 			return nil, fmt.Errorf("capture failed: %w", err)
+		}
+		if captureErrs > 0 {
+			// 从瞬时抓屏失败（如锁屏/解锁切桌面）恢复：清空 fc 快照并强制发一帧关键帧，让画面立即清晰刷新。
+			captureErrs = 0
+			fcSince = 0
+			needFullFrame = true
 		}
 		n := 1
 		if ops.Displays != nil {
@@ -648,9 +721,12 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				n = c
 			}
 		}
+		lastRect = rect
+		lastDisplays = n
 
 		var (
-			seq      uint64
+			fcSeq    uint64
+			usedFC   bool
 			same     bool
 			reg      image.Rectangle
 			canDelta bool
@@ -658,35 +734,25 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		// 视频流（H.264/H.265）不需要 JPEG 的瓦片脏区矩阵：当 DXGI 已通过 prevImg 明确告知
 		// 是否为新帧时，直接跳过整帧瓦片哈希计算，省掉每帧 5~10ms CPU。
 		if venc != nil && !videoDisabled && prevImg != nil {
-			if prevImg == img && dirty.Empty() {
-				seq = sentSeq
-				same = true
-			} else {
-				seq = sentSeq + 1
-				same = false
-			}
+			same = prevImg == img && dirty.Empty()
 		} else {
 			grid := fc.gridFor(fk, img, prevImg, dirty)
-			since := sentSeq
+			since := fcSince
 			if needFullFrame {
 				since = 0
 			}
-			seq, same, reg, canDelta = fc.checkDelta(fk, grid, img, since)
+			fcSeq, same, reg, canDelta = fc.checkDelta(fk, grid, img, since)
+			usedFC = true
 		}
 
 		flushingTail := false
 		if same && !needFullFrame && venc != nil && !videoDisabled && flushRemain > 0 {
 			flushingTail = true
-			// 冲刷帧是压在编码管线里的**真实画面**（画面刚静止时把最新内容顶出来），
-			// 每帧都有 payload。它们不能沿用 sentSeq：重排层按帧头 Seq 去重，同号的
-			// 第二帧起会被当成重复丢弃，画面停在更旧的内容上，而且没有空洞、不会报
-			// stream_incomplete——完全静默。这里给它一个新号，和普通帧一样推进 sentSeq。
-			seq = sentSeq + 1
 		}
 		if same && !needFullFrame && !flushingTail {
 			// 画面静止：周期性发 36 字节心跳保活，否则等待下个周期或输入唤醒。
 			//
-			// 心跳的 Seq 与上一数据帧相同（此处 seq = sentSeq，画面没变）。这是靠重排层
+			// 心跳的 Seq 与上一数据帧相同（此处 Seq = sentSeq，画面没变）。这是靠重排层
 			// 的特殊处理成立的：gui 的 desktopFrameReorder 把「无 payload 的 36 字节帧」
 			// 识别为保活帧，只推进游标、不缓冲、不判迟到，原样透传（见其 push 的
 			// isHeartbeatFrame 分支）。**不要**顺手把它改成 sentSeq+1 去「参与排序」——
@@ -697,7 +763,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					Codec:    DesktopCodecJPEG,
 					Flags:    DesktopFlagUnchanged,
 					Displays: clampU8(n),
-					Seq:      seq,
+					Seq:      sentSeq,
 					ScreenW:  clampU16(rect.Dx()),
 					ScreenH:  clampU16(rect.Dy()),
 					ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
@@ -737,6 +803,12 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			continue
 		}
 
+		// 帧头 Seq 必须严格单调递增（每次发出带 payload 的画面帧 +1，含普通帧、关键帧、尾帧冲刷与
+		// JPEG 增量/全帧），与 fc 内部版本号彻底解耦。否则视频流经 DXGI 快速路径推高 sentSeq 后，
+		// 一旦因锁屏/解锁/UAC 切桌面触发 dxgiReleaseAll 或回退 GDI（prevImg==nil），落入 fc.checkDelta
+		// 会返回远小于 sentSeq 的旧序号并倒拨 sentSeq，导致接收端重排层把后续画面全部当迟到帧丢弃。
+		seq := sentSeq + 1
+
 		idleRounds = 0
 		var (
 			hdr  DesktopFrameHeader
@@ -775,6 +847,8 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 							} else {
 								vencCodec = DesktopCodecH264
 							}
+							flushRemain = 0
+							needFullFrame = true
 							break
 						}
 					}
@@ -788,8 +862,12 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					if err := venc.Reconfigure(ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, vencFam), a.MaxFPS); err != nil {
 						closeActiveVenc()
 						videoDisabled = true
+						flushRemain = 0
+						needFullFrame = true
 					} else {
 						vencW, vencH = ew, eh
+						flushRemain = 0
+						needFullFrame = true
 					}
 				}
 				if streamCtx.Err() != nil {
@@ -922,15 +1000,24 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			}
 		} else {
 			flushRemain = 0
-			dropped := mb.put(pkt)
+			dropped, reusedSeq := mb.putFrame(pkt)
 			if dropped {
 				// 发生积压丢帧：下一帧必须发全帧，防止接收端缺少中间 delta 依赖而花屏。
 				needFullFrame = true
 			} else {
 				needFullFrame = false
 			}
+			if reusedSeq {
+				// 槽内未发出的旧数据帧被覆盖，新帧沿用其序号，sentSeq 保持不变避免制造假缺口。
+				seq = sentSeq
+			}
 		}
 		sentSeq = seq
+		if usedFC {
+			fcSince = fcSeq
+		} else if !flushingTail || !sentVideo {
+			fcSince = 0
+		}
 		sentFrames++
 		lastSendAt = time.Now()
 		// 画面帧之后紧跟着更新光标：画面与指针在同一次循环里一起推进，避免出现
