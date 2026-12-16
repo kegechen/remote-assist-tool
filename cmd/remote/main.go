@@ -18,7 +18,6 @@ import (
 	"github.com/remote-assist/tool/internal/client"
 	"github.com/remote-assist/tool/internal/crypto"
 	"github.com/remote-assist/tool/internal/proto"
-	"github.com/remote-assist/tool/internal/relay"
 	"github.com/remote-assist/tool/internal/selfupdate"
 	"github.com/remote-assist/tool/internal/version"
 )
@@ -313,22 +312,19 @@ func runShare(args []string) {
 		if fresh {
 			fmt.Fprintf(stderrLog(), "standalone: 已在 %s 生成自签证书；此前连过本机的 help 端会看到「指纹变了」，需要加 --trust-new-cert 重新信任。\n", certDir)
 		}
-		relayCfg := &relay.Config{
-			ListenAddr:     *standaloneListen,
-			UseTLS:         true,
-			TLSCertFile:    certFile,
-			TLSKeyFile:     keyFile,
-			CodeTTL:        30 * time.Minute,
-			CodeMaxAge:     24 * time.Hour, // 与独立 relay 默认一致：码绝对寿命上限，限制泄露窗口
-			CodeLength:     12,
-			AuditLogFile:   "",
-			STUNListenAddr: "", // 不启 STUN，LAN 下 P2P 没必要
-			NoAuth:         *noAuth,
+		relayCfg := standaloneRelayConfig{
+			ListenAddr:  *standaloneListen,
+			TLSCertFile: certFile,
+			TLSKeyFile:  keyFile,
+			CodeTTL:     30 * time.Minute,
+			CodeMaxAge:  24 * time.Hour, // 与独立 relay 默认一致：码绝对寿命上限，限制泄露窗口
+			CodeLength:  12,
+			NoAuth:      *noAuth,
 		}
 		if *noAuth {
 			fmt.Fprintln(stderrLog(), "\033[1;31m!!! WARNING: NO-AUTH mode enabled. Any device that can reach this relay can connect and fully control this machine (exec, read/write files). Use ONLY on a fully trusted private LAN.\033[0m")
 		}
-		relaySrv, err := relay.NewServer(relayCfg)
+		relaySrv, err := newStandaloneRelay(relayCfg)
 		if err != nil {
 			cleanupCerts() // log.Fatalf 会 os.Exit 跳过 defer，手动兜底清理
 			log.Fatalf("standalone relay init failed: %v", err)
@@ -339,8 +335,6 @@ func runShare(args []string) {
 				log.Fatalf("standalone relay error: %v", err)
 			}
 		}()
-		// 等 relay listener 就绪（NewServer 已经 bind 但 Accept 需要时间）
-		time.Sleep(300 * time.Millisecond)
 
 		// share 端连 loopback，走 TLS + insecure（自签证书）；外部 LAN 用户连 LAN IP
 		*server = "127.0.0.1:" + listenPort
