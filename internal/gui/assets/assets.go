@@ -787,6 +787,7 @@ function resetRemoteState(){
   // 连接状态面板的会话指标一并清零：换远端/断开后不能继续显示上一台的统计
   desk.sessStart=0;desk.lastSeq=0;desk.seqGap=0;desk.seqGot=0;desk.procMs=0;desk.bps=0;desk.fps='';desk.res='';
   desk.encId=0;desk.capId=0;desk.mode='';desk.dec={h265:'',h264:''};desk.rtt=0;desk.h265Codec='';desk.h264Codec='';
+  desk.pausedByHidden=false;desk.lastPos=null;desk.pressed.clear();if(desk.downBtns)desk.downBtns.clear();
   const clk=$('#deskClock');if(clk)clk.textContent='00:00:00';
   const sig=$('#deskSig');if(sig)sig.dataset.s='idle';
   const inf=$('#deskInfo');if(inf)inf.hidden=true;
@@ -908,7 +909,7 @@ function activateTab(id){
   const t=tabs.find(x=>x.id===id);
   if(!t)return;
   activeTab=id;
-  if(id!=='desk')deskAbort();
+  if(id!=='desk'){desk.pausedByHidden=false;deskAbort()}
   BOXES.forEach(x=>$('#'+x).style.display='none');
   $('#'+t.boxId).style.display='flex';
   renderTabs();
@@ -2074,7 +2075,7 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // ========== 远程桌面 ==========
 // 画面：循环调用 screen_capture（请求-应答，串行，不堆积）；操控：鼠标/键盘事件排队，
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
-const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
+const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),downBtns:new Set(),lastPos:null,pausedByHidden:false,frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
   sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:'',h264Codec:'',
   cursor:null,curSeq:-1,cursorSw:0,cursorSh:0,cursorOff:null,cursorShape:null,cursorOffReady:false};
 function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false);if(typeof deskKeysRender==='function')deskKeysRender()}
@@ -2889,6 +2890,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   }
 }
 async function deskStart(){
+  desk.pausedByHidden=false;
   if(desk.running)return;
   if(!connected){deskState('idle','尚未连接对端：请先在顶部输入协助码并点击「连接」');return}
   desk.running=true;const my=++desk.loopId;desk.frames=0;desk.drawn=0;desk.bytes=0;desk.t0=performance.now();
@@ -3066,8 +3068,8 @@ function deskMapKey(e){
   return e.key||'';
 }
 let deskMoveTimer=0;
-function deskPush(ev){
-  if(!connected||!$('#deskCtl').checked)return;
+function deskPush(ev,force){
+  if(!connected||(!force&&!$('#deskCtl').checked))return;
   desk.lastInput=performance.now(); // 有操作：帧循环退出“静止降频”
   const q=desk.queue;
   if(ev.type==='move'&&q.length&&q[q.length-1].type==='move')q[q.length-1]=ev;else q.push(ev);
@@ -3078,6 +3080,25 @@ function deskPush(ev){
   }
   if(deskMoveTimer){clearTimeout(deskMoveTimer);deskMoveTimer=0}
   deskFlush();
+}
+// deskReleaseAllInputs 按「鼠标键 → 普通键 → 修饰键」顺序释放本端记录的全部按下态，
+// 使用 force=true 绕过 #deskCtl.checked 检查，确保切换为只看不控、失焦或切后台时远端绝不卡键。
+function deskReleaseAllInputs(){
+  if(desk.downBtns&&desk.downBtns.size){
+    const p=desk.lastPos||{x:0.5,y:0.5};
+    const btns=Array.from(desk.downBtns);
+    desk.downBtns.clear();
+    for(const b of btns)deskPush({type:'up',x:p.x,y:p.y,button:deskBtn({button:b})},true);
+  }
+  if(desk.pressed.size){
+    const plain=[],mods=[];
+    for(const k of desk.pressed){
+      if(DESK_KEY_MODS.includes(k))mods.push(k);else plain.push(k);
+    }
+    desk.pressed.clear();
+    for(const k of plain)deskPush({type:'key_up',key:k},true);
+    for(const k of mods)deskPush({type:'key_up',key:k},true);
+  }
 }
 // 对端是不是 macOS：只看 peer_host 末尾的系统字段（末字段是架构），与 peerHostIsWindows 同规则。
 function peerHostIsDarwin(h){
@@ -3280,9 +3301,9 @@ async function deskFlush(){
 }
 (function(){
   const cv=$('#deskCv'),kb=$('#deskKb');
-  cv.addEventListener('mousemove',e=>{const p=deskPos(e);deskPush({type:'move',x:p.x,y:p.y})});
-  cv.addEventListener('mousedown',e=>{kb.focus();e.preventDefault();(desk.downBtns=desk.downBtns||new Set()).add(e.button);const p=deskPos(e);deskPush({type:'down',x:p.x,y:p.y,button:deskBtn(e)})});
-  const upHandler=e=>{e.preventDefault();const p=deskPos(e);deskPush({type:'up',x:p.x,y:p.y,button:deskBtn(e)})};
+  cv.addEventListener('mousemove',e=>{const p=deskPos(e);desk.lastPos=p;deskPush({type:'move',x:p.x,y:p.y})});
+  cv.addEventListener('mousedown',e=>{kb.focus();e.preventDefault();if(!$('#deskCtl').checked)return;(desk.downBtns=desk.downBtns||new Set()).add(e.button);const p=deskPos(e);desk.lastPos=p;deskPush({type:'down',x:p.x,y:p.y,button:deskBtn(e)})});
+  const upHandler=e=>{e.preventDefault();const p=deskPos(e);desk.lastPos=p;deskPush({type:'up',x:p.x,y:p.y,button:deskBtn(e)})};
   window.addEventListener('mouseup',e=>{if(desk.downBtns&&desk.downBtns.has(e.button)){desk.downBtns.delete(e.button);upHandler(e)}});
   cv.addEventListener('contextmenu',e=>e.preventDefault());
   cv.addEventListener('wheel',e=>{e.preventDefault();const p=deskPos(e);const dy=Math.max(-1200,Math.min(1200,Math.round(e.deltaY*1.2)));if(dy)deskPush({type:'wheel',x:p.x,y:p.y,dy:dy})},{passive:false});
@@ -3309,8 +3330,23 @@ async function deskFlush(){
       hintHideTimer=setTimeout(()=>{hintHideTimer=0;const h=$('#deskHint');if(h&&document.activeElement===kb&&$('#deskCtl').checked)h.classList.add('auto-hide')},3000);
     }
   });
-  // 失焦时把还按着的键都抬起，防止对端卡键（比如按着 Ctrl 切走焦点）
-  kb.addEventListener('blur',()=>{clearHintHide();for(const k of desk.pressed)deskPush({type:'key_up',key:k});desk.pressed.clear()});
+  // 失焦或窗口失焦时把还按着的键鼠都按安全顺序抬起，防止对端卡键/拖拽锁死
+  kb.addEventListener('blur',()=>{clearHintHide();deskReleaseAllInputs()});
+  window.addEventListener('blur',()=>{clearHintHide();deskReleaseAllInputs()});
+  // 浏览器切后台标签页/最小化时：先释放按住键鼠；若未在录屏则暂停拉流省带宽/CPU，切回前台秒级恢复
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden===true){
+      clearHintHide();
+      deskReleaseAllInputs();
+      if(connected&&activeTab==='desk'&&desk.running&&!(deskRec&&deskRec.active)){
+        desk.pausedByHidden=true;
+        deskAbort();
+      }
+    }else if(document.hidden===false&&desk.pausedByHidden){
+      desk.pausedByHidden=false;
+      if(connected&&activeTab==='desk'&&!desk.running)deskStart();
+    }
+  });
 })();
 // 工具栏交互：适应/原始大小、全屏、只看不控
 (function(){
@@ -3407,7 +3443,7 @@ async function deskFlush(){
     }
   });
   const ctl=$('#deskCtl');
-  const syncCtl=()=>{view.classList.toggle('ro',!ctl.checked);const h=$('#deskHint');if(h&&!ctl.checked)h.classList.remove('auto-hide');deskKeysSync()};
+  const syncCtl=()=>{if(!ctl.checked)deskReleaseAllInputs();view.classList.toggle('ro',!ctl.checked);const h=$('#deskHint');if(h&&!ctl.checked)h.classList.remove('auto-hide');deskKeysSync()};
   ctl.addEventListener('change',syncCtl);syncCtl();
 })();
 
