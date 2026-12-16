@@ -2,8 +2,11 @@ package gui
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -262,5 +265,64 @@ func TestAssetsServedLocallyWithGuard(t *testing.T) {
 	// 静态资源放行不应连带放行 API
 	if w := get("/api/status", "127.0.0.1:8731"); w.Code != http.StatusForbidden {
 		t.Errorf("/api/status 无令牌应仍 403: %d", w.Code)
+	}
+	// 预压缩资产内容协商：支持 gzip 时直出 gzip，不支持时透明解压，内容字节完全一致
+	reqPlain := httptest.NewRequest(http.MethodGet, "/assets/xterm/xterm.js", nil)
+	reqPlain.Host = "127.0.0.1:8731"
+	wPlain := httptest.NewRecorder()
+	h.ServeHTTP(wPlain, reqPlain)
+	if wPlain.Code != 200 || wPlain.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("明文请求不应返回 Content-Encoding: code=%d enc=%q", wPlain.Code, wPlain.Header().Get("Content-Encoding"))
+	}
+	if !bytes.Contains(wPlain.Body.Bytes(), []byte("Terminal")) {
+		t.Fatalf("透明解压后的 xterm.js 内容异常 (len=%d)", wPlain.Body.Len())
+	}
+
+	reqGz := httptest.NewRequest(http.MethodGet, "/assets/xterm/xterm.js", nil)
+	reqGz.Host = "127.0.0.1:8731"
+	reqGz.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	wGz := httptest.NewRecorder()
+	h.ServeHTTP(wGz, reqGz)
+	if wGz.Code != 200 || wGz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip 请求应返回 Content-Encoding=gzip: code=%d enc=%q", wGz.Code, wGz.Header().Get("Content-Encoding"))
+	}
+	if !strings.Contains(wGz.Header().Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("gzip 响应缺少 Vary: Accept-Encoding: %q", wGz.Header().Get("Vary"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(wGz.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer gr.Close()
+	gunzipped, err := io.ReadAll(gr)
+	if err != nil {
+		t.Fatalf("ReadAll gunzip: %v", err)
+	}
+	if !bytes.Equal(gunzipped, wPlain.Body.Bytes()) {
+		t.Fatalf("gzip 解压结果与明文响应不一致: gz=%d plain=%d", len(gunzipped), wPlain.Body.Len())
+	}
+	// Accept-Encoding: gzip;q=0.0000 应退回明文；多行头含 x-gzip 应返回 gzip；HEAD 应含 Content-Length 且无 body；直接访问 .gz 应 404
+	reqNoGz := httptest.NewRequest(http.MethodGet, "/assets/xterm/xterm.js", nil)
+	reqNoGz.Host = "127.0.0.1:8731"
+	reqNoGz.Header.Set("Accept-Encoding", "gzip;q=0.0000")
+	wNoGz := httptest.NewRecorder()
+	h.ServeHTTP(wNoGz, reqNoGz)
+	if wNoGz.Code != 200 || wNoGz.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("gzip;q=0.0000 应返回明文: code=%d enc=%q", wNoGz.Code, wNoGz.Header().Get("Content-Encoding"))
+	}
+	reqMulti := httptest.NewRequest(http.MethodHead, "/assets/xterm/xterm.js", nil)
+	reqMulti.Host = "127.0.0.1:8731"
+	reqMulti.Header.Add("Accept-Encoding", "deflate")
+	reqMulti.Header.Add("Accept-Encoding", "x-gzip")
+	wMulti := httptest.NewRecorder()
+	h.ServeHTTP(wMulti, reqMulti)
+	if wMulti.Code != 200 || wMulti.Header().Get("Content-Encoding") != "gzip" || wMulti.Header().Get("Content-Length") == "" || wMulti.Body.Len() != 0 {
+		t.Fatalf("多行 x-gzip HEAD 响应异常: code=%d enc=%q cl=%q body=%d", wMulti.Code, wMulti.Header().Get("Content-Encoding"), wMulti.Header().Get("Content-Length"), wMulti.Body.Len())
+	}
+	if w := get("/assets/xterm/xterm.js.gz", "127.0.0.1:8731"); w.Code != http.StatusNotFound {
+		t.Errorf("内部 .gz 路径不应直接暴露: %d", w.Code)
+	}
+	if w := get("/assets/", "127.0.0.1:8731"); w.Code != http.StatusNotFound {
+		t.Errorf("空资产路径应 404: %d", w.Code)
 	}
 }

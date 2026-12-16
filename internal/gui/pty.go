@@ -1,12 +1,16 @@
 package gui
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -292,18 +296,60 @@ func (s *Server) handlePTYClose(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "closed": true})
 }
 
+// acceptsGzip 判断客户端 Accept-Encoding 请求头集合是否允许 gzip（兼容 x-gzip，支持任意精度 q=0 拒绝）。
+func acceptsGzip(headers []string) bool {
+	allowed := false
+	for _, h := range headers {
+		for _, part := range strings.Split(h, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			enc, params, _ := strings.Cut(part, ";")
+			enc = strings.TrimSpace(enc)
+			if !strings.EqualFold(enc, "gzip") && !strings.EqualFold(enc, "x-gzip") {
+				continue
+			}
+			q := 1.0
+			for _, p := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+						q = parsed
+					}
+				}
+			}
+			if q <= 0 {
+				return false
+			}
+			allowed = true
+		}
+	}
+	return allowed
+}
+
 // handleAssets 提供离线内嵌的前端静态资源（xterm.js / fit addon / 终端页脚本）。
 // 只读、公开的第三方库文件，不含任何机密，因此不要求 token（Host/Origin 仍由 guard 校验）。
+// 支持预压缩 .gz 资产：客户端支持 gzip 时直接透传（零解压开销），否则服务端透明解压兼容旧客户端。
 func (s *Server) handleAssets(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	name := strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(r.URL.Path, "/assets/")), "/")
-	b, err := fs.ReadFile(assets.StaticFS, name)
-	if err != nil || strings.HasPrefix(name, ".") {
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".gz") {
 		http.NotFound(w, r)
 		return
+	}
+	b, err := fs.ReadFile(assets.StaticFS, name)
+	isGzip := false
+	if err != nil {
+		b, err = fs.ReadFile(assets.StaticFS, name+".gz")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		isGzip = true
 	}
 	ct := "application/octet-stream"
 	switch {
@@ -317,7 +363,33 @@ func (s *Server) handleAssets(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-cache") // 随二进制升级可能变，但文件小且在本机，不缓存最省心
-	w.Write(b)
+	if isGzip {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if acceptsGzip(r.Header.Values("Accept-Encoding")) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(b)
+			}
+			return
+		}
+		gr, gerr := gzip.NewReader(bytes.NewReader(b))
+		if gerr != nil {
+			http.Error(w, "corrupted asset", http.StatusInternalServerError)
+			return
+		}
+		defer gr.Close()
+		plain, gerr := io.ReadAll(gr)
+		if gerr != nil {
+			http.Error(w, "decompress asset failed", http.StatusInternalServerError)
+			return
+		}
+		b = plain
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(b)
+	}
 }
 
 // isPublicAsset 供 guard 放行：仅 GET/HEAD 的 /assets/ 静态资源。
