@@ -243,6 +243,24 @@ func (m *desktopLatestMailbox) put(pkt []byte) (dropped bool) {
 	return dropped
 }
 
+// putIfEmpty 仅在画面槽为空且邮箱未关闭时写入（用于静止保活心跳）。
+// 若画面槽仍压着尚未发出的实体画面帧（H.264/H.265 或 JPEG），绝不能被心跳覆盖，
+// 否则会破坏视频参考链或丢失未标记 needFullFrame 的 JPEG 帧；此时发送协程正忙着发实帧，本就起保活作用。
+func (m *desktopLatestMailbox) putIfEmpty(pkt []byte) bool {
+	m.mu.Lock()
+	if m.closed || m.pending != nil {
+		m.mu.Unlock()
+		return false
+	}
+	m.pending = pkt
+	m.mu.Unlock()
+	select {
+	case m.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
 // putCursor 把一帧光标（RATC）放进光标槽，新覆盖旧。光标帧不参与画面槽的丢帧语义：
 // 它只是"指针现在在哪"，被更新的采样覆盖无害；也不占画面槽，因此绝不会顶掉待发的画面帧。
 // 返回 false 表示邮箱已关闭（流已结束），调用方不必更新"上次已发"记录。
@@ -424,7 +442,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	}()
 
 	fc := newFrameCache()
-	defer fc.release()
+	defer fc.close()
 	fk := frameKey{a.Display, a.MaxWidth, a.Quality}
 	frameInterval := time.Second / time.Duration(a.MaxFPS)
 
@@ -647,8 +665,9 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					ProcMS:   clampU16(int(time.Since(began).Milliseconds())),
 					Reserved: desktopReserved(venc),
 				}, nil)
-				mb.put(hb)
-				lastSendAt = time.Now()
+				if mb.putIfEmpty(hb) {
+					lastSendAt = time.Now()
+				}
 			}
 			// 画面静止时也要发光标：纯移动鼠标不产生画面帧，不在这里补发指针就跟不上；
 			// 若本次发出了新光标则清零 idleRounds，避免静止桌面快速移动鼠标时 5 帧后跌到 20Hz。

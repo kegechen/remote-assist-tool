@@ -96,6 +96,12 @@ func (c *frameCache) release() {
 	c.mu.Unlock()
 }
 
+// close 释放缓存并从全局 frameCaches 注销，供短生命周期桌面流退出时调用，防止指针永久泄漏。
+func (c *frameCache) close() {
+	c.release()
+	frameCaches.Delete(c)
+}
+
 // releaseAllFrameCaches 清空所有活跃缓存的整帧引用，让空闲时被控端内存回落。
 func releaseAllFrameCaches() {
 	frameCaches.Range(func(k, _ any) bool {

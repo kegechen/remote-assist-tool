@@ -83,3 +83,39 @@ func TestMailboxCursorDoesNotStarveFrames(t *testing.T) {
 		t.Fatalf("第 3 次应轮回光标帧，实际 %q", pkt)
 	}
 }
+
+// TestMailboxPutIfEmpty 锁定静止心跳绝不覆盖未发出的实体画面帧（保护 H.264/H.265 参考链与 JPEG 增量链）。
+func TestMailboxPutIfEmpty(t *testing.T) {
+	mb := newDesktopLatestMailbox()
+	defer mb.close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	// 槽空时写入成功
+	if !mb.putIfEmpty([]byte("hb-1")) {
+		t.Fatal("空槽 putIfEmpty 应返回 true")
+	}
+	// 槽非空时拒绝覆盖
+	if mb.putIfEmpty([]byte("hb-2")) {
+		t.Fatal("非空槽 putIfEmpty 应返回 false")
+	}
+	pkt, ok := mb.take(ctx)
+	if !ok || string(pkt) != "hb-1" {
+		t.Fatalf("应取到原包 hb-1，实际 %q", pkt)
+	}
+	// 放入实体帧后，心跳不得覆盖实体帧
+	if !mb.putBlocking(ctx, []byte("video-pframe")) {
+		t.Fatal("putBlocking 应成功")
+	}
+	if mb.putIfEmpty([]byte("hb-3")) {
+		t.Fatal("存在在途视频帧时 putIfEmpty 不得覆盖")
+	}
+	pkt, ok = mb.take(ctx)
+	if !ok || string(pkt) != "video-pframe" {
+		t.Fatalf("实体视频帧被心跳覆盖，实际 %q", pkt)
+	}
+	mb.close()
+	if mb.putIfEmpty([]byte("hb-4")) {
+		t.Fatal("关闭后 putIfEmpty 应返回 false")
+	}
+}
