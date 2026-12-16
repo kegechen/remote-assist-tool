@@ -27,7 +27,8 @@ import (
 
 type ffmpegVideoEncoder struct {
 	mu         sync.Mutex
-	family     string // "h265" | "h264"
+	procMu     sync.Mutex // 独立短锁：允许 Interrupt/Close 在 Encode 阻塞写管道时立即打断子进程，避免死锁
+	family     string     // "h265" | "h264"
 	name       string
 	w, h       int
 	bitrateBps int
@@ -36,13 +37,15 @@ type ffmpegVideoEncoder struct {
 	stdin      io.WriteCloser
 	frameCh    chan []byte
 	errCh      chan error
+	closeCh    chan struct{}
 	psMu       sync.Mutex
 	cachedVPS  []byte
 	cachedSPS  []byte
 	cachedPPS  []byte
-	primed     bool
-	pipeDepth  int // 首帧预热后测得的管线缓冲帧数，用于静止时冲刷尾帧
-	closed     bool
+	primed      bool
+	pipeDepth   int // 首帧预热后测得的管线缓冲帧数，用于静止时冲刷尾帧
+	closed      bool
+	interrupted bool // 外部调用 Interrupt/Close 置位，防止并发 Reconfigure 复活已取消的编码器
 }
 
 var (
@@ -426,22 +429,34 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 		_ = stdin.Close()
 		return err
 	}
+	frameCh := make(chan []byte, 16)
+	errCh := make(chan error, 1)
+	closeCh := make(chan struct{})
+	e.procMu.Lock()
 	e.cmd = cmd
 	e.stdin = stdin
-	e.frameCh = make(chan []byte, 4)
-	e.errCh = make(chan error, 1)
-	go e.readMP4Boxes(stdout)
+	e.frameCh = frameCh
+	e.errCh = errCh
+	e.closeCh = closeCh
+	e.procMu.Unlock()
+	go e.readMP4Boxes(stdout, frameCh, errCh, closeCh)
 	return nil
 }
 
 // readMP4Boxes 按 ISO-BMFF 4 字节大端长度精确逐 box 读取，将 moov 中的参数集与每个 mdat 帧转为 Annex-B。
-func (e *ffmpegVideoEncoder) readMP4Boxes(r io.Reader) {
+func (e *ffmpegVideoEncoder) readMP4Boxes(r io.Reader, frameCh chan []byte, errCh chan error, closeCh <-chan struct{}) {
 	br := bufio.NewReaderSize(r, 128*1024)
 	var hdr [8]byte
+	fail := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+		close(frameCh)
+	}
 	for {
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
-			e.errCh <- err
-			close(e.frameCh)
+			fail(err)
 			return
 		}
 		size := uint64(binary.BigEndian.Uint32(hdr[0:4]))
@@ -450,22 +465,19 @@ func (e *ffmpegVideoEncoder) readMP4Boxes(r io.Reader) {
 		if size == 1 {
 			var ext [8]byte
 			if _, err := io.ReadFull(br, ext[:]); err != nil {
-				e.errCh <- err
-				close(e.frameCh)
+				fail(err)
 				return
 			}
 			size = binary.BigEndian.Uint64(ext[:])
 			headerLen = 16
 		}
 		if size < headerLen || size > 64<<20 {
-			e.errCh <- fmt.Errorf("invalid mp4 box %q size=%d", boxType, size)
-			close(e.frameCh)
+			fail(fmt.Errorf("invalid mp4 box %q size=%d", boxType, size))
 			return
 		}
 		body := make([]byte, size-headerLen)
 		if _, err := io.ReadFull(br, body); err != nil {
-			e.errCh <- err
-			close(e.frameCh)
+			fail(err)
 			return
 		}
 		switch boxType {
@@ -476,21 +488,15 @@ func (e *ffmpegVideoEncoder) readMP4Boxes(r io.Reader) {
 			if len(annexB) == 0 {
 				// 两种格式都解析不出 NAL：绝不能静默丢帧继续，否则会出现「编码器看似正常、
 				// 实际每帧都被吞掉」的黑屏。令 Encode 收到错误，交给熔断器切下一个候选/回落 JPEG。
-				e.errCh <- fmt.Errorf("unrecognized mdat format (%d bytes)", len(body))
-				close(e.frameCh)
+				fail(fmt.Errorf("unrecognized mdat format (%d bytes)", len(body)))
 				return
 			}
+			// H.264/H.265 帧存在严格参考链，绝不丢弃已编码的旧帧（特别是首帧预热期的 IDR）；
+			// 通道满时等待消费或关闭信号退出，避免破坏参考链也避免关闭时泄漏读协程。
 			select {
-			case e.frameCh <- annexB:
-			default:
-				select {
-				case <-e.frameCh:
-				default:
-				}
-				select {
-				case e.frameCh <- annexB:
-				default:
-				}
+			case frameCh <- annexB:
+			case <-closeCh:
+				return
 			}
 		}
 	}
@@ -758,15 +764,15 @@ func (e *ffmpegVideoEncoder) PipelineDepth() int {
 	return 2
 }
 
-func (e *ffmpegVideoEncoder) writeRGBA(rgba *image.RGBA) error {
-	if rgba.Stride == e.w*4 {
-		_, err := e.stdin.Write(rgba.Pix[:e.w*e.h*4])
+func writeRGBATo(w io.Writer, rgba *image.RGBA, width, height int) error {
+	if rgba.Stride == width*4 {
+		_, err := w.Write(rgba.Pix[:width*height*4])
 		return err
 	}
-	rowBytes := e.w * 4
-	for y := 0; y < e.h; y++ {
+	rowBytes := width * 4
+	for y := 0; y < height; y++ {
 		off := y * rgba.Stride
-		if _, err := e.stdin.Write(rgba.Pix[off : off+rowBytes]); err != nil {
+		if _, err := w.Write(rgba.Pix[off : off+rowBytes]); err != nil {
 			return err
 		}
 	}
@@ -776,14 +782,21 @@ func (e *ffmpegVideoEncoder) writeRGBA(rgba *image.RGBA) error {
 func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || e.stdin == nil {
+	e.procMu.Lock()
+	stdin := e.stdin
+	frameCh := e.frameCh
+	errCh := e.errCh
+	closeCh := e.closeCh
+	closed := e.closed
+	e.procMu.Unlock()
+	if closed || stdin == nil {
 		return nil, false, errors.New("encoder closed")
 	}
 	b := rgba.Bounds()
 	if b.Dx() != e.w || b.Dy() != e.h {
 		return nil, false, fmt.Errorf("frame size %dx%d != encoder %dx%d", b.Dx(), b.Dy(), e.w, e.h)
 	}
-	if err := e.writeRGBA(rgba); err != nil {
+	if err := writeRGBATo(stdin, rgba, e.w, e.h); err != nil {
 		return nil, false, err
 	}
 	// FFmpeg rawvideo(1) + fMP4 muxer(1) 管线至少有 2 帧启动缓冲，部分硬件编码器
@@ -794,7 +807,7 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 		e.primed = true
 		firstFrame = true
 		for i := 0; i < 2; i++ {
-			if err := e.writeRGBA(rgba); err != nil {
+			if err := writeRGBATo(stdin, rgba, e.w, e.h); err != nil {
 				return nil, false, err
 			}
 		}
@@ -821,20 +834,22 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 	primeWait:
 		for {
 			select {
-			case frame, ok = <-e.frameCh:
+			case frame, ok = <-frameCh:
 				if !ok {
 					return nil, false, io.EOF
 				}
 				e.pipeDepth = 2 + extraFed
 				break primeWait
-			case err := <-e.errCh:
+			case err := <-errCh:
 				return nil, false, err
+			case <-closeCh:
+				return nil, false, errors.New("encoder closed")
 			case <-deadline.C:
 				return nil, false, fmt.Errorf("%s encode timeout", e.family)
 			case <-step.C:
 				if extraFed < maxExtraPrime {
 					extraFed++
-					if err := e.writeRGBA(rgba); err != nil {
+					if err := writeRGBATo(stdin, rgba, e.w, e.h); err != nil {
 						return nil, false, err
 					}
 					step.Reset(250 * time.Millisecond)
@@ -845,12 +860,14 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		select {
-		case frame, ok = <-e.frameCh:
+		case frame, ok = <-frameCh:
 			if !ok {
 				return nil, false, io.EOF
 			}
-		case err := <-e.errCh:
+		case err := <-errCh:
 			return nil, false, err
+		case <-closeCh:
+			return nil, false, errors.New("encoder closed")
 		case <-timer.C:
 			return nil, false, fmt.Errorf("%s encode timeout", e.family)
 		}
@@ -895,9 +912,15 @@ func (e *ffmpegVideoEncoder) Reconfigure(w, h, bitrateBps, fps int) error {
 		return fmt.Errorf("invalid video dimensions %dx%d", w, h)
 	}
 	e.closeLocked()
+	e.procMu.Lock()
+	if e.interrupted {
+		e.procMu.Unlock()
+		return errors.New("encoder closed")
+	}
+	e.closed = false
+	e.procMu.Unlock()
 	e.w, e.h, e.bitrateBps, e.fps = w, h, clampBitrate(bitrateBps), fps
 	e.primed = false
-	e.closed = false
 	bin, _ := probeFFmpegEncoders()
 	if bin == "" {
 		return errNoVideoEncoder
@@ -905,21 +928,57 @@ func (e *ffmpegVideoEncoder) Reconfigure(w, h, bitrateBps, fps int) error {
 	return e.start(bin)
 }
 
+// Interrupt 可与正在阻塞于写管道或等待输出的 Encode 并发调用：
+// 仅拿短锁 procMu 立即标记永久中断、关闭 closeCh，并先 Kill 子进程再关 stdin（Windows 匿名管道下更快打断阻塞写）。
+func (e *ffmpegVideoEncoder) Interrupt() {
+	e.procMu.Lock()
+	e.interrupted = true
+	e.closed = true
+	if e.closeCh != nil {
+		close(e.closeCh)
+		e.closeCh = nil
+	}
+	stdin := e.stdin
+	e.stdin = nil
+	var proc *os.Process
+	if e.cmd != nil {
+		proc = e.cmd.Process
+	}
+	e.procMu.Unlock()
+	if proc != nil {
+		_ = proc.Kill()
+	}
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+}
+
 func (e *ffmpegVideoEncoder) Close() {
+	e.Interrupt()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.closeLocked()
 }
 
 func (e *ffmpegVideoEncoder) closeLocked() {
+	e.procMu.Lock()
 	e.closed = true
-	if e.stdin != nil {
-		_ = e.stdin.Close()
-		e.stdin = nil
+	if e.closeCh != nil {
+		close(e.closeCh)
+		e.closeCh = nil
 	}
-	if e.cmd != nil && e.cmd.Process != nil {
-		_ = e.cmd.Process.Kill()
-		_ = e.cmd.Wait()
-		e.cmd = nil
+	stdin := e.stdin
+	e.stdin = nil
+	cmd := e.cmd
+	e.cmd = nil
+	e.procMu.Unlock()
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
 	}
 }

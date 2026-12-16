@@ -477,18 +477,56 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	}
 	ladder := newVideoLadder(a.MaxWidth)
 	cb := newEncoderCircuitBreaker(3, 20, 120*time.Millisecond)
+	type videoEncoderInterrupter interface {
+		Interrupt()
+	}
 	var (
+		vencMu        sync.Mutex
 		venc          VideoEncoder
+		streamStopped bool
 		vencCodec     uint8
 		vencW, vencH  int
 		vencFam       string
 		videoDisabled = len(videoPrefs) == 0
 	)
-	defer func() {
-		if venc != nil {
-			venc.Close()
+	setActiveVenc := func(e VideoEncoder) bool {
+		vencMu.Lock()
+		if streamStopped {
+			vencMu.Unlock()
+			if e != nil {
+				e.Close()
+			}
+			return false
+		}
+		venc = e
+		vencMu.Unlock()
+		return true
+	}
+	closeActiveVenc := func() {
+		vencMu.Lock()
+		e := venc
+		venc = nil
+		vencMu.Unlock()
+		if e != nil {
+			e.Close()
+		}
+	}
+	runDone := make(chan struct{})
+	defer close(runDone)
+	go func() {
+		select {
+		case <-streamCtx.Done():
+			vencMu.Lock()
+			streamStopped = true
+			e := venc
+			vencMu.Unlock()
+			if intr, ok := e.(videoEncoderInterrupter); ok {
+				intr.Interrupt()
+			}
+		case <-runDone:
 		}
 	}()
+	defer closeActiveVenc()
 
 	type pipelineDepthReporter interface {
 		PipelineDepth() int
@@ -728,7 +766,10 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 						// HEVC 用 0.65 系数压码率；H.264 保持原阶梯
 						e, err := makeEncoder(pref, ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, pref), a.MaxFPS)
 						if err == nil {
-							venc, vencW, vencH, vencFam = e, ew, eh, pref
+							if !setActiveVenc(e) {
+								break
+							}
+							vencW, vencH, vencFam = ew, eh, pref
 							if pref == "h265" {
 								vencCodec = DesktopCodecH265
 							} else {
@@ -737,17 +778,22 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 							break
 						}
 					}
+					if streamCtx.Err() != nil {
+						break
+					}
 					if venc == nil {
 						videoDisabled = true
 					}
 				} else if vencW != ew || vencH != eh {
 					if err := venc.Reconfigure(ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, vencFam), a.MaxFPS); err != nil {
-						venc.Close()
-						venc = nil
+						closeActiveVenc()
 						videoDisabled = true
 					} else {
 						vencW, vencH = ew, eh
 					}
+				}
+				if streamCtx.Err() != nil {
+					break
 				}
 				if venc != nil && !videoDisabled {
 					encT0 := time.Now()
@@ -756,8 +802,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 						cb.recordFailure()
 						// 本帧编码失败立即关闭；若还有备选视频编码（如 H.265 失败改试 H.264），
 						// 下帧切到下一个候选，全部耗尽才彻底回落 JPEG。
-						venc.Close()
-						venc = nil
+						closeActiveVenc()
 						var rest []string
 						for _, p := range videoPrefs {
 							if p != vencFam {
@@ -772,8 +817,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					} else {
 						cb.recordSuccess(time.Since(encT0))
 						if cb.tripped() {
-							venc.Close()
-							venc = nil
+							closeActiveVenc()
 							videoDisabled = true
 							needFullFrame = true
 						} else {
