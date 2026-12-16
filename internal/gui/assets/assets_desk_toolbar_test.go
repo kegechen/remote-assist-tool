@@ -46,6 +46,7 @@ func TestWebAssetsDeskToolbar(t *testing.T) {
 globalThis.__desk = typeof desk !== 'undefined' ? desk : null;
 globalThis.__deskState = typeof deskState !== 'undefined' ? deskState : null;
 globalThis.__deskHEVC = typeof deskHEVCCodecStrings !== 'undefined' ? deskHEVCCodecStrings : null;
+globalThis.__deskH264 = typeof deskH264CodecStrings !== 'undefined' ? deskH264CodecStrings : null;
 globalThis.__setPeer = function (h) { peerHost = h; connected = true; };
 `)
 
@@ -96,6 +97,13 @@ need(globalThis.__deskHEVC(1920)[0] === 'hev1.1.6.L120.B0', '1080p 应使用 L12
 need(globalThis.__deskHEVC(2560)[0] === 'hev1.1.6.L150.B0', '2K 应使用 L150，实际 ' + globalThis.__deskHEVC(2560)[0]);
 need(globalThis.__deskHEVC(3840)[0] === 'hev1.1.6.L153.B0', '4K 应使用 L153，实际 ' + globalThis.__deskHEVC(3840)[0]);
 need(globalThis.__deskHEVC(3840)[1].indexOf('hvc1.1.6.L153') === 0, '应同时提供 hvc1 变体');
+
+// 0b) H.264 codec level 同样随分辨率分档，避免 1080p/4K 硬编码 720p Baseline 42E01F
+need(globalThis.__deskH264(1280)[0] === 'avc1.4D401F', '720p H.264 应优先 Main 3.1，实际 ' + globalThis.__deskH264(1280)[0]);
+need(globalThis.__deskH264(1920)[0] === 'avc1.4D402A', '1080p H.264 应优先 Main 4.2，实际 ' + globalThis.__deskH264(1920)[0]);
+need(globalThis.__deskH264(2560)[0] === 'avc1.4D4032', '2K H.264 应优先 Main 5.0，实际 ' + globalThis.__deskH264(2560)[0]);
+need(globalThis.__deskH264(3840)[0] === 'avc1.4D4033', '4K H.264 应优先 Main 5.1，实际 ' + globalThis.__deskH264(3840)[0]);
+need(globalThis.__deskH264(3840).includes('avc1.42E01F'), '高分辨率列表末尾应保留 avc1.42E01F 兜底');
 
 // 1) 默认收起
 need(q('#deskMoreTxt').textContent === '更多', '第二排应默认收起（按钮文案=更多），实际 ' + q('#deskMoreTxt').textContent);

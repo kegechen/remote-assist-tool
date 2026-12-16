@@ -786,7 +786,7 @@ function resetRemoteState(){
   desk.cursor=null;desk.curSeq=-1;desk.cursorSw=0;desk.cursorSh=0;desk.cursorShape=null;desk.cursorOffReady=false;
   // 连接状态面板的会话指标一并清零：换远端/断开后不能继续显示上一台的统计
   desk.sessStart=0;desk.lastSeq=0;desk.seqGap=0;desk.seqGot=0;desk.procMs=0;desk.bps=0;desk.fps='';desk.res='';
-  desk.encId=0;desk.capId=0;desk.mode='';desk.dec={h265:'',h264:''};desk.rtt=0;desk.h265Codec='';
+  desk.encId=0;desk.capId=0;desk.mode='';desk.dec={h265:'',h264:''};desk.rtt=0;desk.h265Codec='';desk.h264Codec='';
   const clk=$('#deskClock');if(clk)clk.textContent='00:00:00';
   const sig=$('#deskSig');if(sig)sig.dataset.s='idle';
   const inf=$('#deskInfo');if(inf)inf.hidden=true;
@@ -2075,7 +2075,7 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // 画面：循环调用 screen_capture（请求-应答，串行，不堆积）；操控：鼠标/键盘事件排队，
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
 const desk={running:false,loopId:0,queue:[],sending:false,pressed:new Set(),frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
-  sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:'',
+  sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:'',h264Codec:'',
   cursor:null,curSeq:-1,cursorSw:0,cursorSh:0,cursorOff:null,cursorShape:null,cursorOffReady:false};
 function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false);if(typeof deskKeysRender==='function')deskKeysRender()}
 $('#btnDesk').onclick=()=>openDesk();
@@ -2529,8 +2529,55 @@ function deskHEVCCodecStrings(width){
   const lv=w<=1280?'L93':(w<=1920?'L120':(w<=2560?'L150':'L153'));
   return ['hev1.1.6.'+lv+'.B0','hvc1.1.6.'+lv+'.B0'];
 }
+// H.264 同样按目标分辨率匹配 Profile/Level：固定 avc1.42E01F（Baseline 3.1，仅 720p）
+// 在 1080p/2K/4K 下易被部分浏览器硬件解码器拒绝或回落软解。
+function deskH264CodecStrings(width){
+  const w=Number(width)||1920;
+  const lv=w<=1280?'1F':(w<=1920?'2A':(w<=2560?'32':'33'));
+  const list=['avc1.4D40'+lv,'avc1.6400'+lv,'avc1.42E0'+lv];
+  if(lv!=='1F')list.push('avc1.42E01F');
+  return list;
+}
+// deskCreateByteBuf：流式分帧的滑动复用缓冲，消除每 chunk 全量重分配的 O(N^2) 拷贝与旧 ArrayBuffer 滞留。
+// consume() 只推进 head 指针，绝不就地 copyWithin，确保当轮取出的帧切片在解码/构造 Blob 期间不被覆写。
+function deskCreateByteBuf(){
+  let buf=new Uint8Array(65536),head=0,tail=0;
+  return{
+    len(){return tail-head},
+    peekU32(){return((buf[head]<<24)|(buf[head+1]<<16)|(buf[head+2]<<8)|buf[head+3])>>>0},
+    slice(off,n){return buf.subarray(head+off,head+off+n)},
+    push(chunk){
+      const n=chunk.byteLength;
+      if(!n)return;
+      if(buf.length-tail<n){
+        const used=tail-head;
+        if(head>0&&buf.length-used>=n){
+          buf.copyWithin(0,head,tail);
+          head=0;tail=used;
+        }else{
+          let cap=buf.length;
+          while(cap<used+n)cap*=2;
+          const next=new Uint8Array(cap);
+          if(used)next.set(buf.subarray(head,tail),0);
+          buf=next;head=0;tail=used;
+        }
+      }
+      buf.set(chunk,tail);
+      tail+=n;
+    },
+    consume(n){
+      head+=n;
+      if(head>=tail){
+        head=0;tail=0;
+        if(buf.length>524288)buf=new Uint8Array(65536);
+      }
+    }
+  };
+}
+const DESK_DEC_MAX_QUEUE=12;
 async function deskDetectVideoCodecs(badSet,width){
   const list=[];
+  desk.h265Codec='';desk.h264Codec='';
   // 返回 hw/sw/''：优先按硬解探测，浏览器不支持硬解时退回软解探测，用于状态面板展示
   const probe=async c=>{
     try{const s=await VideoDecoder.isConfigSupported({codec:c,hardwareAcceleration:'prefer-hardware',optimizeForLatency:true});if(s&&s.supported)return 'hw'}catch{}
@@ -2544,16 +2591,18 @@ async function deskDetectVideoCodecs(badSet,width){
       }
     }
     if(!badSet.has('h264')){
-      const lv=await probe('avc1.42E01F');if(lv){list.push('h264');desk.dec.h264=lv}
+      for(const c of deskH264CodecStrings(width)){
+        const lv=await probe(c);if(lv){list.push('h264');desk.dec.h264=lv;desk.h264Codec=c;break}
+      }
     }
   }
   list.push('jpeg');
   return list;
 }
 async function deskRunBinaryStream(my,cv,ctx,ac){
-  let restart=false,curCtl=null,vdec=null,vdecConfigured=false,vdecCodec=0,tsUs=0;
+  let restart=false,curCtl=null,vdec=null,vdecConfigured=false,vdecCodec=0,vdecDropUntilKey=false,tsUs=0;
   const badCodecs=new Set();
-  const closeVdec=()=>{if(vdec){try{vdec.close()}catch{}vdec=null;vdecConfigured=false;vdecCodec=0}};
+  const closeVdec=()=>{if(vdec){try{vdec.close()}catch{}vdec=null;vdecConfigured=false;vdecCodec=0;vdecDropUntilKey=false}};
   const onChange=()=>{restart=true;if(curCtl)curCtl.abort()};
   // 解码自愈：单个解码器出错不再立刻重开整条流（旧行为：黑屏数秒 + 该 codec 本会话永久禁用）。
   // 改为关掉解码器、等下一个关键帧重建，cfg 之前丢掉所有 delta（下面 vdecConfigured 分支本来就
@@ -2654,21 +2703,19 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
         return{fallback:false,error:deskErrText(em)};
       }
       const reader=resp.body.getReader();
-      let buf=new Uint8Array(0),curMode='JPEG';
+      const bbuf=deskCreateByteBuf();
+      let curMode='JPEG';
       try{
         while(my===desk.loopId&&connected&&activeTab==='desk'&&!ac.signal.aborted){
           const {value,done}=await reader.read();
           if(done)break;
-          if(value&&value.byteLength){
-            const merged=new Uint8Array(buf.byteLength+value.byteLength);
-            merged.set(buf,0);merged.set(value,buf.byteLength);buf=merged;
-          }
-          while(buf.byteLength>=4){
-            const frameLen=((buf[0]<<24)|(buf[1]<<16)|(buf[2]<<8)|buf[3])>>>0;
+          if(value&&value.byteLength)bbuf.push(value);
+          while(bbuf.len()>=4){
+            const frameLen=bbuf.peekU32();
             if(frameLen===0||frameLen>DESK_MAX_B64+DESK_BIN_HDR){return{fallback:false,error:'二进制流帧长度非法'}}
-            if(buf.byteLength<4+frameLen)break;
-            const frameBytes=buf.subarray(4,4+frameLen);
-            buf=buf.subarray(4+frameLen);
+            if(bbuf.len()<4+frameLen)break;
+            const frameBytes=bbuf.slice(4,frameLen);
+            bbuf.consume(4+frameLen);
             // 光标帧（RATC）与画面帧（RATF）共用外框但魔数不同：先分流，别让光标帧掉进
             // deskParseBinaryFrame 被当成坏画面帧而终止整条流。
             if(deskIsCursorFrame(frameBytes)){deskTakeCursor(frameBytes);continue}
@@ -2738,19 +2785,29 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                     });
                     vdec=self;
                     const hwDec=(isH265?desk.dec.h265:desk.dec.h264)==='hw';
-                    vdec.configure({codec:isH265?(desk.h265Codec||'hev1.1.6.L93.B0'):'avc1.42E01F',optimizeForLatency:true,hardwareAcceleration:hwDec?'prefer-hardware':'no-preference'});
-                    vdecConfigured=true;vdecCodec=f.codec;
+                    vdec.configure({codec:isH265?(desk.h265Codec||'hev1.1.6.L93.B0'):(desk.h264Codec||'avc1.42E01F'),optimizeForLatency:true,hardwareAcceleration:hwDec?'prefer-hardware':'no-preference'});
+                    vdecConfigured=true;vdecCodec=f.codec;vdecDropUntilKey=false;
                     // 每次新建解码器（含首次创建）在首个关键帧喂入后均启动看门狗：
                     // 若驱动声明支持但硬解静默不出画、也不报 error，4s 后可自动重建并降级。
                     decNeedWatch=true;
                   }catch{desDecFail(cName);break}
                 }
                 if(vdec&&vdec.state==='configured'){
-                  tsUs+=33333;
-                  try{vdec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:tsUs,data:f.payload}))}
-                  catch{desDecFail(cName);break}
-                  // 退避后的重建：关键帧已喂进去，正常必出一帧 output；到时没出画才算没恢复。
-                  if(isKey&&decNeedWatch){decNeedWatch=false;armDecWatch(cName)}
+                  // 解码队列积压背压：软解/弱机来不及消化时跳过非关键帧并等下一个关键帧恢复，
+                  // 既避免累积数秒延迟或 OOM，又保证不把断裂的 P 帧参考链喂给解码器报错。
+                  let skipDecode=false;
+                  if(isKey){vdecDropUntilKey=false}
+                  else if(vdecDropUntilKey||(typeof vdec.decodeQueueSize==='number'&&vdec.decodeQueueSize>=DESK_DEC_MAX_QUEUE)){
+                    vdecDropUntilKey=true;
+                    skipDecode=true;
+                  }
+                  if(!skipDecode){
+                    tsUs+=33333;
+                    try{vdec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:tsUs,data:f.payload}))}
+                    catch{desDecFail(cName);break}
+                    // 退避后的重建：关键帧已喂进去，正常必出一帧 output；到时没出画才算没恢复。
+                    if(isKey&&decNeedWatch){decNeedWatch=false;armDecWatch(cName)}
+                  }
                 }
               }else if(f.codec===DESK_CODEC_JPEG){
                 // 同条流内后端从 H.265/H.264 降级到 JPEG：立刻关闭旧解码器并取消看门狗，
