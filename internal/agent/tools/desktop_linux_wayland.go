@@ -3,9 +3,11 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -42,6 +44,10 @@ type waylandBackend struct {
 	outputs      []*wlOutputInfo
 	dmaSlots     map[int]*wlDMABufSlot
 	lastFrames   map[int]*image.RGBA
+	shmFile      *os.File
+	shmMem       []byte
+	shmSize      int
+	shmPoolID    uint32
 	rxBuf        []byte
 	uinput       linuxUinput
 }
@@ -85,11 +91,70 @@ func (w *waylandBackend) allocID() uint32 {
 	return w.nextID
 }
 
+func (w *waylandBackend) releaseShmPoolLocked(sendDestroy bool) {
+	if sendDestroy && w.shmPoolID != 0 && w.conn != nil {
+		_ = w.send(wlEncodeMsg(w.shmPoolID, 1, nil)) // wl_shm_pool.destroy
+	}
+	w.shmPoolID = 0
+	if w.shmMem != nil {
+		_ = syscall.Munmap(w.shmMem)
+		w.shmMem = nil
+	}
+	if w.shmFile != nil {
+		_ = w.shmFile.Close()
+		w.shmFile = nil
+	}
+	w.shmSize = 0
+}
+
+func (w *waylandBackend) ensureShmPoolLocked(bufSize int) error {
+	if bufSize <= 0 || bufSize > math.MaxInt32 {
+		return fmt.Errorf("invalid wayland shm buffer size: %d", bufSize)
+	}
+	if w.shmPoolID != 0 && w.shmMem != nil && w.shmSize >= bufSize {
+		return nil
+	}
+	// 需要首次创建或扩容：先显式销毁旧 wl_shm_pool 再释放本地 mmap/fd，防合成器泄漏。
+	w.releaseShmPoolLocked(true)
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(waylandSocketPath()), ".rat-wl-shm-*")
+	if err != nil {
+		return err
+	}
+	_ = os.Remove(tmpFile.Name())
+	if err := tmpFile.Truncate(int64(bufSize)); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	mem, err := syscall.Mmap(int(tmpFile.Fd()), 0, bufSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	poolID := w.allocID()
+	// wl_shm.create_pool(op=0: id, fd via SCM_RIGHTS, size)
+	var pp []byte
+	pp = wlAppendUint32(pp, poolID)
+	pp = wlAppendInt32(pp, int32(bufSize))
+	if err := w.send(wlEncodeMsg(w.shmID, 0, pp), int(tmpFile.Fd())); err != nil {
+		_ = syscall.Munmap(mem)
+		_ = tmpFile.Close()
+		w.drop()
+		return err
+	}
+	w.shmFile = tmpFile
+	w.shmMem = mem
+	w.shmSize = bufSize
+	w.shmPoolID = poolID
+	return nil
+}
+
 func (w *waylandBackend) drop() {
 	for _, slot := range w.dmaSlots {
 		slot.close(nil)
 	}
 	w.dmaSlots = map[int]*wlDMABufSlot{}
+	w.releaseShmPoolLocked(false)
 	if w.conn != nil {
 		w.conn.Close()
 		w.conn = nil
@@ -490,33 +555,17 @@ func (w *waylandBackend) captureHint(display int) (*image.RGBA, image.Rectangle,
 		return nil, image.Rectangle{}, nil, image.Rectangle{}, errors.New("wayland screencopy no usable shm buffer")
 	}
 
-	// 在 XDG_RUNTIME_DIR 创建匿名 SHM 临时文件并 mmap
-	bufSize := int(stride) * int(fh)
-	tmpFile, err := os.CreateTemp(filepath.Dir(waylandSocketPath()), ".rat-wl-shm-*")
-	if err != nil {
+	// 复用匿名 SHM 池与 mmap，仅每帧创建/销毁轻量 wl_buffer，省去 30fps 下频繁建删临时文件与缺页开销。
+	bufSize64 := int64(stride) * int64(fh)
+	if bufSize64 <= 0 || bufSize64 > math.MaxInt32 {
 		_ = w.send(wlEncodeMsg(frameID, 1, nil))
-		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
+		return nil, image.Rectangle{}, nil, image.Rectangle{}, fmt.Errorf("invalid wayland shm buffer size: %d", bufSize64)
 	}
-	_ = os.Remove(tmpFile.Name())
-	defer tmpFile.Close()
-	if err := tmpFile.Truncate(int64(bufSize)); err != nil {
-		_ = w.send(wlEncodeMsg(frameID, 1, nil))
-		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
-	}
-	mem, err := syscall.Mmap(int(tmpFile.Fd()), 0, bufSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
-	if err != nil {
-		_ = w.send(wlEncodeMsg(frameID, 1, nil))
-		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
-	}
-	defer syscall.Munmap(mem)
-
-	poolID := w.allocID()
-	// wl_shm.create_pool(op=0: id, fd via SCM_RIGHTS, size)
-	var pp []byte
-	pp = wlAppendUint32(pp, poolID)
-	pp = wlAppendInt32(pp, int32(bufSize))
-	if err := w.send(wlEncodeMsg(w.shmID, 0, pp), int(tmpFile.Fd())); err != nil {
-		w.drop()
+	bufSize := int(bufSize64)
+	if err := w.ensureShmPoolLocked(bufSize); err != nil {
+		if w.conn != nil {
+			_ = w.send(wlEncodeMsg(frameID, 1, nil))
+		}
 		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
 	}
 
@@ -529,7 +578,7 @@ func (w *waylandBackend) captureHint(display int) (*image.RGBA, image.Rectangle,
 	bp = wlAppendInt32(bp, int32(fh))
 	bp = wlAppendInt32(bp, int32(stride))
 	bp = wlAppendUint32(bp, fmtID)
-	if err := w.send(wlEncodeMsg(poolID, 0, bp)); err != nil {
+	if err := w.send(wlEncodeMsg(w.shmPoolID, 0, bp)); err != nil {
 		w.drop()
 		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
 	}
@@ -574,9 +623,8 @@ func (w *waylandBackend) captureHint(display int) (*image.RGBA, image.Rectangle,
 		}
 	}
 
-	// 销毁本帧 Wayland 对象（buffer/pool/frame）
+	// 销毁本帧 Wayland 对象（buffer/frame；wl_shm_pool 保持复用至扩容或 drop）
 	_ = w.send(wlEncodeMsg(bufID, 0, nil))   // wl_buffer.destroy
-	_ = w.send(wlEncodeMsg(poolID, 1, nil))  // wl_shm_pool.destroy
 	_ = w.send(wlEncodeMsg(frameID, 1, nil)) // zwlr_screencopy_frame_v1.destroy
 
 	if failed || !ready {
@@ -584,7 +632,7 @@ func (w *waylandBackend) captureHint(display int) (*image.RGBA, image.Rectangle,
 	}
 
 	img := image.NewRGBA(image.Rect(0, 0, int(fw), int(fh)))
-	if err := wlShmConvertToRGBA(img, mem, int(stride), fmtID, flags&1 != 0); err != nil {
+	if err := wlShmConvertToRGBA(img, w.shmMem[:bufSize], int(stride), fmtID, flags&1 != 0); err != nil {
 		return nil, image.Rectangle{}, nil, image.Rectangle{}, err
 	}
 	w.lastFrames[display] = img
@@ -674,7 +722,11 @@ func (w *waylandBackend) pasteViaWlCopyLocked(s string) error {
 	if err != nil {
 		return errors.New("Wayland 合成器不支持 zwp_virtual_keyboard_v1 且未找到 wl-copy，无法注入非 ASCII 文本")
 	}
-	cmd := exec.Command(bin)
+	// 注意：不接管 Stdout/Stderr 管道，因为 wl-copy 会 fork 后台进程持续提供剪贴板内容，
+	// 接管管道会导致 cmd.Run() 一直阻塞到超时。
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin)
 	cmd.Stdin = strings.NewReader(s)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("wl-copy failed: %w", err)
@@ -685,7 +737,7 @@ func (w *waylandBackend) pasteViaWlCopyLocked(s string) error {
 func (w *waylandBackend) text(s string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, r := range s {
+	for i, r := range s {
 		if r <= 127 {
 			if err := w.uinput.typeASCIIRune(r); err == nil {
 				continue
@@ -694,8 +746,8 @@ func (w *waylandBackend) text(s string) error {
 		if err := w.typeUnicodeRuneLocked(r); err == nil {
 			continue
 		}
-		// 兜底：整串剩余非 ASCII 字符通过 wl-copy + Ctrl+V 粘贴
-		return w.pasteViaWlCopyLocked(string(r))
+		// 兜底：将当前位置起的整串剩余字符通过 wl-copy + Ctrl+V 一次性粘贴，避免丢弃后续文本。
+		return w.pasteViaWlCopyLocked(s[i:])
 	}
 	return nil
 }
