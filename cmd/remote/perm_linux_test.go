@@ -134,8 +134,8 @@ func TestAccessBitsFor(t *testing.T) {
 	if got := accessBitsFor(mode, 1000, 1000, 1000, []int{1000}); got != 0o6 {
 		t.Fatalf("属主应命中 owner 位: %o", got)
 	}
-	if got := accessBitsFor(mode, 2000, 1000, 1000, []int{1000}); got != 0o4 {
-		t.Fatalf("附加组应命中 group 位: %o", got)
+	if got := accessBitsFor(mode, 2000, 1000, 1000, []int{1000}); got != 0o0 {
+		t.Fatalf("附加组应命中 group 位（不得回落 other）: %o", got)
 	}
 	if got := accessBitsFor(mode, 2000, 2000, 1000, []int{1000}); got != 0o4 {
 		t.Fatalf("其他用户应命中 other 位: %o", got)
