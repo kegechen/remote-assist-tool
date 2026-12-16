@@ -14,13 +14,14 @@ if /i not "%GOARCH%"=="amd64" if /i not "%GOARCH%"=="arm64" (
 set GOOS=linux
 for /f "delims=" %%v in ('git describe --tags --always --dirty 2^>nul') do set VERSION=%%v
 if "%VERSION%"=="" set VERSION=dev
-set LDFLAGS=-X github.com/remote-assist/tool/internal/version.Version=%VERSION%
+set LDFLAGS=-s -w -X github.com/remote-assist/tool/internal/version.Version=%VERSION%
 echo Building for Linux/%GOARCH%... (Version: %VERSION%)
 rem No VERSIONINFO here: that resource is a Windows PE concept. The .syso files in
 rem cmd/* carry a _windows_amd64 suffix, so Go's build constraints skip them for linux.
+rem Keep -trimpath off so buildinfo retains -ldflags for gui localCandidateVersion().
 "C:\Program Files\Go\bin\go.exe" build -ldflags "%LDFLAGS%" -o bin/remote-assist-relay-linux-%GOARCH% ./cmd/relay
 if errorlevel 1 exit /b 1
-"C:\Program Files\Go\bin\go.exe" build -ldflags "%LDFLAGS%" -o bin/remote-assist-cli-linux-%GOARCH% ./cmd/remote
+"C:\Program Files\Go\bin\go.exe" build -gcflags="all=-l" -gcflags="github.com/remote-assist/tool/internal/agent/tools=" -gcflags="github.com/remote-assist/tool/internal/p2p=" -gcflags="github.com/remote-assist/tool/internal/crypto=" -gcflags="image/jpeg=" -ldflags "%LDFLAGS%" -o bin/remote-assist-cli-linux-%GOARCH% ./cmd/remote
 if errorlevel 1 exit /b 1
 echo Done.
 dir bin\

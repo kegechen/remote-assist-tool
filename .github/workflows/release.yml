@@ -67,10 +67,20 @@ jobs:
           if [ "$GOOS" = "windows" ]; then
             ext=".exe"
           fi
-          ldflags="-X github.com/remote-assist/tool/internal/version.Version=$RELEASE_TAG"
+          ldflags="-s -w -X github.com/remote-assist/tool/internal/version.Version=$RELEASE_TAG"
           suf="${GOOS}-${GOARCH}${ext}"
-          go build -ldflags "$ldflags" -o "dist/remote-assist-cli-${suf}" ./cmd/remote
-          go build -ldflags "$ldflags" -o "dist/remote-assist-webui-${suf}" ./cmd/gui
+          # 冷热分离去内联：仅对冷路径/控制面禁用激进内联，保留抓屏、JPEG 编码、加密与 P2P 热路径默认内联；
+          # 注意不要加 -trimpath，否则 Go 会从 .go.buildinfo 中剥离 -ldflags，导致 WebUI 的 localCandidateVersion 无法免上传读取版本。
+          go build \
+            -gcflags="all=-l" \
+            -gcflags="github.com/remote-assist/tool/internal/agent/tools=" \
+            -gcflags="github.com/remote-assist/tool/internal/p2p=" \
+            -gcflags="github.com/remote-assist/tool/internal/crypto=" \
+            -gcflags="image/jpeg=" \
+            -ldflags "$ldflags" -o "dist/remote-assist-cli-${suf}" ./cmd/remote
+          go build \
+            -gcflags="all=-l" \
+            -ldflags "$ldflags" -o "dist/remote-assist-webui-${suf}" ./cmd/gui
         shell: bash
 
       - name: Upload Release Assets
@@ -125,8 +135,14 @@ jobs:
           fi
           go version
           mkdir -p dist
-          ldflags="-X github.com/remote-assist/tool/internal/version.Version=$RELEASE_TAG"
-          go build -ldflags "$ldflags" -o dist/remote-assist-cli-windows-amd64-legacy.exe ./cmd/remote
+          ldflags="-s -w -X github.com/remote-assist/tool/internal/version.Version=$RELEASE_TAG"
+          go build \
+            -gcflags="all=-l" \
+            -gcflags="github.com/remote-assist/tool/internal/agent/tools=" \
+            -gcflags="github.com/remote-assist/tool/internal/p2p=" \
+            -gcflags="github.com/remote-assist/tool/internal/crypto=" \
+            -gcflags="image/jpeg=" \
+            -ldflags "$ldflags" -o dist/remote-assist-cli-windows-amd64-legacy.exe ./cmd/remote
         shell: bash
 
       - name: Upload Release Asset

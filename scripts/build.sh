@@ -9,7 +9,7 @@ mkdir -p bin
 
 # 版本号自动取 git describe（tag-距离-g短sha，如 0.0.3-15-gbe27eca；脏树加 -dirty），注入 ldflags
 VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS="-X github.com/remote-assist/tool/internal/version.Version=${VERSION}"
+LDFLAGS="-s -w -X github.com/remote-assist/tool/internal/version.Version=${VERSION}"
 echo "Version: ${VERSION}"
 
 # Windows 的 VERSIONINFO 资源只认四段纯数字，git describe 那串塞不进去，得换算：
@@ -64,7 +64,25 @@ build() {
         echo "Failed to generate version resource for ${label}"
         exit 1
     fi
-    go build -ldflags "${LDFLAGS}" -o "bin/${name}-${SUF}${EXT}" "./${dir}"
+    # 客户端启用冷热分离去内联（保留桌面/JPEG/P2P/加密热路径默认内联），中继服务端保持全速内联。
+    # 不加 -trimpath 以保留 .go.buildinfo 中的 -ldflags，供 WebUI 的 localCandidateVersion 免上传识别版本。
+    case "${dir}" in
+        cmd/remote)
+            go build \
+                -gcflags="all=-l" \
+                -gcflags="github.com/remote-assist/tool/internal/agent/tools=" \
+                -gcflags="github.com/remote-assist/tool/internal/p2p=" \
+                -gcflags="github.com/remote-assist/tool/internal/crypto=" \
+                -gcflags="image/jpeg=" \
+                -ldflags "${LDFLAGS}" -o "bin/${name}-${SUF}${EXT}" "./${dir}"
+            ;;
+        cmd/gui)
+            go build -gcflags="all=-l" -ldflags "${LDFLAGS}" -o "bin/${name}-${SUF}${EXT}" "./${dir}"
+            ;;
+        *)
+            go build -ldflags "${LDFLAGS}" -o "bin/${name}-${SUF}${EXT}" "./${dir}"
+            ;;
+    esac
     if [ $? -ne 0 ]; then
         echo "Failed to build ${label}"
         exit 1

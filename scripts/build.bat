@@ -14,7 +14,7 @@ if not exist bin mkdir bin
 rem Version comes from git describe (tag-distance-gsha; -dirty when tree is dirty).
 for /f "delims=" %%v in ('git describe --tags --always --dirty 2^>nul') do set VERSION=%%v
 if "%VERSION%"=="" set VERSION=dev
-set LDFLAGS=-X github.com/remote-assist/tool/internal/version.Version=%VERSION%
+set LDFLAGS=-s -w -X github.com/remote-assist/tool/internal/version.Version=%VERSION%
 echo Version: %VERSION%
 
 rem Windows VERSIONINFO only accepts four plain numbers, so derive them:
@@ -68,7 +68,16 @@ if errorlevel 1 (
     echo Failed to generate version resource for %~3
     exit /b 1
 )
-go build -ldflags "%LDFLAGS%" -o "bin/%~2-windows-amd64.exe" "./%~1"
+rem Strip DWARF/symtab and disable cold-path inlining on client binaries while keeping
+rem desktop/jpeg/p2p/crypto hot paths fully inlined. Keep -trimpath off so buildinfo
+rem retains -ldflags for gui localCandidateVersion(). Relay server keeps full inlining.
+if /i "%~1"=="cmd/remote" (
+    go build -gcflags="all=-l" -gcflags="github.com/remote-assist/tool/internal/agent/tools=" -gcflags="github.com/remote-assist/tool/internal/p2p=" -gcflags="github.com/remote-assist/tool/internal/crypto=" -gcflags="image/jpeg=" -ldflags "%LDFLAGS%" -o "bin/%~2-windows-amd64.exe" "./%~1"
+) else if /i "%~1"=="cmd/gui" (
+    go build -gcflags="all=-l" -ldflags "%LDFLAGS%" -o "bin/%~2-windows-amd64.exe" "./%~1"
+) else (
+    go build -ldflags "%LDFLAGS%" -o "bin/%~2-windows-amd64.exe" "./%~1"
+)
 if errorlevel 1 (
     echo Failed to build %~3
     exit /b 1
