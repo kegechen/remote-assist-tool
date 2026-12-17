@@ -2,22 +2,19 @@
 #
 # 在一台全新的 Debian 12 服务器上一键部署：
 #   1. remote-assist relay（节点模式，加入签名节点列表）
-#   2. relay-dashboard（本机看板，读 relay 扩展接口）
-#   3. Tailscale（把本机加入你的 tailnet，看板只在 tailnet + 回环上提供）
-#   4. 生成节点入网申请 node-request.json（拿给目录管理员签发）
+#   2. Tailscale（可选，把本机加入你的 tailnet）
+#   3. 生成节点入网申请 node-request.json（拿给目录管理员签发）
 #
 # relay 从 GitHub Releases 下载最新版本，并按 Release 里的 SHA256SUMS 校验。
-# 看板仓库是私有的，服务器上匿名取不到：必须用 --dashboard-bin 传入本机已下载的
-# 二进制（Windows 上直接跑 scripts/deploy-relay-from-local.ps1，它会自动下载、
-# 校验、上传），或用 --skip-dashboard 只部署 relay。
+# Windows 上可以直接运行 scripts/deploy-relay-from-local.ps1，它会自动下载、
+# 校验、上传。
 #
 # 可重复执行：证书、入网申请已存在时绝不覆盖（证书指纹变了，节点列表里登记的
 # 节点就对不上了）；--upgrade 会替换二进制并重启服务。
 #
 # 用法（root）：
 #   ./deploy-relay-linux.sh --node-name cn-shanghai-1 --operator official \
-#       --host relay.example.com --dashboard-bin ./relay-dashboard-linux-amd64 \
-#       --dashboard-sha256 <sha256> [--region cn] [--ts-authkey-file ./key]
+#       --host relay.example.com [--region cn] [--ts-authkey-file ./key]
 #
 # 只用 --dry-run 看看会做什么，不改动任何东西。
 # __USAGE_END__
@@ -28,19 +25,14 @@ umask 022
 # ---------- 默认值 ----------
 # relay 产物由独立仓库发布（源码仍在主仓，那个仓库只做构建）
 RELAY_REPO="kegechen/remote-assist-relay"
-DASHBOARD_REPO="kegechen/relay-dashboard"
 DIRECTORY_URL="https://relay-list.ifly.qzz.io/v1/directory"
 
 RELAY_DIR="/opt/relay"
-DASHBOARD_DIR="/opt/relay-dashboard"
 CERTS_DIR="/etc/relay/certs"
 STATE_DIR="/var/lib/relay/state"
 AUDIT_DIR="/var/log/relay"
 AUDIT_FILE="${AUDIT_DIR}/audit.jsonl"
 BLOCKLIST_FILE="/var/lib/relay/blocklist.json"
-DASHBOARD_DATA_DIR="/var/lib/relay-dashboard"
-DASHBOARD_CRED_FILE="${DASHBOARD_DATA_DIR}/web-credentials.json"
-DASHBOARD_ANALYTICS_DB="${DASHBOARD_DATA_DIR}/analytics.db"
 
 RELAY_LISTEN=":8443"
 QUIC_LISTEN=""             # 空 = 不开 QUIC（--with-quic 开启）
@@ -48,8 +40,6 @@ STUN_LISTEN=""             # 空 = 不开自带 STUN/UDP 3478（--with-stun 开�
 ADVERTISE_STUN=""          # 下发给客户端的 STUN 列表（逗号分隔），relay:3478 不可达时用
 HOST_ONLY=""               # --host 的 host 部分，端口固定 8443
 EXT_LISTEN="127.0.0.1:18444"
-WEB_LISTEN_LOOPBACK="127.0.0.1:9000"
-WEB_PORT="9000"
 
 NODE_NAME=""
 OPERATOR="official"
@@ -61,18 +51,14 @@ TS_AUTHKEY="${TS_AUTHKEY:-}"
 TS_AUTHKEY_FILE=""
 TS_HOSTNAME=""
 SKIP_TAILSCALE=0
-SKIP_DASHBOARD=0
 FORCE_UPGRADE=0
 INSECURE_LOCAL_BIN=0
 APPLY_UFW=0
 DRY_RUN=0
 RELAY_VERSION=""
-DASHBOARD_VERSION=""
-# 本机（驱动脚本）已经下载好的二进制：优先于 GitHub 下载，看板仓库是私有的，服务器上通常取不到。
+# 本机（驱动脚本）已经下载好的二进制：优先于 GitHub 下载。
 RELAY_BINARY=""
-DASHBOARD_BINARY=""
 RELAY_SHA256=""
-DASHBOARD_SHA256=""
 
 # 出网通道（都在服务器上生效）：
 #   RELAY_HTTPS_PROXY / HTTPS_PROXY：curl 自动识别，不必另行处理；
@@ -123,16 +109,12 @@ usage() {
   --ts-hostname NAME      Tailscale 设备名
   --skip-tailscale        不安装/不加入 Tailscale
   --no-tailscale          --skip-tailscale 的别名
-  --skip-dashboard        不部署看板
   --directory-url URL     签名节点列表地址（默认官方列表）
   --gh-mirror URL         GitHub 加速站前缀（如 https://ghfast.top），下载慢时用
                           （也可设 GH_MIRROR；HTTPS_PROXY 环境变量本身就会生效）
   --relay-version TAG     固定 relay 版本（默认最新）
-  --dashboard-version TAG 固定看板版本（默认最新）
   --relay-bin PATH        用本机已下载的 relay 二进制（跳过 GitHub 下载）
   --relay-sha256 HEX      --relay-bin 的期望 SHA-256
-  --dashboard-bin PATH    用本机已下载的看板二进制（看板仓库私有，必须给）
-  --dashboard-sha256 HEX  --dashboard-bin 的期望 SHA-256
   --insecure-local-bin    本地二进制没给 SHA-256 时也安装（默认拒绝）
   --upgrade               已安装时也重新下载覆盖二进制并重启（证书/申请不动）
   --apply-ufw             用 ufw 自动添加规则（默认只打印清单）
@@ -173,15 +155,11 @@ while [ $# -gt 0 ]; do
             ;;
         --ts-hostname) need_arg "$@"; TS_HOSTNAME="$2"; shift 2 ;;
         --skip-tailscale|--no-tailscale) SKIP_TAILSCALE=1; shift ;;
-        --skip-dashboard) SKIP_DASHBOARD=1; shift ;;
         --relay-version) need_arg "$@"; RELAY_VERSION="$2"; shift 2 ;;
-        --dashboard-version) need_arg "$@"; DASHBOARD_VERSION="$2"; shift 2 ;;
         --directory-url) need_arg "$@"; DIRECTORY_URL="$2"; shift 2 ;;
         --gh-mirror) need_arg "$@"; GH_MIRROR="$2"; shift 2 ;;
         --relay-bin) need_arg "$@"; RELAY_BINARY="$2"; shift 2 ;;
         --relay-sha256) need_arg "$@"; RELAY_SHA256="$2"; shift 2 ;;
-        --dashboard-bin) need_arg "$@"; DASHBOARD_BINARY="$2"; shift 2 ;;
-        --dashboard-sha256) need_arg "$@"; DASHBOARD_SHA256="$2"; shift 2 ;;
         --upgrade) FORCE_UPGRADE=1; shift ;;
         --insecure-local-bin) INSECURE_LOCAL_BIN=1; shift ;;
         --apply-ufw) APPLY_UFW=1; shift ;;
@@ -281,25 +259,11 @@ EOF
     fi
 fi
 
-# 看板仓库是私有的，服务器上匿名下载必然 404：首次安装或 --upgrade 时没有本地二进制才拦截；
-# 已装看板且不强制升级时允许直接重跑（如 Tailscale 授权后重跑补 tailnet 监听/UFW 规则）。
-if [ "$SKIP_DASHBOARD" -eq 0 ] && [ -z "$DASHBOARD_BINARY" ] && { [ ! -x "$DASHBOARD_DIR/relay-dashboard" ] || [ "$FORCE_UPGRADE" -eq 1 ]; }; then
-    fail "看板仓库是私有的，服务器上无法匿名下载。请用 --dashboard-bin 传入本机已下载的看板二进制（Windows 下直接运行 scripts/deploy-relay-from-local.ps1），或用 --skip-dashboard 只部署 relay"
-fi
-if [ "$SKIP_DASHBOARD" -eq 1 ] && [ -n "$DASHBOARD_BINARY" ]; then
-    fail "--skip-dashboard 与 --dashboard-bin 不能同时给"
-fi
-
 if [ "$DRY_RUN" -eq 1 ]; then
-    info "dry-run：将部署到 $RELAY_DIR / $DASHBOARD_DIR"
+    info "dry-run：将部署到 $RELAY_DIR"
     info "节点名 ${NODE_NAME}，运营者 ${OPERATOR}${REGION:+（${REGION}）}"
     info "节点地址 TCP=${TCP_ADDR} QUIC=${QUIC_ADDR:-禁用}"
     info "STUN/UDP3478=${STUN_LISTEN:-禁用}  advertise-stun=${ADVERTISE_STUN:-未配置}"
-    if [ "$SKIP_DASHBOARD" -eq 1 ]; then
-        info "看板：本次不部署"
-    else
-        info "看板监听 127.0.0.1:${WEB_PORT} + tailnet:${WEB_PORT}（二进制 ${DASHBOARD_BINARY}）"
-    fi
     info "端口清单见部署完成后的汇总"
     exit 0
 fi
@@ -478,35 +442,24 @@ install_binary() {
     rm -f "$tmp" "$sums"
 }
 
-mkdir -p "$RELAY_DIR" "$DASHBOARD_DIR" "$CERTS_DIR" "$STATE_DIR" "$AUDIT_DIR" \
-    "$DASHBOARD_DATA_DIR" /var/lib/relay
-chown root:root "$RELAY_DIR" "$DASHBOARD_DIR"
-chmod 0755 "$RELAY_DIR" "$DASHBOARD_DIR"
-chmod 0700 "$CERTS_DIR" "$STATE_DIR" "$DASHBOARD_DATA_DIR"
+mkdir -p "$RELAY_DIR" "$CERTS_DIR" "$STATE_DIR" "$AUDIT_DIR" /var/lib/relay
+chown root:root "$RELAY_DIR"
+chmod 0755 "$RELAY_DIR"
+chmod 0700 "$CERTS_DIR" "$STATE_DIR"
 
 fix_binary() {
     chown root:root "$1" && chmod 0755 "$1"
 }
 
 # 先下载、校验、装好程序，再碰服务：校验失败时线上服务完全不受影响。
-# （relay 的程序与各级父目录必须 root 所有、组与其他人不可写，看板升级助手会核对这条链。）
+# （relay 的程序与各级父目录必须 root 所有、组与其他人不可写。）
 install_binary "$RELAY_REPO" "remote-assist-relay-linux-${ARCH}" "$RELAY_DIR/relay" "$RELAY_VERSION" \
     "$RELAY_BINARY" "$RELAY_SHA256"
 RELAY_BINARY_CHANGED=$LAST_BINARY_CHANGED
-DASHBOARD_BINARY_CHANGED=0
-if [ "$SKIP_DASHBOARD" -eq 0 ]; then
-    install_binary "$DASHBOARD_REPO" "relay-dashboard-linux-${ARCH}" "$DASHBOARD_DIR/relay-dashboard" "$DASHBOARD_VERSION" \
-        "$DASHBOARD_BINARY" "$DASHBOARD_SHA256"
-    DASHBOARD_BINARY_CHANGED=$LAST_BINARY_CHANGED
-fi
 
 fix_binary "$RELAY_DIR/relay"
-[ "$SKIP_DASHBOARD" -eq 1 ] || fix_binary "$DASHBOARD_DIR/relay-dashboard"
 
 "$RELAY_DIR/relay" --version
-if [ "$SKIP_DASHBOARD" -eq 0 ]; then
-    "$DASHBOARD_DIR/relay-dashboard" --version || true
-fi
 if [ -n "$ADVERTISE_STUN" ]; then
     # 用 relay 自己的校验器预检：坏值在写 unit 之前中止，不会留下坏 unit 进入重启循环。
     if ! "$RELAY_DIR/relay" --version --advertise-stun "$ADVERTISE_STUN" >/dev/null; then
@@ -690,60 +643,10 @@ if [ "$SKIP_TAILSCALE" -eq 0 ]; then
     if [ -n "$TAILNET_IP" ]; then
         info "Tailscale 已加入，本机 tailnet IP: $TAILNET_IP"
     else
-        warn "Tailscale 尚未完成授权（见 $TS_LOG）。完成 tailscale up 后重新运行本脚本即可补上 tailnet 监听。"
+        warn "Tailscale 尚未完成授权（见 $TS_LOG）。完成 tailscale up 后可重新运行本脚本。"
     fi
 else
-    warn "--skip-tailscale：看板只监听回环，请经 SSH 隧道访问"
-fi
-
-# ---------- 看板 ----------
-WEB_LISTEN="${WEB_LISTEN_LOOPBACK}"
-if [ -n "$TAILNET_IP" ]; then
-    WEB_LISTEN="${WEB_LISTEN},${TAILNET_IP}:${WEB_PORT}"
-fi
-DASHBOARD_LISTENER_SUMMARY="${WEB_LISTEN}"
-
-if [ "$SKIP_DASHBOARD" -eq 0 ]; then
-    DASH_AFTER="network-online.target relay.service"
-    DASH_WANTS="relay.service"
-    if [ -n "$TAILNET_IP" ]; then
-        DASH_AFTER="${DASH_AFTER} tailscaled.service"
-        DASH_WANTS="${DASH_WANTS} tailscaled.service"
-    fi
-    install_unit relay-dashboard.service "$DASHBOARD_BINARY_CHANGED" <<EOF
-[Unit]
-Description=Remote Assist Dashboard
-After=${DASH_AFTER}
-Wants=${DASH_WANTS}
-
-[Service]
-Type=simple
-User=root
-ExecStart=${DASHBOARD_DIR}/relay-dashboard --relay-ext-url http://${EXT_LISTEN} --relay-ext-key-file ${STATE_DIR}/ext-api.key --data-dir ${DASHBOARD_DATA_DIR} --web-listen ${WEB_LISTEN} --web-cred-file ${DASHBOARD_CRED_FILE} --analytics-db ${DASHBOARD_ANALYTICS_DB} --relay-unit relay.service --web-upgrade
-Restart=on-failure
-RestartSec=3
-PrivateTmp=true
-ProtectHome=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    # Type=simple 下进程刚 exec 就算 active；等几秒再看，避免把重启循环里的启动算成功。
-    dashboard_up=0
-    for _ in $(seq 1 10); do
-        sleep 1
-        if ! systemctl is-active --quiet relay-dashboard.service; then
-            break
-        fi
-        dashboard_up=$((dashboard_up + 1))
-    done
-    [ "$dashboard_up" -ge 5 ] || fail "看板启动后 5 秒内退出，查看 journalctl -u relay-dashboard -n 100"
-    info "看板已运行：${WEB_LISTEN}"
-    if [ -f "${DASHBOARD_CRED_FILE}.bootstrap" ]; then
-        # 密码不写进 stdout（可能被部署日志捕获），只给路径，由操作员自己 cat。
-        info "看板一次性引导密码在 ${DASHBOARD_CRED_FILE}.bootstrap（首次登录会强制改密，改完删掉该文件）"
-    fi
+    warn "--skip-tailscale：不安装 Tailscale"
 fi
 
 # ---------- 节点入网申请 ----------
@@ -831,14 +734,6 @@ if [ "$APPLY_UFW" -eq 1 ]; then
         fi
         if [ "$SKIP_TAILSCALE" -eq 0 ]; then
             ufw allow 41641/udp
-            if [ "$SKIP_DASHBOARD" -eq 0 ]; then
-                # 接口不存在时 ufw 会返回非零，set -e 会把已完成的部署判成失败。
-                if ip link show tailscale0 >/dev/null 2>&1; then
-                    ufw allow in on tailscale0 to any port "$WEB_PORT" proto tcp
-                else
-                    warn "tailscale0 尚未建立，跳过看板规则；Tailscale 加入后重跑本脚本会补上"
-                fi
-            fi
         fi
     else
         warn "ufw 未启用或未安装，跳过（不会主动 enable，避免锁死 SSH）"
@@ -857,8 +752,6 @@ QUIC 地址:     ${QUIC_ADDR:-禁用}
 证书文件:      ${CERTS_DIR}/server.crt
 证书指纹:      ${CERT_FP:-（未取到，见上方提示）}
 relay 服务:    systemctl status relay
-看板服务:      systemctl status relay-dashboard$([ "$SKIP_DASHBOARD" -eq 1 ] && echo " （本次未部署）")
-看板监听:      ${DASHBOARD_LISTENER_SUMMARY}$( [ "$SKIP_DASHBOARD" -eq 1 ] && echo " （本次未部署看板）" )
 扩展接口:      ${EXT_LISTEN}（只回环）
 状态目录:      ${STATE_DIR}
 审计日志:      ${AUDIT_FILE}
@@ -869,14 +762,12 @@ relay 服务:    systemctl status relay
   入站 UDP 3478       自带 STUN / UDP 中继兜底$( [ -z "$STUN_LISTEN" ] && echo "（本次未开启）" )
   入站 TCP 22         SSH 管理（建议限来源 IP）
   入站 UDP 41641      Tailscale 直连（可选，不开放也能走 DERP）
-  入站 TCP ${WEB_PORT}      看板：不要对公网开，只 tailnet（ufw allow in on tailscale0）$([ "$SKIP_DASHBOARD" -eq 1 ] && echo "（本次未部署）")
   出站 TCP 443        GitHub、Tailscale、节点列表（relay-list）
   出站 UDP 123        NTP
   不涉及防火墙:       ${EXT_LISTEN} 只绑定回环
 
 ufw 等价命令:
   ufw allow 22/tcp; ufw allow 8443/tcp$( [ -n "$QUIC_LISTEN" ] && echo "; ufw allow 8443/udp" )$( [ -n "$STUN_LISTEN" ] && echo "; ufw allow 3478/udp" ); ufw allow 41641/udp
-  ufw allow in on tailscale0 to any port ${WEB_PORT} proto tcp
 
 下一步（在你自己的管理员机器上执行）:
   1. 签发节点证书:
@@ -887,13 +778,6 @@ ufw 等价命令:
   3. relay 每 5 分钟拉一次列表，拉到并认出自己后开始发带前缀的协助码；
      也可立即 systemctl restart relay 让它马上拉取。
      日志里出现 "this relay is node <前缀>" 即成功。
-
-首次访问看板（必须先完成首次改密，否则 tailnet 监听返回 403）:
-  一次性引导密码在 ${DASHBOARD_CRED_FILE}.bootstrap（root 可读，改密后删掉）:
-      ssh root@<服务器> cat ${DASHBOARD_CRED_FILE}.bootstrap
-  从你的电脑: ssh -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@<服务器> 后访问
-              http://127.0.0.1:${WEB_PORT} ，登录并改密码；
-              之后就能直接访问 http://${TAILNET_IP:-<tailnet-ip>}:${WEB_PORT}
 ==================================================
 EOF
 

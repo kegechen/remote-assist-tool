@@ -1,12 +1,12 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  在本机（Windows + PowerShell）一键把 relay、看板部署到一台 Debian 12 服务器，
+  在本机（Windows + PowerShell）一键把 relay 部署到一台 Debian 12 服务器，
   并把它加入签名节点列表、接入 Tailscale。
 
 .DESCRIPTION
-  只需要 IP 和用户名：程序默认取最新版本（看板仓库是私有的，用本机已登录的 gh 下载），
-  然后用 SSH / SCP 推到服务器，在服务器上执行 deploy-relay-linux.sh 完成安装。
+  只需要 IP 和用户名：程序默认取最新版本，然后用 SSH / SCP 推到服务器，
+  在服务器上执行 deploy-relay-linux.sh 完成安装。
 
   下载慢时有三条通道，按顺序自动挑：
     1. -Proxy 显式指定的代理；
@@ -22,8 +22,8 @@
 .EXAMPLE
   .\deploy-relay-from-local.ps1
   .\deploy-relay-from-local.ps1 -TargetHost relay.example.com -User root -RelayHost relay.example.com
-  .\deploy-relay-from-local.ps1 -SkipDashboard -WithQuic -WithStun
-  .\deploy-relay-from-local.ps1 -SkipDashboard -AdvertiseStun 'stun.chat.bilibili.com:3478,stun.cloudflare.com:3478'
+  .\deploy-relay-from-local.ps1 -WithQuic -WithStun
+  .\deploy-relay-from-local.ps1 -AdvertiseStun 'stun.chat.bilibili.com:3478,stun.cloudflare.com:3478'
   .\deploy-relay-from-local.ps1 -Proxy http://127.0.0.1:20808
   .\deploy-relay-from-local.ps1 -GhMirror https://ghfast.top
 #>
@@ -38,9 +38,7 @@ param(
     [string]$Operator = 'official',
     [string]$Region,
     [string]$RelayVersion = 'latest',
-    [string]$DashboardVersion = 'latest',
     [string]$RelayRepo = 'kegechen/remote-assist-relay',
-    [string]$DashboardRepo = 'kegechen/relay-dashboard',
     # 下载通道：显式代理 > 本机 20808 > 系统代理 > 直连
     [string]$Proxy = '',
     [switch]$NoProxy,
@@ -52,7 +50,6 @@ param(
     # 会被 PowerShell 拆成数组，这里按数组接收，发送前再拼回逗号串。
     [string[]]$AdvertiseStun,
     [switch]$SkipTailscale,
-    [switch]$SkipDashboard,
     [string]$TsHostname,
     [switch]$Upgrade,
     [switch]$DryRun,
@@ -163,7 +160,7 @@ $sshArgs = @('-p', "$Port", '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-
 # ---------- DryRun 提前返回（不下载、不上传、不索取明文 Tailscale auth key） ----------
 if ($DryRun) {
     Info "dry-run：目标 $sshTarget（端口 $Port），节点名 $NodeName，对外地址 $RelayHost"
-    Info "relay 版本：$RelayVersion（仓库 $RelayRepo），看板：$(if ($SkipDashboard) { '跳过' } else { "$DashboardVersion（$DashboardRepo）" })"
+    Info "relay 版本：$RelayVersion（仓库 $RelayRepo）"
     Info "选项：WithQuic=$WithQuic WithStun=$WithStun SkipTailscale=$SkipTailscale Upgrade=$Upgrade AdvertiseStun=$($AdvertiseStun -join ',')"
     Info 'dry-run 模式不下载、不上传文件、不修改远端服务器。'
     exit 0
@@ -247,7 +244,7 @@ function Set-DownloadProxy($on) {
 Set-DownloadProxy ($Proxy -ne '')
 
 # ---------- 本机下载并校验 Release ----------
-# 两个仓库的 Release 都经 gh 取（gh 对公开仓库同样要求登录），看板仓库还是私有的。
+# Release 都经 gh 取（gh 对公开仓库同样要求登录）。
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     Die '本机没有 gh：先 winget install GitHub.cli，再 gh auth login'
 }
@@ -355,31 +352,16 @@ function Verify-File($path, $want, $label) {
 }
 
 $relayAsset = "remote-assist-relay-linux-$remoteArch"
-$dashAsset = "relay-dashboard-linux-$remoteArch"
 
 # 下载前统一解析并钉死具体 tag，避免 latest 在取 SHA256SUMS 与取二进制之间发生发版切换。
 $resolvedRelayVer = Get-ReleaseTag $RelayRepo $RelayVersion
 if ($resolvedRelayVer) { $RelayVersion = $resolvedRelayVer }
-if (-not $SkipDashboard) {
-    $resolvedDashVer = Get-ReleaseTag $DashboardRepo $DashboardVersion
-    if ($resolvedDashVer) { $DashboardVersion = $resolvedDashVer }
-}
 
 # 先取 SHA256SUMS（小文件，一律从 GitHub 取），加速站下的二进制才有东西可比。
 $relaySum = Get-Sum $RelayRepo $RelayVersion $relayAsset
 Info "下载 relay（$RelayVersion）"
 $relayPath = Get-Asset $RelayRepo $RelayVersion $relayAsset $relaySum $true
 Verify-File $relayPath $relaySum $relayAsset
-
-$dashPath = $null
-$dashSum = $null
-if (-not $SkipDashboard) {
-    $dashSum = Get-Sum $DashboardRepo $DashboardVersion $dashAsset
-    Info "下载看板（$DashboardVersion）"
-    # 私有仓库：加速站只带不了鉴权，强制走 gh（此时已按需挂上代理）。
-    $dashPath = Get-Asset $DashboardRepo $DashboardVersion $dashAsset $dashSum $false
-    Verify-File $dashPath $dashSum $dashAsset
-}
 
 # ---------- 上传与执行（统一 try/finally 保证异常或中断时清理远端/本地临时文件） ----------
 $scriptPath = Join-Path $PSScriptRoot 'deploy-relay-linux.sh'
@@ -405,16 +387,12 @@ try {
         Die "远端 mktemp 返回异常路径，中止执行"
     }
     $remoteRelay = "$remoteDir/relay"
-    $remoteDash = "$remoteDir/relay-dashboard"
     $remoteScript = "$remoteDir/deploy-relay-linux.sh"
     $remoteKey = "$remoteDir/ts-authkey"
 
     Info "上传到服务器 $remoteDir（0700 独占目录）"
     $scpArgs = @('-P', "$Port", '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new')
     Run-Checked 'scp' ($scpArgs + @('--', $relayPath, "${scpTarget}:$remoteRelay")) '上传 relay'
-    if ($dashPath) {
-        Run-Checked 'scp' ($scpArgs + @('--', $dashPath, "${scpTarget}:$remoteDash")) '上传看板'
-    }
     Run-Checked 'scp' ($scpArgs + @('--', $scriptPath, "${scpTarget}:$remoteScript")) '上传部署脚本'
 
     # ---------- Tailscale auth key（可选，经 ssh 管道以 0600 落盘，不在本机落盘、不上命令行） ----------
@@ -444,11 +422,6 @@ try {
         '--relay-bin', $remoteRelay,
         '--relay-sha256', $relaySum
     )
-    if ($SkipDashboard) {
-        $remoteArgs += '--skip-dashboard'
-    } else {
-        $remoteArgs += @('--dashboard-bin', $remoteDash, '--dashboard-sha256', $dashSum)
-    }
     if ($Region) { $remoteArgs += @('--region', $Region) }
     if ($WithQuic) { $remoteArgs += '--with-quic' }
     if ($WithStun) { $remoteArgs += '--with-stun' }
