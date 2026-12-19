@@ -65,27 +65,41 @@ func generatorRow(pos, k, m int) []byte {
 	return row
 }
 
-// rsEncode 由 k 个数据片（等长）生成 m 个校验片。
-func rsEncode(data [][]byte, m int) [][]byte {
-	k := len(data)
-	shardLen := len(data[0])
-	parity := make([][]byte, m)
+// rsEncodeInto 由 k 个数据片（shards[0..k-1]）计算 m 个校验片并写入 shards[k..k+m-1]
+// （目标片由调用方分配且会被覆盖）。用于编码热路径：数据片/校验片直接落在最终数据报
+// 缓冲里，省掉中间切片与一次整块拷贝。
+func rsEncodeInto(shards [][]byte, k, m int) {
+	shardLen := len(shards[0])
 	for i := 0; i < m; i++ {
 		row := generatorRow(k+i, k, m)
-		p := make([]byte, shardLen)
+		p := shards[k+i]
+		for t := range p {
+			p[t] = 0
+		}
 		for j := 0; j < k; j++ {
 			c := row[j]
 			if c == 0 {
 				continue
 			}
-			d := data[j]
+			d := shards[j]
 			for t := 0; t < shardLen; t++ {
 				p[t] ^= gfMul(c, d[t])
 			}
 		}
-		parity[i] = p
 	}
-	return parity
+}
+
+// rsEncode 由 k 个数据片（等长）生成 m 个校验片（返回新分配的切片，供测试/一般用途）。
+func rsEncode(data [][]byte, m int) [][]byte {
+	k := len(data)
+	shardLen := len(data[0])
+	shards := make([][]byte, k+m)
+	copy(shards, data)
+	for i := 0; i < m; i++ {
+		shards[k+i] = make([]byte, shardLen)
+	}
+	rsEncodeInto(shards, k, m)
+	return shards[k:]
 }
 
 // rsReconstruct 用任意 k 个可用片恢复全部 k 个数据片。

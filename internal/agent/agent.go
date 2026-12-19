@@ -717,13 +717,15 @@ func (s *chunkSink) DatagramStats() DatagramStats {
 	}
 }
 
-// 数据报发送侧参数：队列深度 2 帧（满则丢最旧），pacer 把一帧的分片分成至多 10 批、
-// 批间隔 2ms 摊开发送（约 18ms 内发完，避免一帧上百片瞬间打满 QUIC 发送队列）。
+// 数据报发送侧参数：队列深度 2 帧（满则丢最旧），pacer 把一帧的分片分成至多 8 批、批间隔
+// 1ms 摊开发送（最长约 7ms，必须小于 60fps 的 16.7ms 帧间隔，否则 pacer 长期追不上，
+// 60fps 下会持续积压丢帧）。QUIC 发送队列只有 32 个数据报，SendDatagram 本身也会自然
+// 限速，分批发只是把突发摊开、少撑浅队列。
 const (
 	dgramQueueDepth   = 2
 	dgramDrainTimeout = 500 * time.Millisecond
-	dgramBatchGap     = 2 * time.Millisecond
-	dgramMaxBatches   = 10
+	dgramBatchGap     = time.Millisecond
+	dgramMaxBatches   = 8
 )
 
 // requestDisablesDatagram 报告本次调用是否显式关闭数据报（desktop_stream 的 datagram:false）。

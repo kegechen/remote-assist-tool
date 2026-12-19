@@ -75,7 +75,8 @@ type Bridge struct {
 	dgramMu       sync.Mutex
 	dgramReceiver DatagramReceiver
 	dgramCancel   context.CancelFunc
-	dgramCalls    sync.Map // id -> *dgramCall
+	dgramCalls    sync.Map     // id -> *dgramCall
+	dgramActive   atomic.Int32 // 活跃的 desktop_stream 调用数；为空时数据报直接丢弃不做解析
 }
 
 // DatagramReceiver 阻塞读下一条 QUIC 数据报（*client.Client 实现）。ctx 取消或连接
@@ -137,6 +138,11 @@ func (b *Bridge) dgramLoop(ctx context.Context, recv DatagramReceiver) {
 		if err != nil || ctx.Err() != nil {
 			return
 		}
+		// 没人在看桌面流时不做任何解析：既省 CPU，也让对端（或异常流量）发来的数据报
+		// 在空转期几乎零成本被丢弃。
+		if b.dgramActive.Load() == 0 {
+			continue
+		}
 		b.HandleDatagram(buf)
 	}
 }
@@ -159,7 +165,7 @@ func (b *Bridge) HandleDatagram(dgram []byte) {
 	dc.mu.Lock()
 	dc.shardsRecv++
 	dc.bytes += uint64(len(dgram))
-	done, err := dc.dec.Feed(dgram, now)
+	done, err := dc.dec.FeedHeader(h, dgram, now)
 	dc.mu.Unlock()
 	if err != nil || done == nil {
 		return
@@ -644,7 +650,11 @@ func (b *Bridge) callToolInner(ctx context.Context, name string, args json.RawMe
 			// 数据报路径的帧不进可靠流账本，独立重组器按调用 ID 登记。
 			dc := &dgramCall{dec: deskfec.NewDecoder(), started: time.Now()}
 			b.dgramCalls.Store(id, dc)
-			defer b.dgramCalls.Delete(id)
+			b.dgramActive.Add(1)
+			defer func() {
+				b.dgramCalls.Delete(id)
+				b.dgramActive.Add(-1)
+			}()
 			if _, sess0 := b.snapshot(); sess0.DeskDatagram {
 				rctx, rcancel := context.WithCancel(ctx)
 				go b.dgramReportLoop(rctx, id, dc)

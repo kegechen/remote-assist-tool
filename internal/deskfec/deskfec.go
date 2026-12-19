@@ -143,7 +143,12 @@ func Encode(callID uint64, frameSeq uint32, sealed []byte, dataShards, paritySha
 	if blockCount > 0x7FFF {
 		return nil, ErrBadLength
 	}
-	out := make([][]byte, 0, blockCount*(dataShards+parityShards))
+	// 分片直接落在最终数据报缓冲（[HeaderSize 头][ShardPayloadSize 载荷]）里：RS 的输入/输出
+	// 都指向缓冲的载荷区，省掉「中间数据片 + 校验片 + 再拷进数据报」的两次整块分配。
+	// 编码是发送热路径（30-60fps），4K 关键帧每帧几百 KB，这部分垃圾很可观。
+	totalShards := dataShards + parityShards
+	out := make([][]byte, 0, blockCount*totalShards)
+	blockBufs := make([][]byte, totalShards)
 	for blk := 0; blk < blockCount; blk++ {
 		lo := blk * perBlock
 		hi := lo + perBlock
@@ -151,18 +156,28 @@ func Encode(callID uint64, frameSeq uint32, sealed []byte, dataShards, paritySha
 			hi = len(sealed)
 		}
 		chunk := sealed[lo:hi]
-		data := make([][]byte, dataShards)
-		for i := range data {
-			data[i] = make([]byte, ShardPayloadSize)
+		for i := 0; i < totalShards; i++ {
+			buf := make([]byte, HeaderSize+ShardPayloadSize)
+			blockBufs[i] = buf
+			if i < dataShards {
+				// 末块/末片不足部分保持零填充（RS 需要等长数据片）。
+				copy(buf[HeaderSize:], chunk)
+				if len(chunk) > ShardPayloadSize {
+					chunk = chunk[ShardPayloadSize:]
+				} else {
+					chunk = nil
+				}
+			}
 		}
-		for i := 0; i < dataShards && len(chunk) > 0; i++ {
-			n := copy(data[i], chunk)
-			chunk = chunk[n:]
+		if parityShards > 0 {
+			// 数据片与校验片的载荷视图（同底层缓冲，无拷贝）。
+			views := make([][]byte, totalShards)
+			for i := range blockBufs {
+				views[i] = blockBufs[i][HeaderSize:]
+			}
+			rsEncodeInto(views, dataShards, parityShards)
 		}
-		parity := rsEncode(data, parityShards)
-		all := append(data, parity...)
-		for idx, payload := range all {
-			dg := make([]byte, HeaderSize+len(payload))
+		for idx, buf := range blockBufs {
 			hdr := Header{
 				CallID:       callID,
 				FrameSeq:     frameSeq,
@@ -173,9 +188,8 @@ func Encode(callID uint64, frameSeq uint32, sealed []byte, dataShards, paritySha
 				ShardIdx:     idx,
 				CipherLen:    len(sealed),
 			}
-			hdr.MarshalTo(dg[:HeaderSize])
-			copy(dg[HeaderSize:], payload)
-			out = append(out, dg)
+			hdr.MarshalTo(buf[:HeaderSize])
+			out = append(out, buf)
 		}
 	}
 	return out, nil
@@ -294,6 +308,12 @@ func (d *Decoder) Feed(dgram []byte, now time.Time) (*Completed, error) {
 	if !ok {
 		return nil, ErrMalformed
 	}
+	return d.FeedHeader(h, dgram, now)
+}
+
+// FeedHeader 同 Feed，但分片头已由调用方解析（例如上层先解析做调用路由）。h 必须来自同一
+// dgram 的 ParseHeader。
+func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed, error) {
 	if h.FrameSeq <= d.highWater {
 		return nil, nil // 迟到/重放帧：静默丢弃
 	}

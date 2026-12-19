@@ -98,6 +98,42 @@ func TestShareDatagramSenderPrefersP2P(t *testing.T) {
 	}
 }
 
+// 走 UDP 中继的 P2P（Path=udp_relay，仍经服务器两跳并受每 IP 包率限制）不作为数据报首选，
+// 选择器回落 relay QUIC 专用转发路径。
+func TestShareDatagramSenderSkipsUDPRelayPath(t *testing.T) {
+	addr1, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	addr2, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	c1, err := net.ListenUDP("udp", addr1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := net.ListenUDP("udp", addr2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c1.Close(); c2.Close() })
+	// 两端都走 UDP 中继模式（relayHeader 非空 → Path()=udp_relay）。
+	relayAddr := c2.LocalAddr().(*net.UDPAddr)
+	t1 := p2p.NewUDPRelayTunnel(c1, relayAddr, "sess-1")
+	t2 := p2p.NewUDPRelayTunnel(c2, c1.LocalAddr().(*net.UDPAddr), "sess-1")
+	t.Cleanup(func() { t1.Close(); t2.Close() })
+	if got := t1.Path(); got != proto.P2PPathUDPRelay {
+		t.Fatalf("前置失败：Path=%q 应为 udp_relay", got)
+	}
+	relay := NewClient(&Config{ServerAddr: "127.0.0.1:1"})
+	s := &ShareMode{client: relay, p2pToolConn: NewP2PConn(t1)}
+	sender := &shareDatagramSender{s: s}
+	// UDP 中继路径被跳过 → 回落 relay client（未连接）→ 报错；且 UDP 中继隧道上不应出现数据报。
+	if err := sender.SendDatagram([]byte("skip-relay-path")); err == nil {
+		t.Fatal("udp_relay 路径不应作为数据报首选，relay 不可用时应报错")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if b, err := t2.ReceiveDatagram(ctx); err == nil {
+		t.Fatalf("udp_relay 的直接隧道上不应收到数据报: %q", b)
+	}
+}
+
 // 确认 P2PConn 同时满足 client.DatagramSender 与 mcp.DatagramReceiver 形状（编译期断言）。
 var (
 	_ interface{ SendDatagram([]byte) error } = (*P2PConn)(nil)

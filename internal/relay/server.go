@@ -1300,8 +1300,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 		client.Version = sanitizePeerString(req.Version)
 		client.Host = sanitizePeerString(req.Host)
 		client.supportsUpdateNotice = req.SupportsUpdateNotice
-		client.declaresDgram = clientDeclaresDgram(req.Caps)
-		client.dgramReady = client.declaresDgram && client.dgramConn != nil && client.dgramConn.SupportsDatagram()
+		client.dgramReady.Store(clientDeclaresDgram(req.Caps) && client.dgramConn != nil && client.dgramConn.SupportsDatagram())
 		client.supportsStickyCode = req.SupportsStickyCode
 		client.requestCode = req.RequestCode
 		client.reuseToken = req.ReuseToken
@@ -1334,8 +1333,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 		client.Version = sanitizePeerString(req.Version)
 		client.Host = sanitizePeerString(req.Host)
 		client.supportsUpdateNotice = req.SupportsUpdateNotice
-		client.declaresDgram = clientDeclaresDgram(req.Caps)
-		client.dgramReady = client.declaresDgram && client.dgramConn != nil && client.dgramConn.SupportsDatagram()
+		client.dgramReady.Store(clientDeclaresDgram(req.Caps) && client.dgramConn != nil && client.dgramConn.SupportsDatagram())
 		client.directoryPos = clientDirectoryPosition(req.DirectorySerial, req.DirectoryKeySerial)
 		return s.handleJoin(client, req)
 	case proto.MsgTunnelData, proto.MsgHeartbeat, proto.MsgPeerAddrAdvertise, proto.MsgP2PConnected,

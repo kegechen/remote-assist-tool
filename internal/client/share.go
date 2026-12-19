@@ -1952,12 +1952,14 @@ func (x *shareDatagramSender) SendDatagram(p []byte) error {
 	return x.s.client.SendDatagram(p)
 }
 
-// p2pDatagramConn 返回当前可用（未关闭）的 P2P 工具隧道；没有或已关闭返回 nil。
+// p2pDatagramConn 返回当前可用（未关闭）且为「P2P 直连」的工具隧道；没有、已关闭或走的是
+// UDP 中继（仍经服务器两跳且受 relay UDP 中继的每 IP 包率限制）都返回 nil，让数据报走
+// relay QUIC 专用转发路径（那边有按会话调好的数据报限速）。
 func (s *ShareMode) p2pDatagramConn() *P2PConn {
 	s.p2pMu.Lock()
 	pc := s.p2pToolConn
 	s.p2pMu.Unlock()
-	if pc == nil || !pc.Alive() {
+	if pc == nil || !pc.Alive() || pc.tunnel == nil || pc.tunnel.Path() != proto.P2PPathDirect {
 		return nil
 	}
 	return pc

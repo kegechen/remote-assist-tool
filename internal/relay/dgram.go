@@ -25,12 +25,13 @@ const (
 	// 1028B，留出余量到 1200B；更大的当作异常直接丢弃，避免转发放大或打满对端队列。
 	maxRelayDgramSize = 1200
 
-	// 令牌桶默认值（每连接）：约 8 MiB/s、16 MiB 突发；包数 ~3000/s、突发 6000。
-	// 覆盖 4K 24 Mbps + 25% FEC 的峰值（~3.75 MiB/s）还有余量，同时挡住失控客户端。
+	// 令牌桶默认值（每连接）：约 8 MiB/s（64 Mbps）、16 MiB 突发；包数 6000/s、突发 12000。
+	// 覆盖 4K 24 Mbps 60fps + 25% FEC 的峰值（~3750 包/s、~3.75 MiB/s；关键帧还要突发几百包）
+	// 并留余量，同时挡住失控客户端。
 	dgramRateBytes  = 8 << 20
 	dgramBurstBytes = 16 << 20
-	dgramRatePPS    = 3000
-	dgramBurstPPS   = 6000
+	dgramRatePPS    = 6000
+	dgramBurstPPS   = 12000
 )
 
 // relayCaps 返回本 relay 的能力通告（放进 RegisterResponse/JoinResponse/SessionReady）。
@@ -56,7 +57,7 @@ func clientDeclaresDgram(caps []string) bool {
 // sessionDatagramReady 汇总本会话是否满足转发条件：两端连接都声明了 quic_datagram 且
 // 实际支持 QUIC 数据报。nil 连接一律按不支持处理。
 func sessionDatagramReady(a, b *ClientConn) bool {
-	return a != nil && b != nil && a.dgramReady && b.dgramReady
+	return a != nil && b != nil && a.dgramReady.Load() && b.dgramReady.Load()
 }
 
 // dgramLimiter 简单的双维度令牌桶（字节 + 包数），只在数据报循环单 goroutine 里用，无需加锁。
@@ -104,8 +105,7 @@ func (s *Server) serveDgramLoop(ctx context.Context, client *ClientConn, dc quic
 			s.dgramDrop.Add(1)
 			continue
 		}
-		// dgramReady 在读循环把连接发布进会话前写入，之后不再变；此处无锁读安全。
-		if !client.dgramReady {
+		if !client.dgramReady.Load() {
 			s.dgramDrop.Add(1)
 			continue
 		}
@@ -115,7 +115,7 @@ func (s *Server) serveDgramLoop(ctx context.Context, client *ClientConn, dc quic
 			continue
 		}
 		peer, _, _ := s.sessions.findPeerTraffic(client.ID)
-		if peer == nil || !peer.dgramReady || peer.dgramConn == nil {
+		if peer == nil || !peer.dgramReady.Load() || peer.dgramConn == nil {
 			s.dgramDrop.Add(1)
 			continue
 		}
