@@ -369,7 +369,9 @@ func (d *Daemon) RunLoop(ctx context.Context) {
 					v.(context.CancelFunc)()
 				}
 			case proto.MsgDeskReport:
-				go d.handleDeskReport(msg)
+				// 同步处理：反馈是累计计数（按差值算窗口），乱序转发会让增量失真；且逐条起
+				// goroutine 在异常流量下会放大成并发压力。处理本身只是一次 AEAD + JSON 解析。
+				d.handleDeskReport(msg)
 			}
 		}
 	}
@@ -661,13 +663,13 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
 	s.repSeen = true
-	var dOK, dBad uint32
-	if body.FramesOK >= s.repLastOK {
-		dOK = body.FramesOK - s.repLastOK
+	// 报告经可靠连接到达但可能跨通道（P2P/relay 切换）迟到：累计计数比已看到的还小就是旧报告，
+	// 忽略它，避免把"上一份"差值再算一遍导致坏帧率虚高或回落。
+	if body.FramesOK < s.repLastOK || body.FramesBad < s.repLastBad {
+		return
 	}
-	if body.FramesBad >= s.repLastBad {
-		dBad = body.FramesBad - s.repLastBad
-	}
+	dOK := body.FramesOK - s.repLastOK
+	dBad := body.FramesBad - s.repLastBad
 	s.repLastOK, s.repLastBad = body.FramesOK, body.FramesBad
 	total := int(dOK) + int(dBad)
 	cur := int(s.dgramParity.Load())

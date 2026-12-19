@@ -455,8 +455,9 @@ func TestMultiRelayDefaultTCPBlackholeNoQUIC(t *testing.T) {
 	b.assertNotBanned(t)
 }
 
-// TestMultiRelayDefaultTCPBlackholeWithQUIC 默认节点 A 的 TCP 前面是下行黑洞，同一端口的 QUIC（UDP）是通的（线上那次的情况）：
-// share 改用 QUIC 留在 A 上，不显示 TCP 上那个用不了的码，也不换节点；help 只给码，TCP 加入确认不了后改用 QUIC 连上。
+// TestMultiRelayDefaultTCPBlackholeWithQUIC 默认节点 A 的 TCP 前面是下行黑洞，同一端口的 QUIC（UDP）是通的：
+// auto 现在同时拨 TCP 与 QUIC，QUIC 直接完成注册并留在 A 上，不显示 TCP 上那个用不了的码，也不换节点；
+// help 同样经 QUIC 加入。
 func TestMultiRelayDefaultTCPBlackholeWithQUIC(t *testing.T) {
 	remoteBin, relayBin := taggedBins(t)
 	root := t.TempDir()
@@ -477,11 +478,7 @@ func TestMultiRelayDefaultTCPBlackholeWithQUIC(t *testing.T) {
 	if !strings.HasPrefix(code, "A") {
 		t.Fatalf("A 的 QUIC 是通的，share 应改用 QUIC 留在 A 上，码却是 %s:\n%s", code, sh.out.String())
 	}
-	if hole.dropped.Load() == 0 {
-		t.Errorf("代理没有丢过下行数据，没模拟出黑洞")
-	}
 	out := sh.out.String()
-	wantContains(t, "share 输出", out, "TCP 连接收不到它发回的数据，之后连它先走 QUIC（UDP）")
 	if strings.Contains(out, "已改用节点") {
 		t.Errorf("QUIC 通时不该换节点:\n%s", out)
 	}

@@ -102,6 +102,22 @@ func TestRelayForwardsQUICDatagramBetweenPeers(t *testing.T) {
 	if string(got) != string(msg) {
 		t.Fatalf("help 收到 %q，期望 %q", got, msg)
 	}
+	// 桌面分片实际尺寸（deskfec.HeaderSize+ShardPayloadSize = 1028B）：必须能原样穿过 relay
+	// 转发而不触发 DatagramTooLarge（验证关 PMTUD 后 1280 MTU 的余量够用）。
+	big := make([]byte, 1028)
+	for i := range big {
+		big[i] = byte(i * 3)
+	}
+	if err := shareDC.SendDatagram(big); err != nil {
+		t.Fatalf("share SendDatagram(1028B): %v", err)
+	}
+	got, err = recvDatagram(t, helpDC, 3*time.Second)
+	if err != nil {
+		t.Fatalf("help 未收到 1028B 数据报: %v", err)
+	}
+	if string(got) != string(big) {
+		t.Fatalf("1028B 数据报内容不符（%d 字节）", len(got))
+	}
 	// help → share（反方向同样转发，后续反馈若走数据报也能用）
 	back := []byte("report-from-help")
 	if err := helpDC.SendDatagram(back); err != nil {
