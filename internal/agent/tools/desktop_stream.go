@@ -480,7 +480,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 
 	fc := newFrameCache()
 	defer fc.close()
-	fk := frameKey{a.Display, a.MaxWidth, a.Quality}
+	fk := frameKey{a.Display, a.MaxWidth, a.Quality, ""}
 	frameInterval := time.Second / time.Duration(a.MaxFPS)
 
 	// 按客户端声明顺序筛选视频编码候选（例如 ["h265", "h264", "jpeg"]）

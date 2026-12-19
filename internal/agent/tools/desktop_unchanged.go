@@ -60,8 +60,10 @@ func hashRow(p []byte) uint64 {
 }
 
 // frameKey 某显示器的编码参数；参数变了对端手里的旧帧就不能代替新帧。
+// region 是归一化裁剪区域的 key（整屏为空）：不同裁剪区域各自一份状态，不能互相冒充。
 type frameKey struct {
 	display, maxWidth, quality int
+	region                     string
 }
 
 type frameState struct {

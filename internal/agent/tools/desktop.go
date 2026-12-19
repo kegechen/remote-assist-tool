@@ -19,11 +19,16 @@ const (
 	desktopDefaultMaxWidth = 1280
 	desktopMinMaxWidth     = 160
 	desktopDefaultQuality  = 60
+	// desktopCaptureDefaultQuality screen_capture 的默认 JPEG 质量。比推流默认的 60 高：
+	// Agent 读图以文字为主，q60 的字边已明显发糊；截图是一次性调用，多几十 KB 值得。
+	desktopCaptureDefaultQuality = 80
 	// desktopMaxJPEGBytes 单帧 JPEG 上限。relay 单条消息上限 4 MiB，base64 后膨胀约 1/3，
 	// 这里留足余量；超限时自动降质量重编。
 	desktopMaxJPEGBytes = 1 << 20
 	desktopMaxEvents    = 200
-	desktopMaxTextLen   = 4096
+	// desktopMaxTextLen 单次 text 事件的 UTF-8 字节上限。长文本走剪贴板粘贴，不再
+	// 逐字 SendInput，上限从 4 KiB 提上来才能真的粘贴长段代码/日志。
+	desktopMaxTextLen = 64 * 1024
 )
 
 // ErrDesktopDisabled 对端未用 --enable-desktop 启动时返回。
@@ -98,6 +103,12 @@ type ScreenCaptureArgs struct {
 	Display  int `json:"display,omitempty"`
 	MaxWidth int `json:"max_width,omitempty"`
 	Quality  int `json:"quality,omitempty"`
+	// Region 只截取所选显示器的这一块（归一化 0..1，与 input 事件坐标同一语义）。
+	// 与 Window 互斥。
+	Region *CaptureRegion `json:"region,omitempty"`
+	// Window 只截取该顶层窗口（id 取自 list_windows；仅保证同会话内有效）。
+	// 返回的 Width/Height 是窗口（与显示器相交部分）的尺寸；与 Region 互斥。
+	Window string `json:"window,omitempty"`
 	// Since 上一帧返回的 seq（可选）。画面与编码参数都没变时只回 {unchanged:true,seq}，不编码不传 JPEG。
 	// 旧版调用方不传，行为不变。
 	Since uint64 `json:"since,omitempty"`
@@ -127,7 +138,12 @@ type ScreenCaptureResult struct {
 	Y       int  `json:"y,omitempty"`
 	CanvasW int  `json:"canvas_w,omitempty"`
 	CanvasH int  `json:"canvas_h,omitempty"`
-	ProcMS  int  `json:"proc_ms"` // 被控端处理耗时（抓屏+缩放+编码），前端据此把它从网络时延里剔除
+	// Region 是本次实际生效的裁剪区域（归一化，相对所选显示器）。未裁剪时省略。
+	// 调 input 时把这个 region 原样带上，事件坐标就是相对这张截图的。
+	Region *CaptureRegion `json:"region,omitempty"`
+	// Window 是请求里带的窗口 id（仅回显）。
+	Window string `json:"window,omitempty"`
+	ProcMS int    `json:"proc_ms"` // 被控端处理耗时（抓屏+缩放+编码），前端据此把它从网络时延里剔除
 }
 
 type ScreenCaptureTool struct {
@@ -171,10 +187,32 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 		a.MaxWidth = desktopMinMaxWidth
 	}
 	if a.Quality == 0 {
-		a.Quality = desktopDefaultQuality
+		a.Quality = desktopCaptureDefaultQuality
 	}
 	if a.Quality < 1 || a.Quality > 100 {
 		return nil, errors.New("invalid args: quality must be 1..100")
+	}
+	if a.Region != nil && a.Window != "" {
+		return nil, errors.New("invalid args: region and window are mutually exclusive")
+	}
+	var region *CaptureRegion
+	if a.Region != nil {
+		r := *a.Region
+		if err := r.validate(); err != nil {
+			return nil, fmt.Errorf("invalid args: region: %w", err)
+		}
+		region = &r
+	}
+	if a.Window != "" {
+		r, err := resolveWindowRegion(ops, a.Display, a.Window)
+		if err != nil {
+			return nil, err
+		}
+		region = &r
+	}
+	regionKey := ""
+	if region != nil {
+		regionKey = region.key()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -182,7 +220,7 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 	if t.frames == nil { // 兼容直接构造 ScreenCaptureTool{} 的用法（测试）
 		t.frames = newFrameCache()
 	}
-	fk := frameKey{a.Display, a.MaxWidth, a.Quality}
+	fk := frameKey{a.Display, a.MaxWidth, a.Quality, regionKey}
 	// 负数表示「不等待」，按 0 处理；不能钳到上限，否则传 wait:-1 的调用方会被挂起 2 秒。
 	if a.Wait < 0 {
 		a.Wait = 0
@@ -217,6 +255,13 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 		}
 		if err != nil {
 			return nil, fmt.Errorf("capture failed: %w", err)
+		}
+		if region != nil {
+			// 裁剪之后与整屏 prevImg/dirty 不再同一坐标系：退回整幅哈希（frameKey 已带
+			// region，换区域会重置变化检测状态，不会用旧区域的状态冒充新区域）。
+			img = cropCaptureRegion(img, *region)
+			prevImg = nil
+			dirty = image.Rectangle{}
 		}
 		tm.mark("capture")
 		n = 1
@@ -271,7 +316,7 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 		res, err := json.Marshal(ScreenCaptureResult{
 			Format: "jpeg", ScreenWidth: rect.Dx(), ScreenHeight: rect.Dy(), Displays: n,
 			Seq: seq, Unchanged: true, ProcMS: int(time.Since(began).Milliseconds()),
-			Waited: waited, WaitMS: waitMS,
+			Waited: waited, WaitMS: waitMS, Region: region, Window: a.Window,
 		})
 		tm.flush(len(res))
 		return res, err
@@ -291,6 +336,7 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 				Format: "jpeg", Width: dr.Dx(), Height: dr.Dy(), ScreenWidth: rect.Dx(), ScreenHeight: rect.Dy(),
 				Displays: n, Data: data, Seq: seq, ProcMS: int(time.Since(began).Milliseconds()),
 				Waited: waited, WaitMS: waitMS, Delta: true, X: dr.Min.X, Y: dr.Min.Y, CanvasW: dw, CanvasH: dh,
+				Region: region, Window: a.Window,
 			})
 			tm.mark("json")
 			tm.flush(len(res))
@@ -308,7 +354,7 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 		Format: "jpeg", Width: out.Bounds().Dx(), Height: out.Bounds().Dy(),
 		ScreenWidth: rect.Dx(), ScreenHeight: rect.Dy(), Displays: n, Data: data,
 		Seq: seq, ProcMS: int(time.Since(began).Milliseconds()),
-		Waited: waited, WaitMS: waitMS,
+		Waited: waited, WaitMS: waitMS, Region: region, Window: a.Window,
 	})
 	tm.mark("json")
 	tm.flush(len(res))
@@ -356,6 +402,9 @@ type InputEvent struct {
 type InputArgs struct {
 	Display int          `json:"display,omitempty"`
 	Events  []InputEvent `json:"events"`
+	// Region 事件坐标相对所选显示器的这一块（归一化 0..1），与 screen_capture 的
+	// region 成对使用：把截图返回的 region 原样带上，图上的位置比例直接填进 x/y。
+	Region *CaptureRegion `json:"region,omitempty"`
 }
 
 type InputResult struct {
@@ -412,6 +461,14 @@ func (t *InputTool) Run(ctx context.Context, raw json.RawMessage, _ agent.Stream
 	if a.Display < 0 {
 		return nil, errors.New("invalid args: display must be >= 0")
 	}
+	var region *CaptureRegion
+	if a.Region != nil {
+		r := *a.Region
+		if err := r.validate(); err != nil {
+			return nil, fmt.Errorf("invalid args: region: %w", err)
+		}
+		region = &r
+	}
 	// 先整体校验再执行，避免执行到一半才发现后面的事件非法。
 	needBounds := false
 	for i, ev := range a.Events {
@@ -434,6 +491,10 @@ func (t *InputTool) Run(ctx context.Context, raw json.RawMessage, _ agent.Stream
 		var err error
 		if rect, err = ops.Bounds(a.Display); err != nil {
 			return nil, fmt.Errorf("display bounds: %w", err)
+		}
+		if region != nil {
+			// 把事件坐标改映射到 region 对应的物理子矩形：模型拿到的就是「截图坐标系」。
+			rect = region.subRect(rect)
 		}
 	}
 	applied := 0
@@ -563,6 +624,20 @@ func validateEvent(ev InputEvent) error {
 		return fmt.Errorf("unknown event type %q", ev.Type)
 	}
 	return nil
+}
+
+// shouldPasteText 决定一次 text 事件走剪贴板粘贴还是逐字注入：
+// 短 ASCII 逐字更快且零副作用；长文本（>24 字节）、多行、制表或非 ASCII（中文等）走粘贴。
+func shouldPasteText(s string) bool {
+	if len(s) > 24 {
+		return true
+	}
+	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\t' || r > 0x7F {
+			return true
+		}
+	}
+	return false
 }
 
 func normButton(b string) (string, error) {

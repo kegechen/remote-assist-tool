@@ -118,7 +118,7 @@ Cursor、Trae、Cline 等大多沿用与 Claude Code 相同的 `mcpServers` JSON
 | 工具 | 必填 | 常用可选 | 说明 |
 |---|---|---|---|
 | `connect` | `code` | `server`, `no_auth`, `min_proto` | 配对，必须**最先调用** |
-| `exec` | `argv` | `cwd`, `timeout_ms`, `max_output_bytes` | **不经过 shell**：管道、重定向、`cd`/`dir` 等内建命令要显式包一层 `["sh","-c","..."]` 或 `["powershell","-NoProfile","-Command","..."]`；输出默认每流 32 KiB，保留首尾 |
+| `exec` | `argv` | `cwd`, `timeout_ms`, `max_output_bytes`, `detach` | **不经过 shell**：管道、重定向、`cd`/`dir` 等内建命令要显式包一层 `["sh","-c","..."]` 或 `["powershell","-NoProfile","-Command","..."]`；输出默认每流 32 KiB，保留首尾；`detach=true` 后台启动，立即返回 `pid` 与 `log_path`（不随调用结束被杀，超时忽略） |
 | `read_file` | `path` | `offset`, `length`, `as_text` | 默认 64 KiB/次，最大 1 MiB；`offset += bytes_len` 循环到 `eof=true` |
 | `write_file` | `path`, `content` | `create`, `append` | 写小段内容（base64）；新建文件需 `create=true`，传本地文件用 `upload_file` |
 | `upload_file` | `local_path`, `remote_path` | `offset` | 本地 → 远端，512 KiB 分块，自动重试，可断点续传 |
@@ -129,6 +129,10 @@ Cursor、Trae、Cline 等大多沿用与 Claude Code 相同的 `mcpServers` JSON
 | `grep` | `pattern` | `root`, `glob`, `ignore_case`, `max_matches` | 正则搜索，默认最多 1000 条 |
 | `process_list` | - | `filter`, `max_count` | 默认最多 50 个 |
 | `tail_log` | `path` | `lines` | 默认 100 行，上限 64 KiB（保留最新） |
+| `screen_capture` | - | `display`, `max_width`, `quality`, `region`, `window`, `since` | 需被控端 `--enable-desktop`；默认 1280 宽 / q80；`region`（归一化 x/y/w/h）或 `window`（取自 `list_windows`）可只截局部并回显 `region` |
+| `input` | `events` | `display`, `region` | 坐标归一化 0..1；带上 `screen_capture` 回显的 `region` 时坐标相对该截图；`text` 长文本/多行/非 ASCII 走剪贴板粘贴并恢复原内容（失败回退逐字），上限 64 KiB |
+| `list_windows` | - | - | Windows / Linux X11；无交互桌面时可能带 `env: locked|headless` |
+| `focus_window` | `id` | - | `id` 取自同会话 `list_windows`；会切前台 |
 
 **远端 `share` 的护栏**（决定上述工具能做什么）：
 

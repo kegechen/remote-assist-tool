@@ -8,6 +8,11 @@ import (
 	"syscall"
 )
 
+// configureDetached 为 exec detach 的后台进程设置平台属性：自成进程组，不随父进程结束而被带走。
+func configureDetached(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
 // configureProcessGroup 让子进程自成一个进程组，并把 CommandContext 的取消动作从
 // 「杀直接子进程」换成「杀整个进程组」。
 //

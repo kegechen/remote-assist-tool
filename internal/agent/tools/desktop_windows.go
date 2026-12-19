@@ -527,6 +527,11 @@ func platformDesktopOps() *DesktopOps {
 		Text: func(s string) error {
 			var err error
 			winInputLane.do(func() {
+				// 长文本/多行/非 ASCII 走剪贴板粘贴（粘完恢复原内容）；粘贴不可用（剪贴板被
+				// 非文本占用、打开失败、粘贴键失败）时退回逐字 SendInput，保证总能输入。
+				if shouldPasteText(s) && winPasteText(s) == nil {
+					return
+				}
 				err = winText(s)
 			})
 			return err

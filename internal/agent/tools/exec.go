@@ -23,6 +23,9 @@ type ExecArgs struct {
 	MaxOutputBytes int               `json:"max_output_bytes,omitempty"`
 	Stream         bool              `json:"stream,omitempty"`
 	StdinBytes     []byte            `json:"stdin,omitempty"`
+	// Detach 后台启动：不等命令结束，立刻返回 pid 与日志文件路径（log_path）。
+	// 不设超时、不随本次调用结束被杀；后续用 tail_log/read_file 看输出，process_kill 结束。
+	Detach bool `json:"detach,omitempty"`
 }
 
 type ExecResult struct {
@@ -35,6 +38,10 @@ type ExecResult struct {
 	// 这类失败下 exit_code=-1、stderr 为空，若不单独暴露，调用方只看到 exit -1、
 	// 完全不知道为什么——终端里敲 pwd/ls 就是栽在这。命令正常跑完（含非零退出）时为空。
 	Error string `json:"error,omitempty"`
+	// 以下三个字段仅 Detach=true 时出现：命令在后台继续运行，exit_code 为 0 但无意义。
+	Detached bool   `json:"detached,omitempty"`
+	PID      int    `json:"pid,omitempty"`
+	LogPath  string `json:"log_path,omitempty"`
 }
 
 const execDefaultMaxOutput = 32 * 1024 // 32 KiB per stream
@@ -66,10 +73,16 @@ func (e *ExecTool) Run(ctx context.Context, raw json.RawMessage, sink agent.Stre
 	if len(a.Argv) == 0 {
 		return nil, fmt.Errorf("argv required")
 	}
+	if a.Detach && a.Stream {
+		return nil, fmt.Errorf("bad args: detach and stream are mutually exclusive")
+	}
 	if e.sb != nil {
 		if err := e.sb.CheckExec(a.Argv); err != nil {
 			return nil, err
 		}
+	}
+	if a.Detach {
+		return e.runDetached(a)
 	}
 	timeout := defaultExecTimeout
 	if a.TimeoutMs > 0 {
@@ -157,6 +170,72 @@ func (e *ExecTool) Run(ctx context.Context, raw json.RawMessage, sink agent.Stre
 		StderrTruncated: stderrTrunc,
 		Error:           startErr,
 	})
+}
+
+// runDetached 后台启动命令，stdout/stderr 写入临时日志文件，立刻返回 pid 与 log_path。
+// 不设超时、不随本次工具调用结束被杀（父进程只负责启动后 Release）；输出不回流，
+// 调用方后续用 tail_log / read_file 看 log_path，用 process_kill 结束。
+func (e *ExecTool) runDetached(a ExecArgs) (json.RawMessage, error) {
+	logFile, err := os.CreateTemp(e.sb.TempDir(), "remote-assist-exec-*.log")
+	if err != nil {
+		return nil, fmt.Errorf("create log file: %w", err)
+	}
+	logPath := logFile.Name()
+	cmd := exec.Command(a.Argv[0], a.Argv[1:]...)
+	configureDetached(cmd)
+	if a.Cwd != "" {
+		cmd.Dir = a.Cwd
+	}
+	if len(a.Env) > 0 {
+		envv := append([]string{}, os.Environ()...)
+		for k, v := range a.Env {
+			envv = append(envv, k+"="+v)
+		}
+		cmd.Env = envv
+	}
+	// stdin 写成临时文件再用 *os.File 交给子进程：os/exec 对非 *os.File 的 Stdin 会起一个
+	// 拷贝 goroutine，而 detached 进程不 Wait，那个 goroutine 会一直挂到子进程退出。
+	var stdinFile *os.File
+	if len(a.StdinBytes) > 0 {
+		f, ferr := os.CreateTemp("", "remote-assist-exec-stdin-*.bin")
+		if ferr != nil {
+			_ = logFile.Close()
+			_ = os.Remove(logPath)
+			return nil, fmt.Errorf("create stdin file: %w", ferr)
+		}
+		_, werr := f.Write(a.StdinBytes)
+		if werr == nil {
+			_, werr = f.Seek(0, 0)
+		}
+		if werr != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			_ = logFile.Close()
+			_ = os.Remove(logPath)
+			return nil, fmt.Errorf("write stdin file: %w", werr)
+		}
+		stdinFile = f
+		cmd.Stdin = f
+	}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	startErr := cmd.Start()
+	if stdinFile != nil {
+		// 父进程侧句柄用完即关（字节已落盘，子进程已继承），顺手删掉临时文件。
+		_ = stdinFile.Close()
+		_ = os.Remove(stdinFile.Name())
+	}
+	if startErr != nil {
+		_ = logFile.Close()
+		_ = os.Remove(logPath)
+		return nil, fmt.Errorf("start detached: %w", startErr)
+	}
+	pid := cmd.Process.Pid
+	_ = logFile.Close()
+	// 用后台 Wait 回收进程（不是 Release）：Release 在 Unix 上不 wait，后台进程退出后会留
+	// 僵尸直到 share 进程结束；Wait 在 goroutine 里只负责收尸，不会把进程拉回前台。
+	go func() { _ = cmd.Wait() }()
+	return json.Marshal(ExecResult{ExitCode: 0, Detached: true, PID: pid, LogPath: logPath})
 }
 
 // execStreamChunk 单个流式帧的读缓冲上限。管道有多少读多少，所以它只是上限而非攒够

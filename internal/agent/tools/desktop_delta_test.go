@@ -84,7 +84,7 @@ func TestDeltaCanvasAlwaysConverges(t *testing.T) {
 		const W, H, MAXW = 400, 300, 200
 		cur := randImg(r, W, H)
 		c := newFrameCache()
-		key := frameKey{0, MAXW, 70}
+		key := frameKey{0, MAXW, 70, ""}
 		dw, dh := scaledSize(W, H, MAXW)
 		seq, _, _, _ := c.checkDelta(key, computeTiles(cur), cur, 0)
 		canvas := scaleRect(cur, dw, dh, image.Rect(0, 0, dw, dh))

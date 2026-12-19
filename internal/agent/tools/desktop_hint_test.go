@@ -38,7 +38,7 @@ func TestComputeTilesHintedEqualsFull(t *testing.T) {
 func TestGridForIgnoresMismatchedPrev(t *testing.T) {
 	r := rand.New(rand.NewSource(9))
 	c := newFrameCache()
-	k := frameKey{0, 200, 70}
+	k := frameKey{0, 200, 70, ""}
 	a := randImg(r, 300, 200)
 	c.checkDelta(k, computeTiles(a), a, 0)
 	other := randImg(r, 300, 200) // 与缓存无关的图像，却被声称是 prev

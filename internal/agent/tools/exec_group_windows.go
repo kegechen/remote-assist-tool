@@ -15,6 +15,13 @@ import (
 // 取消路径被一个卡住的系统工具反过来拖住。
 const taskkillTimeout = 5 * time.Second
 
+// configureDetached 为 exec detach 的后台进程设置平台属性：不弹窗口、自成进程组/会话，
+// 不随父进程或本次工具调用结束而被带走。
+func configureDetached(cmd *exec.Cmd) {
+	// CREATE_NO_WINDOW 避免弹黑窗；CREATE_NEW_PROCESS_GROUP 让后台进程不受父进程控制台事件影响。
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000 | 0x00000200}
+}
+
 // configureProcessGroup 把 CommandContext 的取消动作从「杀直接子进程」换成「杀整棵
 // 进程树」。
 //

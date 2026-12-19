@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -36,6 +37,18 @@ func NewSandbox(cfg SandboxConfig) *Sandbox {
 		}
 	}
 	return sb
+}
+
+// TempDir 返回文件工具（read_file / tail_log）读得到的临时目录：配了 --root 时落在 root
+// 下的子目录，否则用系统临时目录。exec detach 的日志写在这里，Agent 才能用 tail_log 读回。
+func (s *Sandbox) TempDir() string {
+	if s != nil && s.restricted && s.root != "" {
+		d := filepath.Join(s.root, ".remote-assist-tmp")
+		if err := os.MkdirAll(d, 0o700); err == nil {
+			return d
+		}
+	}
+	return os.TempDir()
 }
 
 // ResolvePath 校验并返回规范化路径；不存在的目标走父目录解析（write 路径）。
