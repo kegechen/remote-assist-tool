@@ -98,6 +98,15 @@ func TestChunkSinkDesktopDatagramPath(t *testing.T) {
 		if err := s.Send("desktop", f); err != nil {
 			t.Fatal(err)
 		}
+		// 每帧被 pacer 取走后再发下一帧：真实推流按帧间隔到达，测试连发 3 帧会超过
+		// 队列深度 2，最旧帧按设计（保最新低延迟）丢弃；这样写也对慢 CI 调度稳定。
+		deadline := time.Now().Add(2 * time.Second)
+		for len(s.dgramCh) > 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("pacer 未取走数据报帧")
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 	if err := s.Finish(); err != nil {
 		t.Fatal(err)

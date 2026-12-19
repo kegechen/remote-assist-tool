@@ -47,7 +47,8 @@ func expectIdleClosed(t *testing.T, done chan ptyOpenResult) {
 		if out.Reason != "idle" {
 			t.Fatalf("reason=%q 期望 idle", out.Reason)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
+		// 给慢 CI 机留余量（5ms 的检查周期在满载 Windows runner 上可能被调度延迟数秒）。
 		t.Fatal("空闲超时后会话未被回收")
 	}
 }
