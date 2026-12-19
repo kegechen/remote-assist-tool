@@ -1,9 +1,9 @@
 // Package skill 负责把给 AI Agent 看的 SKILL.md 安装到本机常见 Agent 的 skills 目录
 // （Claude Code 的 ~/.claude/skills、Codex 的 ~/.agents/skills）。
 //
-// 与 remote-control 的 term/skill.rs 对应：装了 MCP server 之后 Agent 还需要一份「什么时候
-// 用、怎么用、结果能证明什么」的说明书，否则模型会拿坐标点击硬猜界面、或把回执当结果。
-// SKILL.md 里写的是本机可执行文件路径，所以内容随路径变化；Status 据此判断要不要更新。
+// 装了 MCP server 之后 Agent 还需要一份「什么时候用、怎么用、结果能证明什么」的说明书，
+// 否则模型会拿坐标点击硬猜界面、或把回执当结果。SKILL.md 里写的是本机可执行文件路径，
+// 所以内容随路径变化；Status 据此判断要不要更新。
 package skill
 
 import (

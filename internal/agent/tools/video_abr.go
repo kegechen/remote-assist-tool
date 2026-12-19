@@ -6,7 +6,7 @@ import "time"
 // sink.Send 拖住，说明链路带宽或对端消费跟不上。它不依赖协议改动，也不用等前端发现帧率
 // 掉了再重开整条流。
 //
-// 与 remote-control 的 AutoSize 同思路的滞回：
+// 滞回规则：
 //   - 单帧阻塞超过 stallFrame 记一次拥塞；evalWindow 内的拥塞累计到 cutStrikes 才降档；
 //   - 两次变更至少隔 minCutGap，避免编码器反复重建；
 //   - 持续 growAfter 无阻塞才回升一档。
