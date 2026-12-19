@@ -126,6 +126,10 @@ type Daemon struct {
 	dgramMu sync.RWMutex
 	dgram   DatagramSender
 
+	// reportSinks 进行中的调用 ID → *chunkSink：接收 help 的 MsgDeskReport 反馈（数据报
+	// 丢帧率/停摆），交给对应 sink 调 FEC 与回退可靠流。随调用创建/结束增删。
+	reportSinks sync.Map
+
 	// 换路日志限流：一条出口死掉到 SetLane1(nil) 生效之间，分流仍在继续，
 	// 桌面流每帧都会换路一次。见 noteLaneSwitch。
 	switchMu     sync.Mutex
@@ -364,6 +368,8 @@ func (d *Daemon) RunLoop(ctx context.Context) {
 				if v, ok := d.cancels.Load(c.ID); ok {
 					v.(context.CancelFunc)()
 				}
+			case proto.MsgDeskReport:
+				go d.handleDeskReport(msg)
 			}
 		}
 	}
@@ -377,6 +383,34 @@ func (d *Daemon) RunLoop(ctx context.Context) {
 func isBlankArgs(raw json.RawMessage) bool {
 	s := strings.TrimSpace(string(raw))
 	return s == "" || s == "null"
+}
+
+// handleDeskReport 处理 help 发来的数据报反馈：解密（AAD 绑调用 ID）后交给对应的
+// chunkSink 调 FEC 比例与是否切回可靠流。非本端发起/已结束的调用、验签失败的反馈静默丢弃。
+func (d *Daemon) handleDeskReport(msg *proto.Message) {
+	var r proto.DeskReport
+	if err := proto.DecodePayload(msg, &r); err != nil {
+		return
+	}
+	v, ok := d.reportSinks.Load(r.ID)
+	if !ok {
+		return
+	}
+	sess := d.currentSession()
+	if !sess.Active() {
+		return
+	}
+	plain, err := proto.AEADOpen(&sess.Key, r.Body, proto.DeskReportAAD(r.ID))
+	if err != nil {
+		return
+	}
+	var body proto.DeskReportBody
+	if err := json.Unmarshal(plain, &body); err != nil {
+		return
+	}
+	if sink, ok := v.(*chunkSink); ok && sink != nil {
+		sink.applyDeskReport(body)
+	}
 }
 
 func (d *Daemon) handleReq(parent context.Context, msg *proto.Message) {
@@ -446,6 +480,8 @@ func (d *Daemon) handleReq(parent context.Context, msg *proto.Message) {
 		}
 	}()
 	sink := &chunkSink{daemon: d, id: req.ID, active: requestWantsStream(req.ArgsJSON), dgramAllowed: !requestDisablesDatagram(req.ArgsJSON)}
+	d.reportSinks.Store(req.ID, sink)
+	defer d.reportSinks.Delete(req.ID)
 	start := time.Now()
 	// Dispatch 放 goroutine 里 race 计时器：即便工具阻塞在不响应 ctx 的 I/O，也保证 host
 	// 在 deadline 内拿到响应（deadline_exceeded / cancelled），绝不让其永等。被遗弃的
@@ -588,11 +624,95 @@ type chunkSink struct {
 	// 数据报发送出错后置位，本次调用余下帧改走可靠流（单向回退：可靠流的 Seq 此前没动过，
 	// 接收侧仍把它当成一次干净的可靠流）。dgramSeq 只数数据报路径的帧，与 StreamChunk.Seq 无关。
 	dgramAllowed bool
-	dgramOff     bool
+	dgramOff     atomic.Bool // 发送失败或收到 stalled 反馈后置位：余下帧单向切回可靠流
 	dgramSeq     uint32
 	dgramCh      chan [][]byte
 	dgramDone    chan struct{}
 	dgramErr     atomic.Bool
+	dgramParity  atomic.Int32 // 当前每块校验片数（0 = DefaultParityShards），由反馈自适应
+
+	// 数据报反馈统计（applyDeskReport / DatagramStats 跨 goroutine 访问）。
+	reportMu   sync.Mutex
+	repLastOK  uint32
+	repLastBad uint32
+	repSeen    bool
+	repLoss    float64 // 近期坏帧率 EWMA（%）
+	repClean   int     // 连续干净窗口数（用于回落 FEC）
+}
+
+// DatagramStats 是数据报通道的当前反馈快照（desktop_stream 的 ABR 据此降档）。
+type DatagramStats struct {
+	Active  bool    // 数据报确实在用且已收到反馈
+	LossPct float64 // 近期坏帧率（0..100）
+	Stalled bool    // 对端报告数据报停摆
+}
+
+// DatagramFeedback 可选接口：流 sink 支持数据报反馈时由工具读取（desktop_stream）。
+type DatagramFeedback interface {
+	DatagramStats() DatagramStats
+}
+
+// applyDeskReport 吸收 help 的数据报反馈（累计计数，取差值）：坏帧率上升调高 FEC 校验片
+// 数，连续干净窗口回落；报告 Stalled 则立即把本次调用余下帧切回可靠流（单向回退）。
+func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
+	if body.Stalled {
+		s.dgramOff.Store(true)
+	}
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	s.repSeen = true
+	var dOK, dBad uint32
+	if body.FramesOK >= s.repLastOK {
+		dOK = body.FramesOK - s.repLastOK
+	}
+	if body.FramesBad >= s.repLastBad {
+		dBad = body.FramesBad - s.repLastBad
+	}
+	s.repLastOK, s.repLastBad = body.FramesOK, body.FramesBad
+	total := int(dOK) + int(dBad)
+	cur := int(s.dgramParity.Load())
+	if cur <= 0 {
+		cur = deskfec.DefaultParityShards
+	}
+	next := cur
+	if total > 0 {
+		loss := float64(dBad) / float64(total)
+		s.repLoss = 0.6*s.repLoss + 0.4*loss*100
+		switch {
+		case loss >= 0.25:
+			next = 24
+			s.repClean = 0
+		case loss >= 0.08:
+			if cur < 16 {
+				next = 16
+			}
+			s.repClean = 0
+		default:
+			s.repClean++
+			if s.repClean >= 4 && cur > deskfec.DefaultParityShards {
+				next = cur / 2
+				if next < deskfec.DefaultParityShards {
+					next = deskfec.DefaultParityShards
+				}
+				s.repClean = 0
+			}
+		}
+	}
+	if next != cur {
+		s.dgramParity.Store(int32(next))
+	}
+}
+
+// DatagramStats 实现 agent.DatagramFeedback。
+func (s *chunkSink) DatagramStats() DatagramStats {
+	s.reportMu.Lock()
+	seen, loss := s.repSeen, s.repLoss
+	s.reportMu.Unlock()
+	return DatagramStats{
+		Active:  seen && !s.dgramOff.Load(),
+		LossPct: loss,
+		Stalled: s.dgramOff.Load(),
+	}
 }
 
 // 数据报发送侧参数：队列深度 2 帧（满则丢最旧），pacer 把一帧的分片分成至多 10 批、
@@ -635,15 +755,15 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	// 桌面流视频帧（RATF，非光标）优先走 QUIC 数据报（工具协议 v3）：整帧 AEAD 后按 FEC
 	// 分片，pacer 摊开发送。光标帧仍走可靠流（小，且 KEEP_SHAPE 依赖先后顺序）。
 	isCursor := len(data) >= 4 && data[0] == 'R' && data[1] == 'A' && data[2] == 'T' && data[3] == 'C'
-	if stream == "desktop" && !isCursor && s.dgramAllowed && sess.DeskDatagram && sess.Active() && !s.dgramOff {
+	if stream == "desktop" && !isCursor && s.dgramAllowed && sess.DeskDatagram && sess.Active() && !s.dgramOff.Load() {
 		if s.dgramErr.Load() {
-			s.dgramOff = true
+			s.dgramOff.Store(true)
 		} else if sender := s.daemon.datagramSender(); sender != nil {
 			if s.sendDesktopDatagram(sess, sender, data) {
 				return nil
 			}
 			// 封帧/分片失败：本次调用余下改走可靠流，并让这一帧继续落到下面发出。
-			s.dgramOff = true
+			s.dgramOff.Store(true)
 		}
 	}
 	// 只有桌面推流这种高吞吐流吃多 lane；exec/tail_log 这类输出小而突发，分流反而
@@ -696,7 +816,11 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 // sendDesktopDatagram 把一帧桌面视频帧（36B 帧头 + 编码 payload）封成整帧密文、切成
 // FEC 分片并入队 pacer。返回 true 表示本帧已由数据报路径接管（即使因队列满丢了旧帧）。
 func (s *chunkSink) sendDesktopDatagram(sess proto.Session, sender DatagramSender, data []byte) bool {
-	const k, m = deskfec.DefaultDataShards, deskfec.DefaultParityShards
+	const k = deskfec.DefaultDataShards
+	m := int(s.dgramParity.Load())
+	if m <= 0 {
+		m = deskfec.DefaultParityShards
+	}
 	const overhead = 24 + 16 // XChaCha20-Poly1305：24B nonce + 16B tag
 	cipherLen := len(data) + overhead
 	if cipherLen > deskfec.MaxCipherLen {

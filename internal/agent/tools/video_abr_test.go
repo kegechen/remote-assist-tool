@@ -229,3 +229,33 @@ func TestDesktopStreamABRDropsFPSAtBottomTier(t *testing.T) {
 		t.Fatalf("码率=%d 期望 %d", got, defaultVideoTiers[len(defaultVideoTiers)-1].BitrateBps)
 	}
 }
+
+// 数据报反馈丢帧率驱动的 ABR：坏帧率超阈值持续两拍即降档；低丢帧重置回升平静期；
+// 完全没有反馈（loss=0）不干扰原滞回。
+func TestVideoABRObserveLoss(t *testing.T) {
+	a := newVideoABR(defaultABRConfig())
+	t0 := time.Unix(3000, 0)
+	if act := a.ObserveLoss(10, t0); act != abrHold {
+		t.Fatalf("单拍坏帧不应立刻降档: %v", act)
+	}
+	// 300ms 内的重复调用不重复计数（逐帧调用会被节奏门挡住）。
+	if act := a.ObserveLoss(10, t0.Add(100*time.Millisecond)); act != abrHold {
+		t.Fatalf("节奏门内不应计数: %v", act)
+	}
+	if act := a.ObserveLoss(10, t0.Add(400*time.Millisecond)); act != abrDown {
+		t.Fatalf("持续高坏帧率应降档: %v", act)
+	}
+	a.Applied(t0.Add(400 * time.Millisecond))
+	// 回升需要 growAfter 的平静：持续低丢帧（>0 但低于阈值）不断刷新 lastStall，
+	// 因此 11s 时还不该回升。
+	if act := a.ObserveLoss(1, t0.Add(5*time.Second)); act != abrHold {
+		t.Fatalf("低丢帧不应促降档: %v", act)
+	}
+	if act := a.Observe(0, t0.Add(5*time.Second+11*time.Second)); act != abrHold {
+		t.Fatalf("有丢帧时不应回升: %v", act)
+	}
+	// 从最后一次低丢帧起算满 growAfter 才允许回升。
+	if act := a.Observe(0, t0.Add(5*time.Second+12*time.Second+time.Millisecond)); act != abrUp {
+		t.Fatalf("平静满 growAfter 应回升: %v", act)
+	}
+}

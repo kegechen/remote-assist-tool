@@ -28,6 +28,9 @@ const (
 	MsgToolResp     MessageType = "tool_resp"
 	MsgToolStream   MessageType = "tool_stream"
 	MsgToolCancel   MessageType = "tool_cancel"
+	// MsgDeskReport 是 help 端对桌面流数据报通道的周期反馈（工具协议 v3；只在会话启用
+	// 数据报时发送，靠 relay 2.0 的 dgram_fwd 能力门控，旧 relay 不会遇到它）。
+	MsgDeskReport MessageType = "desk_report"
 
 	// MsgP2PResumeAck share 接受续会话后经 P2P 隧道回给 help 的确认（载荷 P2PResumeAck）。
 	//
@@ -282,6 +285,25 @@ type PeerAddrReady struct {
 	IsShare         bool   `json:"is_share"`                // true if this is for the share side
 	SameNetwork     bool   `json:"same_network,omitempty"`  // 两端是否在同一网络
 	PeerNATType     string `json:"peer_nat_type,omitempty"` // 对端 NAT 类型
+}
+
+// DeskReport 是 help 端发给 share 端的桌面流数据报反馈（工具协议 v3）。ID 明文用于路由，
+// Body 用 DeskReportAAD(ID) 加封的 JSON（DeskReportBody）——AAD 绑死调用 ID，防改挂。
+type DeskReport struct {
+	ID   uint64 `json:"id"`
+	Body []byte `json:"body"`
+}
+
+// DeskReportBody 是反馈明细（累计计数，丢一份报告可由差值自愈）。Stalled 表示「启用数据报
+// 但已经收不到完整帧」：share 收到后把本次调用余下帧切回可靠流。
+type DeskReportBody struct {
+	FramesOK      uint32 `json:"frames_ok"`
+	FramesBad     uint32 `json:"frames_bad"`
+	ShardsRecv    uint32 `json:"shards_recv"`
+	ShardsMissing uint32 `json:"shards_missing"`
+	Bytes         uint64 `json:"bytes"`
+	Stalled       bool   `json:"stalled,omitempty"`
+	TsMs          int64  `json:"ts_ms,omitempty"`
 }
 
 // P2PConnected 打通 P2P 隧道后告诉 relay（MsgP2PConnected）。

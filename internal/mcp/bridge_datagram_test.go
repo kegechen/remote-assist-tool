@@ -186,12 +186,19 @@ func TestBridgeSetDatagramLoopAndCancel(t *testing.T) {
 
 	frame := makeDesktopFrame("loop", 900)
 	delivered := make(chan []byte, 1)
+	gotOne := make(chan struct{})
 	go func() {
 		req := <-conn.sent
 		var r proto.ToolReq
 		proto.DecodePayload(req, &r)
 		for _, dg := range sealDesktopDatagramFrame(t, &key, r.ID, 1, frame) {
 			recv.ch <- dg
+		}
+		// 等数据报真的交付到回调之后再收尾：ToolResp 一到 bridge 就注销该调用的重组器，
+		// 收尾太早会让还在途的数据报被丢（真实链路里收尾总在最后，不会与首帧竞争）。
+		select {
+		case <-gotOne:
+		case <-time.After(2 * time.Second):
 		}
 		br.HandleInbound(sealFin(t, r.ID, 0))
 		br.HandleInbound(sealResp(t, r.ID, `{"ok":1}`))
@@ -203,6 +210,11 @@ func TestBridgeSetDatagramLoopAndCancel(t *testing.T) {
 			select {
 			case delivered <- append([]byte(nil), data...):
 			default:
+			}
+			select {
+			case <-gotOne:
+			default:
+				close(gotOne)
 			}
 		}
 	}); err != nil {

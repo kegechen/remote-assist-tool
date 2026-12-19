@@ -1497,7 +1497,7 @@ func (s *ShareMode) waitSessionReady(onToolHello func()) (*proto.SessionReady, e
 			if err := s.handleRelayToolHello(msg); err != nil {
 				return nil, err
 			}
-		case proto.MsgToolReq, proto.MsgToolCancel:
+		case proto.MsgToolReq, proto.MsgToolCancel, proto.MsgDeskReport:
 			if d := s.currentDaemon(); d != nil {
 				d.Inject(msg)
 			}
@@ -1590,7 +1590,7 @@ func (s *ShareMode) handleToolOverP2P(tunnel *p2p.UDPTunnel, epoch uint64) {
 					swapped = true
 				}
 			}
-		case proto.MsgToolReq, proto.MsgToolCancel:
+		case proto.MsgToolReq, proto.MsgToolCancel, proto.MsgDeskReport:
 			// 收到走 P2P 的真实工具请求 ⟹ 对端的双向探活已经通过并切了过来。这才是
 			// share 侧「两个方向都可用」的可靠证据（对端只有收到我的 pong 才会切）。
 			// 到这一步再把 daemon 的响应出口切到隧道，保证响应与请求同路。
@@ -1847,7 +1847,7 @@ func (s *ShareMode) handleTunnel() error {
 			if err := proto.DecodePayload(msg, &ready); err == nil {
 				s.deliverPeerAddrReady(&ready)
 			}
-		case proto.MsgToolReq, proto.MsgToolCancel:
+		case proto.MsgToolReq, proto.MsgToolCancel, proto.MsgDeskReport:
 			if d := s.currentDaemon(); d != nil {
 				d.Inject(msg)
 			}
@@ -1930,7 +1930,7 @@ type daemonSink interface {
 // 注意：Task 13 仅提供 helper；Task 17 才在 handleTunnel 的 dispatch 循环中调用并启动 daemon。
 func dispatchToolMessage(msg *proto.Message, d daemonSink) bool {
 	switch msg.Type {
-	case proto.MsgToolReq, proto.MsgToolCancel, proto.MsgToolHello:
+	case proto.MsgToolReq, proto.MsgToolCancel, proto.MsgToolHello, proto.MsgDeskReport:
 		if d != nil {
 			d.Inject(msg)
 		}

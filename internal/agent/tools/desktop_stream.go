@@ -1036,7 +1036,16 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			needFullFrame = false
 			// 往邮箱塞帧被挡住的时长就是链路/对端消费不过来的信号，交给 ABR 决定降档或回升；
 			// 改档会重建编码器进程并强制下一帧关键帧（applyVideoTier 里置 needFullFrame）。
-			switch abr.Observe(time.Since(putT0), time.Now()) {
+			// 数据报路径下邮箱几乎不会阻塞，拥塞信号改由 help 反馈的坏帧率提供（ObserveLoss）。
+			action := abr.Observe(time.Since(putT0), time.Now())
+			if fb, ok := sink.(agent.DatagramFeedback); ok {
+				if st := fb.DatagramStats(); st.Active {
+					if a2 := abr.ObserveLoss(st.LossPct, time.Now()); a2 != abrHold {
+						action = a2
+					}
+				}
+			}
+			switch action {
 			case abrDown:
 				if ladder.stepDown() {
 					applyVideoTier()

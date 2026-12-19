@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -265,4 +266,150 @@ func TestRequestDisablesDatagram(t *testing.T) {
 			t.Errorf("requestDisablesDatagram(%s)=%v want %v", raw, got, want)
 		}
 	}
+}
+
+// 数据报反馈：坏帧率高时自适应调高 FEC 校验片数，连续干净窗口回落；Stalled 让本次调用
+// 余下帧切回可靠流；DatagramStats 暴露近期坏帧率供 ABR 降档。
+func TestChunkSinkAdaptiveFECAndStalled(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, relay, _ := newLaneTestDaemon(t, sess)
+	sender := &fakeDgramSender{}
+	d.SetDatagram(sender)
+	s := &chunkSink{daemon: d, id: 20, dgramAllowed: true}
+
+	paritySeen := func() int {
+		t.Helper()
+		snapshot := sender.snapshot()
+		if len(snapshot) == 0 {
+			t.Fatal("没有发出数据报")
+		}
+		// 取最新一帧的第一个分片的头。
+		last := snapshot[len(snapshot)-1]
+		h, ok := deskfec.ParseHeader(last)
+		if !ok {
+			t.Fatal("分片头不合法")
+		}
+		return h.ParityShards
+	}
+	// 默认 8 片校验。
+	if err := s.Send("desktop", append([]byte("RATF"), make([]byte, 600)...)); err != nil {
+		t.Fatal(err)
+	}
+	waitSent := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for len(sender.snapshot()) < n && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	// 默认参数：32 数据片 + 8 校验片 = 40 片；等这一帧全部发完，后面清除时 pacer 才空闲。
+	waitSent(40)
+	if got := paritySeen(); got != 8 {
+		t.Fatalf("默认 FEC 校验片数=%d 期望 8", got)
+	}
+	if st := s.DatagramStats(); st.Active {
+		t.Fatalf("尚未收到反馈不应 Active: %+v", st)
+	}
+
+	// 反馈：10 帧里 2 帧坏（20%）→ 校验片升到 16；LossPct EWMA=8%。
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 8, FramesBad: 2})
+	if got := int(s.dgramParity.Load()); got != 16 {
+		t.Fatalf("20%% 坏帧后校验片=%d 期望 16", got)
+	}
+	if st := s.DatagramStats(); !st.Active || st.LossPct < 7 || st.LossPct > 9 {
+		t.Fatalf("DatagramStats 不符: %+v", st)
+	}
+	// 紧接着再来一轮 42% 坏帧 → 校验片升到 24。
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 18, FramesBad: 12})
+	if got := int(s.dgramParity.Load()); got != 24 {
+		t.Fatalf("40%% 坏帧后校验片=%d 期望 24", got)
+	}
+	// 连续 4 个干净窗口 → 校验片回落 (24 -> 12)。
+	ok, bad := uint32(18), uint32(12)
+	for i := 0; i < 4; i++ {
+		ok += 10
+		s.applyDeskReport(proto.DeskReportBody{FramesOK: ok, FramesBad: bad})
+		if i < 3 {
+			if int(s.dgramParity.Load()) != 24 {
+				t.Fatalf("干净窗口不足不应回落: %d", s.dgramParity.Load())
+			}
+		}
+	}
+	if got := int(s.dgramParity.Load()); got != 12 {
+		t.Fatalf("4 个干净窗口后校验片=%d 期望 12", got)
+	}
+	// 发一帧确认实际分片用了新校验片数。
+	sender.mu.Lock()
+	sender.dgs = nil
+	sender.mu.Unlock()
+	if err := s.Send("desktop", append([]byte("RATF"), make([]byte, 600)...)); err != nil {
+		t.Fatal(err)
+	}
+	waitSent(1)
+	if got := paritySeen(); got != 12 {
+		t.Fatalf("降 FEC 后新帧校验片=%d 期望 12", got)
+	}
+
+	// 对端报告 stalled：置 dgramOff，下一次 Send 走可靠流。
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: ok + 10, FramesBad: bad, Stalled: true})
+	if st := s.DatagramStats(); !st.Stalled || st.Active {
+		t.Fatalf("stalled 后 Stats 不符: %+v", st)
+	}
+	if err := s.Send("desktop", []byte("RATF-after-stall")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	chunks := drainChunks(t, relay)
+	if len(chunks) != 2 || chunks[0].Fin || !chunks[1].Fin {
+		t.Fatalf("stalled 后应走可靠流（1 帧 + Fin），实际 %+v", chunks)
+	}
+}
+
+// Daemon 收到 help 的 MsgDeskReport：AEAD 验真（AAD 绑调用 ID）后交给对应 chunkSink；
+// 伪造/未知调用/坏体静默丢弃。
+func TestDaemonRoutesDeskReport(t *testing.T) {
+	sess, key := dgramTestSession()
+	conn := &fakeConn{in: make(chan *proto.Message, 1), out: make(chan *proto.Message, 16)}
+	d := NewDaemon(NewRegistry(), conn, sess)
+	sink := &chunkSink{daemon: d, id: 77, dgramAllowed: true}
+	d.reportSinks.Store(uint64(77), sink)
+
+	seal := func(b proto.DeskReportBody) *proto.Message {
+		raw, _ := json.Marshal(b)
+		ct, err := proto.AEADSeal(&sess.Key, raw, proto.DeskReportAAD(77))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, _ := proto.NewMessage(proto.MsgDeskReport, &proto.DeskReport{ID: 77, Body: ct})
+		return msg
+	}
+	// 未知调用（ID=78）与坏密文：不生效。
+	bad, _ := proto.NewMessage(proto.MsgDeskReport, &proto.DeskReport{ID: 77, Body: []byte("garbage")})
+	unknownMsg, _ := proto.NewMessage(proto.MsgDeskReport, &proto.DeskReport{ID: 78, Body: nil})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go d.RunLoop(ctx)
+	d.Inject(bad)
+	d.Inject(unknownMsg)
+	d.Inject(seal(proto.DeskReportBody{FramesOK: 10, FramesBad: 0}))
+	deadline := time.Now().Add(2 * time.Second)
+	for !sink.repSeen && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sink.repSeen {
+		t.Fatal("良构报告未被路由到 sinks")
+	}
+	// 带 stalled 的报告：dgramOff 置位。
+	d.Inject(seal(proto.DeskReportBody{FramesOK: 10, FramesBad: 0, Stalled: true}))
+	deadline = time.Now().Add(2 * time.Second)
+	for !sink.dgramOff.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sink.dgramOff.Load() {
+		t.Fatal("stalled 报告未生效")
+	}
+	_ = key
 }

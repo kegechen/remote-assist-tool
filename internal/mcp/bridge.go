@@ -84,10 +84,28 @@ type DatagramReceiver interface {
 	ReceiveDatagram(ctx context.Context) ([]byte, error)
 }
 
-// dgramCall 是一次 desktop_stream 调用的数据报重组状态。
+// dgramCall 是一次 desktop_stream 调用的数据报重组状态与反馈计数。
 type dgramCall struct {
 	dec *deskfec.Decoder
+
+	mu           sync.Mutex
+	started      time.Time
+	framesOK     uint32
+	framesBad    uint32
+	shardsRecv   uint32
+	bytes        uint64
+	lastComplete time.Time
 }
+
+// 数据报反馈节奏（var 仅测试可调）。
+var (
+	// dgramReportInterval 周期反馈间隔。
+	dgramReportInterval = 500 * time.Millisecond
+	// dgramStallAfter 收到过完整帧之后，这么久没有新的完整帧就判 stalled（UDP 中途被封等）。
+	dgramStallAfter = 1200 * time.Millisecond
+	// dgramStartupStallAfter 从未收到完整帧时的启动宽限（硬件编码器首帧可能较慢）。
+	dgramStartupStallAfter = 5 * time.Second
+)
 
 // SetDatagram 设置（或清空，传 nil）数据报接收器并启动接收循环。旧循环随 cancel 退出；
 // 连接断开后循环自行结束，下一次 SwapConn/SetDatagram 会重启。
@@ -137,27 +155,88 @@ func (b *Bridge) HandleDatagram(dgram []byte) {
 		return
 	}
 	dc := v.(*dgramCall)
-	done, err := dc.dec.Feed(dgram, time.Now())
+	now := time.Now()
+	dc.mu.Lock()
+	dc.shardsRecv++
+	dc.bytes += uint64(len(dgram))
+	done, err := dc.dec.Feed(dgram, now)
+	dc.mu.Unlock()
 	if err != nil || done == nil {
 		return
 	}
 	_, sess := b.snapshot()
 	if !sess.Active() {
+		dc.mu.Lock()
+		dc.dec.Reject(done.FrameSeq)
+		dc.framesBad++
+		dc.mu.Unlock()
 		return
 	}
 	hdr := done.Header
 	plain, err := proto.AEADOpen(&sess.Key, done.Sealed, proto.DeskFrameAAD(hdr.CallID, hdr.FrameSeq, hdr.CipherLen, int(hdr.BlockCount), hdr.DataShards, hdr.ParityShards))
+	dc.mu.Lock()
 	if err != nil {
 		// 换了 key / 篡改 / 混帧：整帧丢弃；Reject 允许后续真分片重新触发重组。
 		dc.dec.Reject(done.FrameSeq)
+		dc.framesBad++
+		dc.mu.Unlock()
 		return
 	}
 	dc.dec.Commit(done.FrameSeq)
+	dc.framesOK++
+	dc.lastComplete = now
+	dc.mu.Unlock()
 	sv, ok := b.streamCbs.Load(hdr.CallID)
 	if !ok {
 		return
 	}
 	sv.(*streamRecv).deliverDatagram(plain)
+}
+
+// dgramReportLoop 周期把数据报通道的统计反馈给 share（经可靠控制连接，MsgDeskReport）。
+func (b *Bridge) dgramReportLoop(ctx context.Context, id uint64, dc *dgramCall) {
+	t := time.NewTicker(dgramReportInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			b.sendDeskReport(id, dc, now)
+		}
+	}
+}
+
+func (b *Bridge) sendDeskReport(id uint64, dc *dgramCall, now time.Time) {
+	dc.mu.Lock()
+	dc.dec.Expire(now) // 让超时未完成的帧计入坏帧
+	body := proto.DeskReportBody{
+		FramesOK:   dc.framesOK,
+		FramesBad:  dc.framesBad + uint32(dc.dec.ExpiredFrames()),
+		ShardsRecv: dc.shardsRecv,
+		Bytes:      dc.bytes,
+		TsMs:       now.UnixMilli(),
+	}
+	switch {
+	case !dc.lastComplete.IsZero():
+		body.Stalled = now.Sub(dc.lastComplete) >= dgramStallAfter
+	default:
+		body.Stalled = now.Sub(dc.started) >= dgramStartupStallAfter
+	}
+	dc.mu.Unlock()
+	conn, sess := b.snapshot()
+	if conn == nil || !sess.Active() {
+		return
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return
+	}
+	ct, err := proto.AEADSeal(&sess.Key, raw, proto.DeskReportAAD(id))
+	if err != nil {
+		return
+	}
+	_ = conn.SendMessage(proto.MsgDeskReport, &proto.DeskReport{ID: id, Body: ct})
 }
 
 // deliverDatagram 把数据报恢复出的桌面帧直接交给回调（不进按 lane 的 Seq 空洞账本）。
@@ -563,8 +642,14 @@ func (b *Bridge) callToolInner(ctx context.Context, name string, args json.RawMe
 		defer b.streamCbs.Delete(id)
 		if name == "desktop_stream" {
 			// 数据报路径的帧不进可靠流账本，独立重组器按调用 ID 登记。
-			b.dgramCalls.Store(id, &dgramCall{dec: deskfec.NewDecoder()})
+			dc := &dgramCall{dec: deskfec.NewDecoder(), started: time.Now()}
+			b.dgramCalls.Store(id, dc)
 			defer b.dgramCalls.Delete(id)
+			if _, sess0 := b.snapshot(); sess0.DeskDatagram {
+				rctx, rcancel := context.WithCancel(ctx)
+				go b.dgramReportLoop(rctx, id, dc)
+				defer rcancel()
+			}
 		}
 	}
 

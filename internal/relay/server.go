@@ -1340,7 +1340,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 		return s.handleJoin(client, req)
 	case proto.MsgTunnelData, proto.MsgHeartbeat, proto.MsgPeerAddrAdvertise, proto.MsgP2PConnected,
 		proto.MsgToolHello, proto.MsgToolHelloAck, proto.MsgToolReq, proto.MsgToolResp,
-		proto.MsgToolStream, proto.MsgToolCancel:
+		proto.MsgToolStream, proto.MsgToolCancel, proto.MsgDeskReport:
 		// 业务消息必须在注册后(share 或 help)
 		if client.Type == connStateNew {
 			client.setConnOutcome(relayext.ConnOutcomeFailed, "proto_state")
@@ -1393,7 +1393,7 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 			s.sessions.MarkP2PConnected(client.ID, time.Now().Unix(), p2pPathFromMessage(msg))
 		case proto.MsgToolHello, proto.MsgToolHelloAck,
 			proto.MsgToolReq, proto.MsgToolResp,
-			proto.MsgToolStream, proto.MsgToolCancel:
+			proto.MsgToolStream, proto.MsgToolCancel, proto.MsgDeskReport:
 			// 工具通道的帧一条都不能悄悄丢：ToolResp 丢了调用方只能干等到兜底超时，
 			// ToolStream 丢了输出中间被挖掉一段而两端都察觉不到（payload 是 AEAD 的，
 			// 每帧独立 nonce，丢帧不影响后续解密）。这里超限就回 RATE_LIMITED 并断连，

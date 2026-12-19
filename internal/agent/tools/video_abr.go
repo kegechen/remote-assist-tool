@@ -50,6 +50,43 @@ type videoABR struct {
 	lastStall  time.Time
 	lastChange time.Time
 	started    time.Time
+	// lastLossMark 限速 ObserveLoss 的计数节奏：反馈约每 500ms 一次，逐帧调用不能重复记 strike。
+	lastLossMark time.Time
+}
+
+// 数据报丢帧率阈值与观察节奏：坏帧率 ≥ abrLossHighPct 视为拥塞（促降档）；高于 0 未到阈值
+// 只重置"平静期"（阻止回升），不促降档。
+const (
+	abrLossHighPct = 5.0
+	abrLossMarkGap = 300 * time.Millisecond
+)
+
+// ObserveLoss 喂一次数据报实测坏帧率（%）。数据报路径没有发送侧背压，这是它的拥塞信号。
+func (a *videoABR) ObserveLoss(lossPct float64, now time.Time) abrAction {
+	if a.started.IsZero() {
+		a.started = now
+	}
+	if !a.lastLossMark.IsZero() && now.Sub(a.lastLossMark) < abrLossMarkGap {
+		return abrHold
+	}
+	a.lastLossMark = now
+	if lossPct >= abrLossHighPct {
+		if a.strikes > 0 && now.Sub(a.lastStall) <= a.cfg.evalWindow {
+			a.strikes++
+		} else {
+			a.strikes = 1
+		}
+		a.lastStall = now
+		if a.strikes >= a.cfg.cutStrikes && now.Sub(a.lastChange) >= a.cfg.minCutGap {
+			return abrDown
+		}
+		return abrHold
+	}
+	if lossPct > 0 {
+		// 有丢帧但未到阈值：重置回升的平静期（链路不富余），不促降档。
+		a.lastStall = now
+	}
+	return abrHold
 }
 
 func newVideoABR(cfg abrConfig) *videoABR {

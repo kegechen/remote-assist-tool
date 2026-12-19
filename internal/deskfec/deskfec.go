@@ -10,6 +10,7 @@ package deskfec
 import (
 	"encoding/binary"
 	"errors"
+	"sync/atomic"
 	"time"
 )
 
@@ -212,6 +213,7 @@ type Decoder struct {
 	maxBytes    int
 	totalBytes  int
 	assemblies  map[uint32]*frameAsm
+	expired     atomic.Uint64 // 超时被丢弃的未完成帧累计（反馈报告里算坏帧）
 }
 
 // NewDecoder 默认参数：至多 4 帧在途、1s 超时、总内存上限 16MiB。
@@ -267,13 +269,20 @@ func (d *Decoder) dropAssembly(seq uint32, a *frameAsm) {
 func (d *Decoder) Expire(now time.Time) int {
 	n := 0
 	for seq, a := range d.assemblies {
-		if now.Sub(a.created) >= d.ttl {
+		// done 的帧在等上层 AEAD 验证（Commit/Reject），不算超时未完成帧。
+		if !a.done && now.Sub(a.created) >= d.ttl {
 			d.dropAssembly(seq, a)
 			n++
 		}
 	}
+	if n > 0 {
+		d.expired.Add(uint64(n))
+	}
 	return n
 }
+
+// ExpiredFrames 返回累计被超时清理的未完成帧数（供上层反馈报告计入坏帧）。
+func (d *Decoder) ExpiredFrames() uint64 { return d.expired.Load() }
 
 // InFlight 返回当前在途未完成帧数（测试/诊断用）。
 func (d *Decoder) InFlight() int { return len(d.assemblies) }

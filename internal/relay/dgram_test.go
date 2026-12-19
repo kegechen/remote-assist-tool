@@ -238,3 +238,25 @@ func TestClientDeclaresDgramBounds(t *testing.T) {
 }
 
 var _ = json.Marshal
+
+// relay 2.0 转发 help→share 的 MsgDeskReport（普通工具消息白名单，AAD 由两端自行保护）。
+func TestRelayForwardsDeskReport(t *testing.T) {
+	_, addr := startQUICRelay(t, nil)
+	share, _ := dialQUICDgram(t, addr)
+	share.send(t, proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v2.0.0-test"})
+	var reg proto.RegisterResponse
+	share.recv(t, proto.MsgRegisterResponse, &reg)
+	help, _ := dialQUICDgram(t, addr)
+	help.send(t, proto.MsgJoinRequest, &proto.JoinRequest{Code: reg.Code, Version: "v2.0.0-test"})
+	var join proto.JoinResponse
+	help.recv(t, proto.MsgJoinResponse, &join)
+	var ready proto.SessionReady
+	share.recv(t, proto.MsgSessionReady, &ready)
+
+	help.send(t, proto.MsgDeskReport, &proto.DeskReport{ID: 5, Body: []byte("ct")})
+	var got proto.DeskReport
+	share.recv(t, proto.MsgDeskReport, &got)
+	if got.ID != 5 || string(got.Body) != "ct" {
+		t.Fatalf("MsgDeskReport 未原样转发: %+v", got)
+	}
+}
