@@ -258,10 +258,10 @@ func (cb *encoderCircuitBreaker) tripped() bool { return cb.latch }
 // ---------- 码率节流与按需 IDR 门控 ----------
 
 const (
-	bitrateMinChangePercent  = 5
-	bitrateRaiseMinInterval  = 3 * time.Second
-	bitrateMinBps            = 100_000
-	bitrateMaxBps            = 20_000_000
+	bitrateMinChangePercent = 5
+	bitrateRaiseMinInterval = 3 * time.Second
+	bitrateMinBps           = 100_000
+	bitrateMaxBps           = 30_000_000
 )
 
 type bitrateThrottle struct {
@@ -348,10 +348,10 @@ type videoTier struct {
 }
 
 var defaultVideoTiers = []videoTier{
-	{Name: "4K", MaxWidth: 3840, BitrateBps: 16_000_000},
-	{Name: "2K", MaxWidth: 2560, BitrateBps: 10_000_000},
-	{Name: "1080p", MaxWidth: 1920, BitrateBps: 6_000_000},
-	{Name: "720p", MaxWidth: 1280, BitrateBps: 3_500_000},
+	{Name: "4K", MaxWidth: 3840, BitrateBps: 24_000_000},
+	{Name: "2K", MaxWidth: 2560, BitrateBps: 14_000_000},
+	{Name: "1080p", MaxWidth: 1920, BitrateBps: 8_000_000},
+	{Name: "720p", MaxWidth: 1280, BitrateBps: 4_000_000},
 	{Name: "low", MaxWidth: 800, BitrateBps: 1_500_000},
 }
 

@@ -26,22 +26,22 @@ import (
 //   由 desktop_stream 无感保持纯 Go JPEG/Delta 基线。
 
 type ffmpegVideoEncoder struct {
-	mu         sync.Mutex
-	procMu     sync.Mutex // 独立短锁：允许 Interrupt/Close 在 Encode 阻塞写管道时立即打断子进程，避免死锁
-	family     string     // "h265" | "h264"
-	name       string
-	w, h       int
-	bitrateBps int
-	fps        int
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	frameCh    chan []byte
-	errCh      chan error
-	closeCh    chan struct{}
-	psMu       sync.Mutex
-	cachedVPS  []byte
-	cachedSPS  []byte
-	cachedPPS  []byte
+	mu          sync.Mutex
+	procMu      sync.Mutex // 独立短锁：允许 Interrupt/Close 在 Encode 阻塞写管道时立即打断子进程，避免死锁
+	family      string     // "h265" | "h264"
+	name        string
+	w, h        int
+	bitrateBps  int
+	fps         int
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	frameCh     chan []byte
+	errCh       chan error
+	closeCh     chan struct{}
+	psMu        sync.Mutex
+	cachedVPS   []byte
+	cachedSPS   []byte
+	cachedPPS   []byte
 	primed      bool
 	pipeDepth   int // 首帧预热后测得的管线缓冲帧数，用于静止时冲刷尾帧
 	closed      bool
@@ -356,6 +356,15 @@ func newSystemVideoEncoder(family string, w, h, bitrateBps, fps int) (VideoEncod
 	return enc, nil
 }
 
+// libx264Preset 按分辨率选 x264 预设：≤1080p 用 superfast（同码率下比 ultrafast 明显更
+// 清晰，软编单帧仍在帧间隔内）；更高分辨率回 ultrafast，避免软编吃满 CPU 反而掉帧。
+func libx264Preset(w, h int) string {
+	if w*h <= 1920*1200 {
+		return "superfast"
+	}
+	return "ultrafast"
+}
+
 func (e *ffmpegVideoEncoder) start(bin string) error {
 	vaapi := isVAAPIEncoder(e.name)
 	args := []string{
@@ -399,12 +408,14 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 		}
 		args = append(args, "-tag:v", "hvc1")
 	} else if e.name == "libx264" {
+		// bufsize 取 1×码率：0.5× 在运动画面下率控窗口太窄、块效应明显；zerolatency 已经
+		// 保证无帧级缓冲，放宽到 1× 只影响 VBV 窗口、不增加端到端延迟。
 		args = append(args,
-			"-preset", "ultrafast",
+			"-preset", libx264Preset(e.w, e.h),
 			"-tune", "zerolatency",
 			"-threads", "0",
 			"-maxrate", strconv.Itoa(e.bitrateBps),
-			"-bufsize", strconv.Itoa(e.bitrateBps/2),
+			"-bufsize", strconv.Itoa(e.bitrateBps),
 			"-profile:v", "baseline",
 		)
 	}
