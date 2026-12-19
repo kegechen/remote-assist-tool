@@ -192,6 +192,10 @@ type DesktopStreamArgs struct {
 	MaxFPS   int      `json:"max_fps,omitempty"`
 	Delta    *bool    `json:"delta,omitempty"`
 	Codecs   []string `json:"codecs,omitempty"` // 协商顺序，如 ["h264", "jpeg"]
+	// Datagram 是否允许桌面视频帧走 QUIC 数据报（工具协议 v3，需两端协商 DeskDatagram）。
+	// nil/true = 允许（默认；条件不满足时自动走可靠流），false = 强制可靠流（前端回退用）。
+	// 由 share 端 daemon 的 chunkSink 读取同一字段决定，工具本身不消费。
+	Datagram *bool `json:"datagram,omitempty"`
 }
 
 // DesktopStreamTool 被控端主动二进制推流工具（消除请求-应答 RTT 天花板）。

@@ -23,6 +23,10 @@ const (
 	// aadTagStreamChunkLane 多 lane 会话专用的流帧标签。独立标签保证新旧两种 AAD
 	// 在任何字段取值下都不会拼出同一串（长度前缀也做不到跨格式相等）。
 	aadTagStreamChunkLane = "chunkl"
+	// aadTagDeskFrame 是工具协议 v3 桌面流数据报的整帧密文标签（DeskFrameAAD）。
+	aadTagDeskFrame = "dframe"
+	// aadTagDeskReport 是数据报反馈报告（help→share）的标签（DeskReportAAD）。
+	aadTagDeskReport = "dreport"
 )
 
 // aadBuilder 按「标签 + 长度前缀字段」拼 AAD。
@@ -113,4 +117,20 @@ func StreamChunkAADLane(id uint64, seq uint32, stream string, fin bool, lane uin
 		b.addUint32(e)
 	}
 	return b.buf
+}
+
+// DeskFrameAAD 绑定数据报整帧密文的身份与分片结构：callID / frameSeq / cipherLen /
+// blockCount / dataShards / parityShards。分片头里的 blockIdx/shardIdx 不进 AAD——它们
+// 决定怎么拼密文，拼错、乱序或混帧拼出的结果过不了整帧 AEAD 的验证。
+//
+// 与 v2 的请求/响应/流帧 AAD 各有独立标签，跨语义重放必然验签失败。
+func DeskFrameAAD(callID uint64, frameSeq uint32, cipherLen, blockCount, dataShards, parityShards int) []byte {
+	return newAADBuilder(aadTagDeskFrame).addUint64(callID).addUint32(frameSeq).
+		addUint32(uint32(cipherLen)).addUint32(uint32(blockCount)).
+		addUint32(uint32(dataShards)).addUint32(uint32(parityShards)).buf
+}
+
+// DeskReportAAD 绑定数据报反馈报告的调用 ID（明细字段在密封明文里自证）。
+func DeskReportAAD(callID uint64) []byte {
+	return newAADBuilder(aadTagDeskReport).addUint64(callID).buf
 }

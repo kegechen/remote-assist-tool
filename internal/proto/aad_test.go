@@ -122,3 +122,34 @@ func TestDefaultMinProtoRefusesV1(t *testing.T) {
 		t.Fatalf("DefaultMinProto = %q，默认不得接受 v1", DefaultMinProto)
 	}
 }
+
+// 数据报 AAD 与旧语义各自独立：标签不同，任何字段变化都会改变 AAD。
+func TestDeskDatagramAADDomainSeparated(t *testing.T) {
+	a := DeskFrameAAD(7, 1, 100, 1, 32, 8)
+	if bytes.Equal(a, StreamChunkAAD(7, 1, "desktop", false)) {
+		t.Fatal("数据报 AAD 不得与流帧 AAD 重合")
+	}
+	if bytes.Equal(a, DeskReportAAD(7)) {
+		t.Fatal("帧 AAD 不得与反馈报告 AAD 重合")
+	}
+	// 任一绑定字段变化都必须改变 AAD（防混帧/改结构）。
+	variants := [][]byte{
+		DeskFrameAAD(8, 1, 100, 1, 32, 8),
+		DeskFrameAAD(7, 2, 100, 1, 32, 8),
+		DeskFrameAAD(7, 1, 101, 1, 32, 8),
+		DeskFrameAAD(7, 1, 100, 2, 32, 8),
+		DeskFrameAAD(7, 1, 100, 1, 33, 8),
+		DeskFrameAAD(7, 1, 100, 1, 32, 9),
+	}
+	for i, v := range variants {
+		if bytes.Equal(a, v) {
+			t.Errorf("variants[%d] 与基准 AAD 相同", i)
+		}
+	}
+	if !bytes.Equal(DeskReportAAD(7), DeskReportAAD(7)) {
+		t.Fatal("相同输入应产出相同 AAD")
+	}
+	if bytes.Equal(DeskReportAAD(7), DeskReportAAD(8)) {
+		t.Fatal("不同调用 ID 的报告 AAD 应不同")
+	}
+}

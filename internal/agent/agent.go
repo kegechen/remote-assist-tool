@@ -8,8 +8,10 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/remote-assist/tool/internal/deskfec"
 	"github.com/remote-assist/tool/internal/proto"
 )
 
@@ -119,6 +121,11 @@ type Daemon struct {
 	lane1  MsgConn
 	connMu sync.RWMutex // protects conn/lane1/sess for SwapConn
 
+	// dgram 可选的 QUIC 数据报发送能力（工具协议 v3 桌面流数据报通道）。独立于 conn/lane1：
+	// 始终指向到 relay 的 QUIC 连接，不随 P2P SwapConn 改变；nil 表示当前不可用。
+	dgramMu sync.RWMutex
+	dgram   DatagramSender
+
 	// 换路日志限流：一条出口死掉到 SetLane1(nil) 生效之间，分流仍在继续，
 	// 桌面流每帧都会换路一次。见 noteLaneSwitch。
 	switchMu     sync.Mutex
@@ -138,6 +145,25 @@ type Daemon struct {
 	OnDesktopUse func(tool string)
 	deskMu       sync.Mutex
 	deskSeen     map[string]bool
+}
+
+// DatagramSender 是当前会话的 QUIC 数据报发送能力（client.Client 实现）。
+type DatagramSender interface {
+	SendDatagram(p []byte) error
+}
+
+// SetDatagram 设置（或清空，传 nil）当前的数据报发送能力。换连接/断开时由调用方更新。
+func (d *Daemon) SetDatagram(s DatagramSender) {
+	d.dgramMu.Lock()
+	d.dgram = s
+	d.dgramMu.Unlock()
+}
+
+func (d *Daemon) datagramSender() DatagramSender {
+	d.dgramMu.RLock()
+	s := d.dgram
+	d.dgramMu.RUnlock()
+	return s
 }
 
 func NewDaemon(reg *Registry, conn MsgConn, sess proto.Session) *Daemon {
@@ -419,7 +445,7 @@ func (d *Daemon) handleReq(parent context.Context, msg *proto.Message) {
 			d.sendResp(sess, proto.ToolResp{ID: req.ID, OK: false, ErrorCode: "remote_panic", ErrorMsg: "tool panic"})
 		}
 	}()
-	sink := &chunkSink{daemon: d, id: req.ID, active: requestWantsStream(req.ArgsJSON)}
+	sink := &chunkSink{daemon: d, id: req.ID, active: requestWantsStream(req.ArgsJSON), dgramAllowed: !requestDisablesDatagram(req.ArgsJSON)}
 	start := time.Now()
 	// Dispatch 放 goroutine 里 race 计时器：即便工具阻塞在不响应 ctx 的 I/O，也保证 host
 	// 在 deadline 内拿到响应（deadline_exceeded / cancelled），绝不让其永等。被遗弃的
@@ -557,6 +583,36 @@ type chunkSink struct {
 	active   bool
 	finished bool
 	mu       sync.Mutex
+
+	// 桌面流数据报（工具协议 v3）：dgramAllowed 由请求参数 datagram!=false 决定；dgramOff 在
+	// 数据报发送出错后置位，本次调用余下帧改走可靠流（单向回退：可靠流的 Seq 此前没动过，
+	// 接收侧仍把它当成一次干净的可靠流）。dgramSeq 只数数据报路径的帧，与 StreamChunk.Seq 无关。
+	dgramAllowed bool
+	dgramOff     bool
+	dgramSeq     uint32
+	dgramCh      chan [][]byte
+	dgramDone    chan struct{}
+	dgramErr     atomic.Bool
+}
+
+// 数据报发送侧参数：队列深度 2 帧（满则丢最旧），pacer 把一帧的分片分成至多 10 批、
+// 批间隔 2ms 摊开发送（约 18ms 内发完，避免一帧上百片瞬间打满 QUIC 发送队列）。
+const (
+	dgramQueueDepth   = 2
+	dgramDrainTimeout = 500 * time.Millisecond
+	dgramBatchGap     = 2 * time.Millisecond
+	dgramMaxBatches   = 10
+)
+
+// requestDisablesDatagram 报告本次调用是否显式关闭数据报（desktop_stream 的 datagram:false）。
+func requestDisablesDatagram(raw json.RawMessage) bool {
+	var a struct {
+		Datagram *bool `json:"datagram"`
+	}
+	if json.Unmarshal(raw, &a) != nil || a.Datagram == nil {
+		return false
+	}
+	return !*a.Datagram
 }
 
 // useLanes 报告本次流是否启用多 lane：会话协商过，且 daemon 确实挂着第二条通道。
@@ -576,6 +632,20 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	}
 	s.active = true
 	sess := s.daemon.currentSession()
+	// 桌面流视频帧（RATF，非光标）优先走 QUIC 数据报（工具协议 v3）：整帧 AEAD 后按 FEC
+	// 分片，pacer 摊开发送。光标帧仍走可靠流（小，且 KEEP_SHAPE 依赖先后顺序）。
+	isCursor := len(data) >= 4 && data[0] == 'R' && data[1] == 'A' && data[2] == 'T' && data[3] == 'C'
+	if stream == "desktop" && !isCursor && s.dgramAllowed && sess.DeskDatagram && sess.Active() && !s.dgramOff {
+		if s.dgramErr.Load() {
+			s.dgramOff = true
+		} else if sender := s.daemon.datagramSender(); sender != nil {
+			if s.sendDesktopDatagram(sess, sender, data) {
+				return nil
+			}
+			// 封帧/分片失败：本次调用余下改走可靠流，并让这一帧继续落到下面发出。
+			s.dgramOff = true
+		}
+	}
 	// 只有桌面推流这种高吞吐流吃多 lane；exec/tail_log 这类输出小而突发，分流反而
 	// 增加乱序重排成本，也让排障更难看清帧到底走的哪条路。
 	var lane uint8
@@ -584,7 +654,6 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	// 完整形状帧（HAS_SHAPE）与后续紧凑帧（KEEP_SHAPE）存在先后依赖，若跨两条速度不同
 	// 的通道乱序到达，先到的 KEEP_SHAPE 会推进前端 curSeq 并把后到的 HAS_SHAPE 当旧帧丢弃，
 	// 导致新光标形状永久丢失。RATC 体积很小，固定单 lane 天然有序且零额外延迟。
-	isCursor := len(data) >= 4 && data[0] == 'R' && data[1] == 'A' && data[2] == 'T' && data[3] == 'C'
 	if multi && !isCursor {
 		lane = s.laneNext
 		s.laneNext ^= 1
@@ -624,6 +693,96 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	return s.daemon.sendLane(lane, proto.MsgToolStream, &c)
 }
 
+// sendDesktopDatagram 把一帧桌面视频帧（36B 帧头 + 编码 payload）封成整帧密文、切成
+// FEC 分片并入队 pacer。返回 true 表示本帧已由数据报路径接管（即使因队列满丢了旧帧）。
+func (s *chunkSink) sendDesktopDatagram(sess proto.Session, sender DatagramSender, data []byte) bool {
+	const k, m = deskfec.DefaultDataShards, deskfec.DefaultParityShards
+	const overhead = 24 + 16 // XChaCha20-Poly1305：24B nonce + 16B tag
+	cipherLen := len(data) + overhead
+	if cipherLen > deskfec.MaxCipherLen {
+		return false
+	}
+	blockCount := deskfec.BlocksFor(cipherLen, k)
+	seq := s.dgramSeq + 1
+	sealed, err := proto.AEADSeal(&sess.Key, data, proto.DeskFrameAAD(s.id, seq, cipherLen, blockCount, k, m))
+	if err != nil || len(sealed) != cipherLen {
+		return false
+	}
+	dgs, err := deskfec.Encode(s.id, seq, sealed, k, m)
+	if err != nil {
+		return false
+	}
+	s.dgramSeq = seq
+	if s.dgramCh == nil {
+		s.dgramCh = make(chan [][]byte, dgramQueueDepth)
+		s.dgramDone = make(chan struct{})
+		go s.dgramPacer(s.dgramCh, s.dgramDone, sender)
+	}
+	select {
+	case s.dgramCh <- dgs:
+	default:
+		// 队列满：丢最旧一帧，保最新画面（丢帧由接收端等待下一关键帧与前端解码自愈处理）。
+		select {
+		case <-s.dgramCh:
+		default:
+		}
+		select {
+		case s.dgramCh <- dgs:
+		default:
+		}
+	}
+	return true
+}
+
+// dgramPacer 把排队的数据报帧分批摊开发送：一帧几十上百片一次全塞进 QUIC 发送队列会
+// 瞬间打满浅队列/触发丢包，分批加小间隔把突发摊到 ~20ms 内。
+func (s *chunkSink) dgramPacer(ch <-chan [][]byte, done chan<- struct{}, sender DatagramSender) {
+	defer close(done)
+	for frame := range ch {
+		n := len(frame)
+		if n == 0 {
+			continue
+		}
+		batches := 1
+		if n > 8 {
+			batches = dgramMaxBatches
+			if batches > n {
+				batches = n
+			}
+		}
+		failed := false
+		for b := 0; b < batches && !failed; b++ {
+			lo := b * n / batches
+			hi := (b + 1) * n / batches
+			for _, dg := range frame[lo:hi] {
+				if err := sender.SendDatagram(dg); err != nil {
+					// 单条失败按丢包处理（数据报本就可丢）；置标志让下一次 Send 切回可靠流。
+					s.dgramErr.Store(true)
+					failed = true
+					break
+				}
+			}
+			if b+1 < batches && !failed {
+				time.Sleep(dgramBatchGap)
+			}
+		}
+	}
+}
+
+// stopDatagramPacerLocked 结束 pacer 并（有界地）等排队帧发完，供 Finish 在发终止帧前调用。
+func (s *chunkSink) stopDatagramPacerLocked() {
+	if s.dgramCh == nil {
+		return
+	}
+	close(s.dgramCh)
+	select {
+	case <-s.dgramDone:
+	case <-time.After(dgramDrainTimeout):
+	}
+	s.dgramCh = nil
+	s.dgramDone = nil
+}
+
 // Finish 发一条独立的、带 Fin=true 的空帧作为流终止符。它与数据帧共用 Seq 序列，
 // 因而终止符本身丢失、或它之前的最后一帧丢失，接收侧都能明确判定流不完整。
 func (s *chunkSink) Finish() error {
@@ -633,6 +792,7 @@ func (s *chunkSink) Finish() error {
 		return nil
 	}
 	s.finished = true
+	s.stopDatagramPacerLocked()
 	sess := s.daemon.currentSession()
 	// 终止帧固定走 lane 0，并占用 lane 0 序列的下一个号：接收侧按 lane 独立查空洞，
 	// lane 0 必须保持连续。多 lane 会话里 fin 是整次调用级信号，只发一条。

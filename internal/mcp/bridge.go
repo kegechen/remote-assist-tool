@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/remote-assist/tool/internal/deskfec"
 	"github.com/remote-assist/tool/internal/proto"
 )
 
@@ -68,6 +69,103 @@ type Bridge struct {
 	streamCbs sync.Map    // id -> *streamRecv，仅流式调用登记
 	closed    atomic.Bool // 隧道断开后置 true，CallTool 立即快速失败
 	closeMu   sync.Mutex  // 串行化 Disconnect，避免重复广播
+
+	// 桌面流数据报接收（工具协议 v3）：dgramCalls 只给 desktop_stream 调用登记重组器；
+	// dgramMu 保护接收器与循环生命周期（SetDatagram / SwapConn 重启）。
+	dgramMu       sync.Mutex
+	dgramReceiver DatagramReceiver
+	dgramCancel   context.CancelFunc
+	dgramCalls    sync.Map // id -> *dgramCall
+}
+
+// DatagramReceiver 阻塞读下一条 QUIC 数据报（*client.Client 实现）。ctx 取消或连接
+// 关闭（含重连换连接）时返回错误。
+type DatagramReceiver interface {
+	ReceiveDatagram(ctx context.Context) ([]byte, error)
+}
+
+// dgramCall 是一次 desktop_stream 调用的数据报重组状态。
+type dgramCall struct {
+	dec *deskfec.Decoder
+}
+
+// SetDatagram 设置（或清空，传 nil）数据报接收器并启动接收循环。旧循环随 cancel 退出；
+// 连接断开后循环自行结束，下一次 SwapConn/SetDatagram 会重启。
+func (b *Bridge) SetDatagram(recv DatagramReceiver) {
+	b.dgramMu.Lock()
+	defer b.dgramMu.Unlock()
+	b.setDatagramLocked(recv)
+}
+
+func (b *Bridge) setDatagramLocked(recv DatagramReceiver) {
+	if b.dgramCancel != nil {
+		b.dgramCancel()
+		b.dgramCancel = nil
+	}
+	b.dgramReceiver = recv
+	if recv == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	b.dgramCancel = cancel
+	go b.dgramLoop(ctx, recv)
+}
+
+// dgramLoop 持续收数据报并交给 HandleDatagram。ReceiveDatagram 出错（连接关闭/重连换
+// 连接）时退出，由 SwapConn/SetDatagram 负责重启。
+func (b *Bridge) dgramLoop(ctx context.Context, recv DatagramReceiver) {
+	for {
+		buf, err := recv.ReceiveDatagram(ctx)
+		if err != nil || ctx.Err() != nil {
+			return
+		}
+		b.HandleDatagram(buf)
+	}
+}
+
+// HandleDatagram 处理一条来自 relay 的 QUIC 数据报（help 侧）：按分片头 callID 找重组器
+// → FEC 恢复整帧 → AEAD 验真 → 交给该调用的流回调（不经可靠流的 Seq 空洞账本——数据报
+// 丢帧是常态，视频丢一帧不该把整次调用判成 stream_incomplete）。损坏/未认证/未知调用一律
+// 静默丢弃。
+func (b *Bridge) HandleDatagram(dgram []byte) {
+	h, ok := deskfec.ParseHeader(dgram)
+	if !ok {
+		return
+	}
+	v, ok := b.dgramCalls.Load(h.CallID)
+	if !ok {
+		return
+	}
+	dc := v.(*dgramCall)
+	done, err := dc.dec.Feed(dgram, time.Now())
+	if err != nil || done == nil {
+		return
+	}
+	_, sess := b.snapshot()
+	if !sess.Active() {
+		return
+	}
+	hdr := done.Header
+	plain, err := proto.AEADOpen(&sess.Key, done.Sealed, proto.DeskFrameAAD(hdr.CallID, hdr.FrameSeq, hdr.CipherLen, int(hdr.BlockCount), hdr.DataShards, hdr.ParityShards))
+	if err != nil {
+		// 换了 key / 篡改 / 混帧：整帧丢弃；Reject 允许后续真分片重新触发重组。
+		dc.dec.Reject(done.FrameSeq)
+		return
+	}
+	dc.dec.Commit(done.FrameSeq)
+	sv, ok := b.streamCbs.Load(hdr.CallID)
+	if !ok {
+		return
+	}
+	sv.(*streamRecv).deliverDatagram(plain)
+}
+
+// deliverDatagram 把数据报恢复出的桌面帧直接交给回调（不进按 lane 的 Seq 空洞账本）。
+func (s *streamRecv) deliverDatagram(data []byte) {
+	if s == nil || s.cb == nil || len(data) == 0 {
+		return
+	}
+	s.cb("desktop", data)
 }
 
 // maxTrackedGaps 限制 missing 集合的规模。正常的乱序只发生在 relay⇄P2P 热切换那一瞬，
@@ -381,6 +479,12 @@ func (b *Bridge) SwapConn(c MsgConn, sess proto.Session) {
 	b.conn = c
 	b.sess = sess
 	b.connMu.Unlock()
+	// 连接换代（重连换取新的 QUIC 连接）后重启数据报接收循环：旧循环在旧连接关闭时已退出。
+	b.dgramMu.Lock()
+	if b.dgramReceiver != nil {
+		b.setDatagramLocked(b.dgramReceiver)
+	}
+	b.dgramMu.Unlock()
 }
 
 // snapshot 取当前 conn/会话的一致快照。单次 CallTool 全程用同一份快照，保证请求的
@@ -457,6 +561,11 @@ func (b *Bridge) callToolInner(ctx context.Context, name string, args json.RawMe
 		recv = &streamRecv{cb: onChunk}
 		b.streamCbs.Store(id, recv)
 		defer b.streamCbs.Delete(id)
+		if name == "desktop_stream" {
+			// 数据报路径的帧不进可靠流账本，独立重组器按调用 ID 登记。
+			b.dgramCalls.Store(id, &dgramCall{dec: deskfec.NewDecoder()})
+			defer b.dgramCalls.Delete(id)
+		}
 	}
 
 	// 再查一次 closed：堵住 Store 与 Disconnect.Range 之间的竞态窗口——若 Disconnect

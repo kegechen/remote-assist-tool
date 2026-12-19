@@ -2184,6 +2184,9 @@ func (s *ShareMode) ensureDaemon(sess proto.Session) {
 			reg.Register(t)
 		}
 		d := agent.NewDaemon(reg, s.client, sess)
+		// 桌面流数据报（工具协议 v3）：发送能力挂在 relay 的 QUIC 连接上（不是 P2P 隧道），
+		// 不随 SwapConn 更换；连接是 TCP/旧 relay 时 SendDatagram 报错，sink 自动回退可靠流。
+		d.SetDatagram(s.client)
 		d.OnActivity = func(line string) { s.println(line) }
 		d.OnDesktopUse = func(tool string) { s.printf("%s", desktopUseNotice(tool)) }
 		if s.console != nil {

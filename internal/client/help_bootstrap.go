@@ -583,6 +583,8 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 		return nil, fmt.Errorf("handshake failed: %w", hsErr)
 	}
 	bridge := mcp.NewBridge(h.client, sess)
+	// 桌面流数据报（工具协议 v3）接收循环挂在 relay QUIC 连接上；不支持时会立即退出。
+	bridge.SetDatagram(h.client)
 
 	// 心跳保活：每 30s 发 Heartbeat，relay 回 echo，避免 relay 读循环的读 deadline（relaySilenceTimeout）
 	// 因为空闲被触发，导致后台 goroutine 退出 → MCP 工具调用全部失效。
