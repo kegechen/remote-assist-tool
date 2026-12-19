@@ -1939,6 +1939,30 @@ func dispatchToolMessage(msg *proto.Message, d daemonSink) bool {
 	return false
 }
 
+// shareDatagramSender 在 P2P 隧道与 relay QUIC 之间择优发桌面流数据报：P2P 直连可用时优先，
+// 发送失败回落 relay。两者都不可用返回错误（sink 随后回退可靠流）。
+type shareDatagramSender struct{ s *ShareMode }
+
+func (x *shareDatagramSender) SendDatagram(p []byte) error {
+	if pc := x.s.p2pDatagramConn(); pc != nil {
+		if err := pc.SendDatagram(p); err == nil {
+			return nil
+		}
+	}
+	return x.s.client.SendDatagram(p)
+}
+
+// p2pDatagramConn 返回当前可用（未关闭）的 P2P 工具隧道；没有或已关闭返回 nil。
+func (s *ShareMode) p2pDatagramConn() *P2PConn {
+	s.p2pMu.Lock()
+	pc := s.p2pToolConn
+	s.p2pMu.Unlock()
+	if pc == nil || !pc.Alive() {
+		return nil
+	}
+	return pc
+}
+
 // buildHelloAck share 端对 Hello 的应答：协商版本 + 派生 session_key。
 //
 // 第三个返回值是协商失败的原因，调用方负责把它打到**本机**终端上——share 是拒绝方，
@@ -2184,9 +2208,9 @@ func (s *ShareMode) ensureDaemon(sess proto.Session) {
 			reg.Register(t)
 		}
 		d := agent.NewDaemon(reg, s.client, sess)
-		// 桌面流数据报（工具协议 v3）：发送能力挂在 relay 的 QUIC 连接上（不是 P2P 隧道），
-		// 不随 SwapConn 更换；连接是 TCP/旧 relay 时 SendDatagram 报错，sink 自动回退可靠流。
-		d.SetDatagram(s.client)
+		// 桌面流数据报（工具协议 v3）：P2P 直连可用时经 P2P 隧道发（少一跳、延迟低），否则走
+		// relay QUIC。连接是 TCP/旧 relay 且无 P2P 时 SendDatagram 报错，sink 自动回退可靠流。
+		d.SetDatagram(&shareDatagramSender{s: s})
 		d.OnActivity = func(line string) { s.println(line) }
 		d.OnDesktopUse = func(tool string) { s.printf("%s", desktopUseNotice(tool)) }
 		if s.console != nil {

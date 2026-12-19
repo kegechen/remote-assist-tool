@@ -583,8 +583,9 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 		return nil, fmt.Errorf("handshake failed: %w", hsErr)
 	}
 	bridge := mcp.NewBridge(h.client, sess)
-	// 桌面流数据报（工具协议 v3）接收循环挂在 relay QUIC 连接上；不支持时会立即退出。
-	bridge.SetDatagram(h.client)
+	// 桌面流数据报（工具协议 v3）：relay QUIC + 可选的 P2P 隧道多来源接收器（P2P 升级切换）。
+	h.dgramMux = newHelpDatagramMux(h.client)
+	bridge.SetDatagram(h.dgramMux)
 
 	// 心跳保活：每 30s 发 Heartbeat，relay 回 echo，避免 relay 读循环的读 deadline（relaySilenceTimeout）
 	// 因为空闲被触发，导致后台 goroutine 退出 → MCP 工具调用全部失效。
@@ -812,6 +813,9 @@ func (b *HelpMCPBootstrap) upgradeToP2P(l *helpLink, cfg *Config, sessionID stri
 	// （key 由 code+双方 nonce 派生，与传输通道无关），不必在 P2P 上再握一次手，
 	// 也就不存在新旧 key 的解密竞态。
 	bridge.SwapConn(pc, sess)
+	if h.dgramMux != nil {
+		h.dgramMux.SetP2P(pc)
+	}
 	fmt.Fprintln(stderrLog(), "MCP: 已切换到 "+result.Tunnel.Describe())
 
 	b.mu.Lock()
@@ -936,6 +940,9 @@ func (b *HelpMCPBootstrap) downgradeToRelay(
 			return
 		}
 		bridge.SwapConn(h.client, newSess)
+		if h.dgramMux != nil {
+			h.dgramMux.SetP2P(nil)
+		}
 		b.mu.Lock()
 		if b.bridge == bridge {
 			b.activeResult.P2P = false

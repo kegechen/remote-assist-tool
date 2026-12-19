@@ -133,9 +133,11 @@ func (h *HelpMode) RunMCPMode(ctx context.Context) error {
 		return fmt.Errorf("tool handshake: %w", err)
 	}
 	bridge := mcp.NewBridge(h.client, key)
-	// 桌面流数据报（工具协议 v3）：接收循环挂在 relay 的 QUIC 连接上；不支持时 ReceiveDatagram
-	// 立即报错退出，不影响任何现有路径。
-	bridge.SetDatagram(h.client)
+	// 桌面流数据报（工具协议 v3）：多来源接收器（relay QUIC + 可选的 P2P 隧道）；不支持时
+	// 由 mux 退避重试，不影响任何现有路径。
+	h.dgramMux = newHelpDatagramMux(h.client)
+	defer h.dgramMux.Close()
+	bridge.SetDatagram(h.dgramMux)
 	// 心跳保活：每 30s 发 Heartbeat，relay 回 echo，避免读 deadline 因空闲被触发，
 	// 导致后台 goroutine 退出 → MCP 工具调用全部失效。
 	h.client.StartHeartbeatLoop(30 * time.Second)

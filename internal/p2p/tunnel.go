@@ -3,7 +3,9 @@ package p2p
 import (
 	"bytes"
 	"compress/flate"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +21,10 @@ const (
 	pktTypeData      = 0x01
 	pktTypeAck       = 0x02
 	pktTypeKeepalive = 0x03
+	// pktTypeDatagram 不可靠数据报（桌面流分片）：[type(1)][payload...]，不进 seq/ACK/
+	// 重传/乱序缓冲，收到即投递、丢了不补。旧版 recvLoop 对未知类型只在 switch 里落空（且
+	// 本类包远大于 5 字节，不会撞上 n<5 的丢弃），天然兼容。
+	pktTypeDatagram = 0x05
 	// pktTypeClose 主动关闭通知：一端 Close 时发给对端，对端据此立刻关隧道，
 	// 不必干等 peerTimeout（60s，按 30s 读超时轮询，实际 60–90s）才发现。
 	//
@@ -37,18 +43,18 @@ const (
 	keepaliveInterval = 10 * time.Second
 
 	// Reliable transport constants
-	retransmitBase     = 200 * time.Millisecond // Initial retransmit timeout
-	maxRetries         = 5                      // (保留)旧的单包最大重试数；重传不再因此拆隧道
-	maxRTO             = 2 * time.Second        // 重传退避封顶，避免 rto 无限增长
-	recvChanSize       = 1024                   // In-order delivery channel buffer（增大，缓解投递背压导致的停发 ACK）
-	maxRecvBuf         = 1024                   // Max out-of-order buffered packets（≥ maxSendSpan，避免乱序溢出被丢弃）
-	maxInflight        = 256                    // 发送窗口上限：在途未 ACK 包数。Write 窗口满时阻塞等 ACK，
+	retransmitBase = 200 * time.Millisecond // Initial retransmit timeout
+	maxRetries     = 5                      // (保留)旧的单包最大重试数；重传不再因此拆隧道
+	maxRTO         = 2 * time.Second        // 重传退避封顶，避免 rto 无限增长
+	recvChanSize   = 1024                   // In-order delivery channel buffer（增大，缓解投递背压导致的停发 ACK）
+	maxRecvBuf     = 1024                   // Max out-of-order buffered packets（≥ maxSendSpan，避免乱序溢出被丢弃）
+	maxInflight    = 256                    // 发送窗口上限：在途未 ACK 包数。Write 窗口满时阻塞等 ACK，
 	// 取代原先一次性 burst 整个 buffer（512KB→~370 包）压垮链路 + 撑爆对端乱序缓冲的行为
-	maxSendSpan        = 256                    // 发送窗口跨度上限（seq - sendBase）：单包丢失且后续包都被 ACK 时
+	maxSendSpan = 256 // 发送窗口跨度上限（seq - sendBase）：单包丢失且后续包都被 ACK 时
 	// len(sendWin) 仅剩 1，必须同时限制窗口跨度 ≤ 256，兼容含早期 maxRecvBuf=256 版本在内的所有对端，防止溢出死锁
 	retransmitInterval = 50 * time.Millisecond // How often to check for retransmits
-	peerTimeout        = 60 * time.Second        // Close tunnel if no packet from peer for this long
-	readDeadline       = 30 * time.Second        // UDP read deadline (shorter than peerTimeout for responsive detection)
+	peerTimeout        = 60 * time.Second      // Close tunnel if no packet from peer for this long
+	readDeadline       = 30 * time.Second      // UDP read deadline (shorter than peerTimeout for responsive detection)
 
 	// 压缩相关
 	compressThreshold         = 128  // 小于此大小不压缩
@@ -118,14 +124,16 @@ type UDPTunnel struct {
 	sendBase             uint32                    // oldest unacked sequence number (protected by sendWinMu)
 	sendNext             uint32                    // next sequence number to be assigned (protected by sendWinMu)
 	sendWinMu            sync.Mutex                // protects sendWin / sendBase / sendNext / sendClosed
-	sendCond    *sync.Cond                // 基于 sendWinMu：ACK 腾出窗口空间时唤醒被流控阻塞的 Write
-	sendClosed  bool                      // Close 时置位 + Broadcast，令流控中的 Write 返回 EOF
+	sendCond             *sync.Cond                // 基于 sendWinMu：ACK 腾出窗口空间时唤醒被流控阻塞的 Write
+	sendClosed           bool                      // Close 时置位 + Broadcast，令流控中的 Write 返回 EOF
 
 	// Receive state
 	nextRecvSeq uint32            // next expected sequence number
 	recvBuf     map[uint32][]byte // out-of-order packet buffer
 	recvMu      sync.Mutex        // protects nextRecvSeq and recvBuf
-	recvCh      chan []byte        // in-order delivery channel
+	recvCh      chan []byte       // in-order delivery channel
+	// dgramCh 不可靠数据报的投递队列（不保序、可丢）；读端是 ReceiveDatagram。
+	dgramCh chan []byte
 
 	// Peer liveness detection
 	lastRecvTime time.Time // last time any packet was received from peer
@@ -150,7 +158,8 @@ func NewUDPTunnel(conn *net.UDPConn, remoteAddr *net.UDPAddr) *UDPTunnel {
 		sendWin:      make(map[uint32]*pendingPacket),
 		recvBuf:      make(map[uint32][]byte),
 		recvCh:       make(chan []byte, recvChanSize),
-		stopCh:     make(chan struct{}),
+		dgramCh:      make(chan []byte, 256),
+		stopCh:       make(chan struct{}),
 	}
 	t.sendCond = sync.NewCond(&t.sendWinMu)
 	go t.recvLoop()
@@ -169,6 +178,7 @@ func NewUDPRelayTunnel(conn *net.UDPConn, relayAddr *net.UDPAddr, sessionID stri
 		sendWin:      make(map[uint32]*pendingPacket),
 		recvBuf:      make(map[uint32][]byte),
 		recvCh:       make(chan []byte, recvChanSize),
+		dgramCh:      make(chan []byte, 256),
 		stopCh:       make(chan struct{}),
 	}
 	t.sendCond = sync.NewCond(&t.sendWinMu)
@@ -350,6 +360,56 @@ func (t *UDPTunnel) Write(b []byte) (int, error) {
 	return totalWritten, nil
 }
 
+// SendDatagram 发一条不可靠数据报（桌面流分片走这条）：不做压缩/重传/流控，单个数据报
+// 必须自己塞进一个 UDP 包。长度超限返回错误（调用方回退可靠流）；隧道已关返回 io.EOF。
+func (t *UDPTunnel) SendDatagram(p []byte) error {
+	if len(p) == 0 {
+		return errors.New("p2p: empty datagram")
+	}
+	if 1+len(p) > maxPacketSize {
+		return fmt.Errorf("p2p: datagram too large: %d", len(p))
+	}
+	t.closeMutex.Lock()
+	closed := t.closed
+	t.closeMutex.Unlock()
+	if closed {
+		return io.EOF
+	}
+	pkt := make([]byte, 1+len(p))
+	pkt[0] = pktTypeDatagram
+	copy(pkt[1:], p)
+	return t.sendPacket(pkt)
+}
+
+// ReceiveDatagram 阻塞等下一条不可靠数据报；ctx 取消或隧道关闭时返回错误。
+func (t *UDPTunnel) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-t.stopCh:
+		return nil, io.EOF
+	case b := <-t.dgramCh:
+		return b, nil
+	}
+}
+
+// deliverDatagram 把收到的数据报投进 dgramCh。消费端跟不上时丢最旧一条保最新（数据报本来
+// 可丢，上层有 FEC 与关键帧自愈），绝不阻塞 recvLoop —— 否则会拖住可靠流的 ACK/重传。
+func (t *UDPTunnel) deliverDatagram(b []byte) {
+	select {
+	case t.dgramCh <- b:
+	default:
+		select {
+		case <-t.dgramCh:
+		default:
+		}
+		select {
+		case t.dgramCh <- b:
+		default:
+		}
+	}
+}
+
 // Close 关闭隧道，并通知对端（见 pktTypeClose）。
 func (t *UDPTunnel) Close() error {
 	return t.close(true)
@@ -430,6 +490,22 @@ func (t *UDPTunnel) recvLoop() {
 			continue
 		}
 
+		if n < 1 {
+			continue
+		}
+		pktType := buf[0]
+		if pktType == pktTypeDatagram {
+			// 不可靠数据报：刷新活性后直接投递，不进 seq/ACK/乱序缓冲。
+			t.lastRecvMu.Lock()
+			t.lastRecvTime = time.Now()
+			t.lastRecvMu.Unlock()
+			if n > 1 {
+				b := make([]byte, n-1)
+				copy(b, buf[1:n])
+				t.deliverDatagram(b)
+			}
+			continue
+		}
 		if n < 5 {
 			continue
 		}
@@ -439,7 +515,6 @@ func (t *UDPTunnel) recvLoop() {
 		t.lastRecvTime = time.Now()
 		t.lastRecvMu.Unlock()
 
-		pktType := buf[0]
 		seq := binary.BigEndian.Uint32(buf[1:5])
 
 		switch pktType {

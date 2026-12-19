@@ -89,6 +89,9 @@ func (l *helpLink) teardown(err error) {
 	l.teardownOnce.Do(func() {
 		close(l.sessionDone)
 		l.bridge.Disconnect(err)
+		if l.h.dgramMux != nil {
+			l.h.dgramMux.Close()
+		}
 		l.h.client.Close()
 		if pc := l.p2pConn.Load(); pc != nil {
 			pc.Close()

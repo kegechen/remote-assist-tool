@@ -32,6 +32,9 @@ type HelpMode struct {
 	// relayDgram 最近一次 JoinResponse.Datagram：relay 会话满足转发 QUIC 数据报条件（两端
 	// 连接都声明了 quic_datagram）。与 v3、对端能力位一起汇总成 Session.DeskDatagram。
 	relayDgram atomic.Bool
+	// dgramMux 桌面流数据报的多来源接收器（relay QUIC + 可选的 P2P 隧道），由 RunMCPMode /
+	// bootstrap 创建并交给 Bridge；upgradeToP2P/downgradeToRelay 切 P2P 来源。
+	dgramMux *helpDatagramMux
 	// frontendCaps 是持有前端页面的进程声明的流能力位（并入 tool hello），见 Config.FrontendCapabilities。
 	frontendCaps []string
 

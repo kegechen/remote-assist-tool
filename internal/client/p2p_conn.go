@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,6 +58,27 @@ func (c *P2PConn) ReadMessage() (*proto.Message, error) {
 // Close closes the underlying tunnel.
 func (c *P2PConn) Close() error {
 	return c.tunnel.Close()
+}
+
+// SendDatagram 经 P2P 隧道发一条不可靠数据报（桌面流分片）；实现 client.DatagramSender。
+func (c *P2PConn) SendDatagram(p []byte) error {
+	if c == nil || c.tunnel == nil {
+		return errors.New("p2p: nil tunnel")
+	}
+	return c.tunnel.SendDatagram(p)
+}
+
+// ReceiveDatagram 从 P2P 隧道收下一条不可靠数据报；实现 mcp.DatagramReceiver。
+func (c *P2PConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	if c == nil || c.tunnel == nil {
+		return nil, errors.New("p2p: nil tunnel")
+	}
+	return c.tunnel.ReceiveDatagram(ctx)
+}
+
+// Alive 报告隧道当前是否可用（未关闭）。
+func (c *P2PConn) Alive() bool {
+	return c != nil && c.tunnel != nil && !c.tunnel.Closed()
 }
 
 // resumable 报告这条工具隧道能否跨 relay 断连继续用：未关闭，且走的是直连。
