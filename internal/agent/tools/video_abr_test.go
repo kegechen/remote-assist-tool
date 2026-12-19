@@ -82,6 +82,7 @@ func TestVideoABRStrikesResetAcrossWindow(t *testing.T) {
 type abrFakeEnc struct {
 	reconfigs atomic.Int32
 	lastBps   atomic.Int64
+	lastFPS   atomic.Int64
 	encodes   atomic.Int32
 }
 
@@ -90,9 +91,10 @@ func (f *abrFakeEnc) Encode(*image.RGBA, bool) ([]byte, bool, error) {
 	f.encodes.Add(1)
 	return []byte{0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x65, 0x88}, true, nil
 }
-func (f *abrFakeEnc) Reconfigure(_, _, bitrateBps, _ int) error {
+func (f *abrFakeEnc) Reconfigure(_, _, bitrateBps, fps int) error {
 	f.reconfigs.Add(1)
 	f.lastBps.Store(int64(bitrateBps))
+	f.lastFPS.Store(int64(fps))
 	return nil
 }
 func (f *abrFakeEnc) Close() {}
@@ -176,4 +178,54 @@ func TestDesktopStreamABRStepsDownOnSlowSink(t *testing.T) {
 
 func isContextCanceled(err error) bool {
 	return err == context.Canceled || (err != nil && err.Error() == context.Canceled.Error())
+}
+
+// 码率阶梯已到底时，ABR 再降一档帧率（60 -> 30）而不是继续压码率；这里用 max_width=800
+// 让阶梯起始就是最低档（stepDown 立刻失败），专门走帧率降档分支。
+func TestDesktopStreamABRDropsFPSAtBottomTier(t *testing.T) {
+	var seq atomic.Int32
+	ops := &DesktopOps{
+		Displays: func() (int, error) { return 1, nil },
+		Bounds:   func(int) (image.Rectangle, error) { return image.Rect(0, 0, 800, 600), nil },
+		Capture: func(int) (*image.RGBA, image.Rectangle, error) {
+			img := image.NewRGBA(image.Rect(0, 0, 800, 600))
+			v := uint8(seq.Add(1))
+			for i := 0; i < len(img.Pix); i += 4 {
+				img.Pix[i], img.Pix[i+3] = v, 255
+			}
+			return img, image.Rect(0, 0, 800, 600), nil
+		},
+	}
+	enc := &abrFakeEnc{}
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     ops,
+		encoderFactory: func(_, _, _, _ int) (VideoEncoder, error) {
+			return enc, nil
+		},
+	}
+	sink := &slowSink{delay: 140 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Run(ctx, json.RawMessage(`{"max_fps":60,"max_width":800,"codecs":["h264"]}`), sink)
+		done <- err
+	}()
+	deadline := time.Now().Add(4 * time.Second)
+	for enc.reconfigs.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if enc.reconfigs.Load() == 0 {
+		t.Fatal("阶梯到底后持续阻塞 4s 仍未降帧率（Reconfigure 未调用）")
+	}
+	if got := enc.lastFPS.Load(); got != int64(abrMinFPS) {
+		t.Fatalf("降帧率后 fps=%d 期望 %d", got, abrMinFPS)
+	}
+	// 码率应保持最低档（阶梯没有再降）。
+	if got := enc.lastBps.Load(); got != int64(defaultVideoTiers[len(defaultVideoTiers)-1].BitrateBps) {
+		t.Fatalf("码率=%d 期望 %d", got, defaultVideoTiers[len(defaultVideoTiers)-1].BitrateBps)
+	}
 }

@@ -3072,6 +3072,28 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     if(lv>=2)w=Math.min(w,1280); // 很慢：先把像素量砍半，比单纯降画质省得多
     return{w:w,q:[85,55,35][lv]};
   }
+  // 「自动」帧率取显示器刷新率（上限 60，与后端 desktopStreamMaxFPS 对齐）：用 rAF 间隔中位数
+  // 估一次并缓存。后台标签页的 rAF 被浏览器节流到约 1Hz，估出来会明显偏低，这种情况与异常
+  // 一律落回 60（就绪后由后端 ABR 按实测链路降码率/降帧率）。
+  let deskHzPromise=null;
+  function deskRefreshHz(){
+    if(deskHzPromise)return deskHzPromise;
+    deskHzPromise=new Promise(res=>{
+      if(typeof requestAnimationFrame!=='function'||document.hidden===true){res(60);return}
+      const gaps=[];let last=0,n=0;
+      const step=t=>{
+        if(last>0)gaps.push(t-last);
+        last=t;n++;
+        if(n<12){requestAnimationFrame(step);return}
+        gaps.sort((a,b)=>a-b);
+        const med=gaps[Math.floor(gaps.length/2)]||16.7;
+        const hz=Math.round(1000/med);
+        res(hz>=25?Math.min(60,Math.max(30,hz)):60);
+      };
+      requestAnimationFrame(step);
+    });
+    return deskHzPromise;
+  }
   const onFs=()=>{if(!+$('#deskW').value)onChange()};
   document.addEventListener('fullscreenchange',onFs);
   const ctrls=['#deskDisp','#deskW','#deskQ','#deskFps'].map(sel=>{const el=$(sel);if(el)el.addEventListener('change',onChange);return el}).filter(Boolean);
@@ -3086,7 +3108,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
       // 新一次开流改用新档位，帧率窗口重新起算（重启本身不算一次「仍然差/仍然好」）
       // lastFrameAt 置 0：等新流真的画出第一帧才开始计帧率（否则重连的编码协商期会被算成「慢」）。
       statT0=performance.now();desk.drawnWin=0;upStreak=0;downStreak=0;lastFrameAt=0;
-      const prof=deskTargetProfile(),wSel=prof.w,qSel=+$('#deskQ').value||prof.q,fpsSel=+$('#deskFps').value||30;
+      const prof=deskTargetProfile(),wSel=prof.w,qSel=+$('#deskQ').value||prof.q,fpsSel=+$('#deskFps').value||await deskRefreshHz();
       const codecs=await deskDetectVideoCodecs(badCodecs,wSel);
       if(ac.signal.aborted||my!==desk.loopId)break;
       restart=false;

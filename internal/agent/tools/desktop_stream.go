@@ -481,7 +481,10 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	fc := newFrameCache()
 	defer fc.close()
 	fk := frameKey{a.Display, a.MaxWidth, a.Quality, ""}
-	frameInterval := time.Second / time.Duration(a.MaxFPS)
+	// curFPS 是当前实际推流帧率：ABR 在码率阶梯降到底后会把帧率压到 abrMinFPS（上限仍是
+	// 用户/前端选的 a.MaxFPS），所以帧间隔与编码器 -r 都跟着 curFPS 走。
+	curFPS := a.MaxFPS
+	frameInterval := time.Second / time.Duration(curFPS)
 
 	// 按客户端声明顺序筛选视频编码候选（例如 ["h265", "h264", "jpeg"]）
 	var videoPrefs []string
@@ -593,7 +596,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		}
 		fam := vencFam
 		bps := videoBitrateForFamily(ladder.current().BitrateBps, fam)
-		if err := e.Reconfigure(vencW, vencH, bps, a.MaxFPS); err != nil {
+		if err := e.Reconfigure(vencW, vencH, bps, curFPS); err != nil {
 			cb.recordFailure()
 			closeActiveVenc()
 			var rest []string
@@ -869,7 +872,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				if venc == nil {
 					for _, pref := range videoPrefs {
 						// HEVC 用 0.65 系数压码率；H.264 保持原阶梯
-						e, err := makeEncoder(pref, ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, pref), a.MaxFPS)
+						e, err := makeEncoder(pref, ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, pref), curFPS)
 						if err == nil {
 							if !setActiveVenc(e) {
 								break
@@ -892,7 +895,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 						videoDisabled = true
 					}
 				} else if vencW != ew || vencH != eh {
-					if err := venc.Reconfigure(ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, vencFam), a.MaxFPS); err != nil {
+					if err := venc.Reconfigure(ew, eh, videoBitrateForFamily(ladder.current().BitrateBps, vencFam), curFPS); err != nil {
 						closeActiveVenc()
 						videoDisabled = true
 						flushRemain = 0
@@ -1033,10 +1036,21 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			case abrDown:
 				if ladder.stepDown() {
 					applyVideoTier()
+				} else if curFPS > abrMinFPS {
+					// 码率阶梯已到底：再省一档帧率，让每帧分到双倍码率，比继续压码率更能保住清晰度。
+					// 编码器 -r 与率控都跟着 curFPS，所以要重配（重建进程 → 下一帧关键帧）。
+					curFPS = abrMinFPS
+					frameInterval = time.Second / time.Duration(curFPS)
+					applyVideoTier()
 				}
 				abr.Applied(time.Now())
 			case abrUp:
-				if ladder.stepUp() {
+				if curFPS < a.MaxFPS {
+					// 先还帧率再升码率档，别在链路刚好转时一次改两样。
+					curFPS = a.MaxFPS
+					frameInterval = time.Second / time.Duration(curFPS)
+					applyVideoTier()
+				} else if ladder.stepUp() {
 					applyVideoTier()
 				}
 				abr.Applied(time.Now())

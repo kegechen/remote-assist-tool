@@ -33,6 +33,9 @@ func defaultABRConfig() abrConfig {
 	}
 }
 
+// abrMinFPS 阶梯降到底后再降档时的帧率下限：再低就影响可操作性了。
+const abrMinFPS = 30
+
 type abrAction int
 
 const (
