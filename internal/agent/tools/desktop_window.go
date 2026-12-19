@@ -40,6 +40,9 @@ type ListWindowsResult struct {
 	// 桌面很罕见，但单个响应受 relay 4MiB 消息上限约束，必须有个兜底，不能把上千个窗口
 	// 一次性序列化回传。
 	Truncated bool `json:"truncated,omitempty"`
+	// Env 是当前图形会话环境（"interactive" / "locked" / "headless"）；后端不支持判断时省略。
+	// 锁屏/无头时窗口列表可能是空的，Env 让调用方知道原因并改走 exec。
+	Env string `json:"env,omitempty"`
 }
 
 // listWindowsMax 单次 list_windows 返回的窗口上限。与 list_dir 默认 200 对齐：一般桌面
@@ -113,7 +116,11 @@ func (t *ListWindowsTool) Run(ctx context.Context, raw json.RawMessage, _ agent.
 	for i := range wins {
 		wins[i].Title = clampWindowTitle(wins[i].Title)
 	}
-	return json.Marshal(ListWindowsResult{Windows: wins, Count: len(wins), Truncated: truncated})
+	env := ops.envState()
+	if env == "interactive" {
+		env = ""
+	}
+	return json.Marshal(ListWindowsResult{Windows: wins, Count: len(wins), Truncated: truncated, Env: env})
 }
 
 type FocusWindowArgs struct {

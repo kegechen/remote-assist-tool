@@ -84,6 +84,17 @@ type DesktopOps struct {
 	// FocusWindow 把指定窗口（ID 取自 ListWindows）切到前台。平台未实现时留空。
 	// 只保证「同一会话内由 ListWindows 返回的 ID 可被 FocusWindow 使用」，不承诺跨重启稳定。
 	FocusWindow func(id string) error
+	// Env 可选：当前图形会话环境，返回 "interactive" / "locked" / "headless"；判断不出时
+	// 返回空串（结果里省略该字段）。用于把锁屏/无头从「抓屏失败」里区分出来。
+	Env func() string
+}
+
+// envState 返回后端报告的环境状态（"interactive"/"locked"/"headless"），未知时为空。
+func (o *DesktopOps) envState() string {
+	if o == nil || o.Env == nil {
+		return ""
+	}
+	return o.Env()
 }
 
 // 长轮询参数：单次最长等待、等待期间的最小重查间隔。
@@ -254,6 +265,9 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 			img, rect, err = ops.Capture(a.Display)
 		}
 		if err != nil {
+			if env := ops.envState(); env != "" && env != "interactive" {
+				return nil, fmt.Errorf("capture failed (env=%s): %w", env, err)
+			}
 			return nil, fmt.Errorf("capture failed: %w", err)
 		}
 		if region != nil {

@@ -102,6 +102,9 @@ func main() {
 	case "--version", "-version", "version":
 		fmt.Printf("remote-assist %s\n", version.Info())
 		return
+	case "skill":
+		runSkill(os.Args[2:])
+		return
 	case "service":
 		if err := runServiceCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "service:", err)

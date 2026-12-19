@@ -574,6 +574,14 @@ func platformDesktopOps() *DesktopOps {
 			})
 			return err
 		},
+		Env: func() string {
+			var env string
+			// 与窗口枚举一致：读的是交互桌面状态，放在 winInputLane 上取。
+			winInputLane.do(func() {
+				env = winDesktopEnv()
+			})
+			return env
+		},
 	}
 }
 

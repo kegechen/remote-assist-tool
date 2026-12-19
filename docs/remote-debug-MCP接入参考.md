@@ -71,6 +71,10 @@ Cursor、Trae、Cline 等大多沿用与 Claude Code 相同的 `mcpServers` JSON
 核心永远是：**command = 二进制路径，args = `["help", "--mcp-stdio"]`**。
 
 > 用 `install.sh` 装过且安装目录已在 PATH 中，`command` 直接写 `remote` 即可。改完配置需重启客户端（或其 MCP 连接）生效。
+>
+> 还可以跑 `remote skill install`：把给 Agent 看的 `SKILL.md`（工具用法、回执语义、桌面坐标规矩与安全边界）写到
+> `~/.claude/skills/remote-assist-debug/` 和 `~/.agents/skills/remote-assist-debug/`，并打印可直接粘贴的
+> MCP 配置片段。`remote skill status` 查看状态（换路径/升级后显示 `outdated`），`remote skill uninstall` 卸载。
 
 ---
 
