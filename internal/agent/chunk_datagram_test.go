@@ -405,10 +405,10 @@ func TestDaemonRoutesDeskReport(t *testing.T) {
 	d.Inject(unknownMsg)
 	d.Inject(seal(proto.DeskReportBody{FramesOK: 10, FramesBad: 0}))
 	deadline := time.Now().Add(2 * time.Second)
-	for !sink.repSeen && time.Now().Before(deadline) {
+	for !sink.DatagramStats().Active && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !sink.repSeen {
+	if !sink.DatagramStats().Active {
 		t.Fatal("良构报告未被路由到 sinks")
 	}
 	// 带 stalled 的报告：dgramOff 置位。
