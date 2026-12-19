@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net"
 	"path/filepath"
 	"sync/atomic"
@@ -213,10 +214,41 @@ func TestQUICHandshakeWithoutStreamCountsTowardLimits(t *testing.T) {
 	defer idle.CloseWithError(0, "")
 	time.Sleep(200 * time.Millisecond) // 让 relay 处理完这条连接的 Accept
 
-	c := dialQUIC(t, addr)
-	c.send(t, proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v1.1.0"})
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if line, err := c.r.ReadBytes('\n'); err == nil {
+	// 第二条连接必须被拒。relay 在握手完成、Accept 到连接时就以 "too many connections" 关它：
+	// 客户端在 DialAddr / OpenStreamSync / 写入哪一个阶段撞上这个应用层错误取决于调度，
+	// 三者都算被拒（满载 runner 上尤其明显）。
+	tooMany := func(err error) bool {
+		var ae *quic.ApplicationError
+		return errors.As(err, &ae) && ae.ErrorMessage == "too many connections"
+	}
+	qc, err := quic.DialAddr(ctx, addr, quictransport.TLSConfig(&tls.Config{InsecureSkipVerify: true}), quictransport.ClientConfig())
+	if err != nil {
+		if tooMany(err) {
+			return
+		}
+		t.Fatalf("第二条 QUIC 连接失败的原因不是连接数限制: %v", err)
+	}
+	defer qc.CloseWithError(0, "")
+	st, err := qc.OpenStreamSync(ctx)
+	if err != nil {
+		if tooMany(err) {
+			return
+		}
+		t.Fatalf("第二条 QUIC 连接开流失败的原因不是连接数限制: %v", err)
+	}
+	c := quictransport.NewConn(qc, st)
+	t.Cleanup(func() { c.Close() })
+	lc := &lineConn{Conn: c, r: bufio.NewReader(c)}
+	msg, _ := proto.NewMessage(proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v1.1.0"})
+	raw, _ := json.Marshal(msg)
+	if _, err := lc.Write(append(raw, '\n')); err != nil {
+		if tooMany(err) {
+			return
+		}
+		t.Fatalf("写入注册请求时连接已断，原因不是连接数限制: %v", err)
+	}
+	_ = lc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if line, err := lc.r.ReadBytes('\n'); err == nil {
 		t.Fatalf("已有一条未开流的连接占满每 IP 名额，第二条应被拒，却收到 %s", line)
 	}
 }
