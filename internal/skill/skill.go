@@ -71,8 +71,8 @@ to one "share" machine — the remote computer whose assist code the user gave y
    then 0..1 **relative to the region**, not the whole screen. Without ` + "`region`" + `, x/y are
    0..1 relative to the chosen display. ` + "`click`" + ` means move + down + up in one event.
 3. Prefer one ` + "`{\"type\":\"text\",\"text\":\"...\"}`" + ` event over many key events; long,
-   multi-line or non-ASCII text is pasted via the clipboard and the previous clipboard is
-   restored. Use ` + "`key_down`" + ` / ` + "`key_up`" + ` for shortcuts (` + "`{\"key\":\"Control\"}`" + ` + ` + "`\"c\"`" + `).
+   multi-line or non-ASCII text is pasted via the clipboard on Windows (the previous
+   clipboard is restored). Use ` + "`key_down`" + ` / ` + "`key_up`" + ` for shortcuts (` + "`{\"key\":\"Control\"}`" + ` + ` + "`\"c\"`" + `).
 4. ` + "`list_windows`" + ` results may carry ` + "`env: \"locked\"`" + ` or ` + "`\"headless\"`" + `, and a failed
    ` + "`screen_capture`" + ` error may carry ` + "`env=locked|headless`" + `. That means there is no usable
    interactive desktop right now: stop retrying the desktop and use ` + "`exec`" + ` instead.

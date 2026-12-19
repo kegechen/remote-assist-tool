@@ -402,12 +402,12 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `--self-update` | `off` | 同 share，但 help 只装不切（下载校验后装好、下次启动生效）；替换正在运行的协助进程会断开 SSH/MCP 会话 |
 | `--plain` | `false` | 非 TLS（仅开发） |
 
-## MCP 工具一览（12 个）
+## MCP 工具一览（21 个）
 
 | 工具 | 说明 |
 |------|------|
 | `connect` | 用协助码与远端配对，必须先调用；可选 `server=` 覆盖 relay 地址（用于 standalone/LAN） |
-| `exec` | 远端按 argv 运行命令（不过 shell） |
+| `exec` | 远端按 argv 运行命令（不过 shell）；`detach=true` 后台启动并立即返回 `pid` 与 `log_path`（之后用 `tail_log` 看输出、`process_kill` 结束） |
 | `read_file` / `write_file` | 读 / 写远端文件（设了 `--root` 则限于该子树；单次最多 1 MiB） |
 | `list_dir` / `stat` / `glob` / `grep` | 远端文件系统探索 |
 | `process_list` | 列远端进程；`stats=true` 还会采样每进程 CPU%/内存（含 NVIDIA 显存），结果带 `self_pid`（share 自身 PID） |
@@ -415,8 +415,15 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `tail_log` | 读远端日志末尾 N 行 |
 | `upload_file` | 把本地文件分块（512 KiB）推送到远端 —— DLL/EXE/zip 等二进制 |
 | `download_file` | 把远端文件分块拉到本地 —— crash dump / 日志归档等 |
+| `screen_capture` | 截屏返回 JPEG（需 share 带 `--enable-desktop`）；支持 `region`（归一化 x/y/w/h）或 `window`（`list_windows` 的 id）只截局部，默认 q80 |
+| `input` | 注入鼠标键盘（需 `--enable-desktop`）；坐标归一化 0..1，带 `region` 时相对该裁剪区域；长文本/多行/中文在 Windows 走剪贴板粘贴并恢复原剪贴板 |
+| `list_windows` / `focus_window` | 枚举可见顶层窗口 / 把窗口切到前台（Windows 与 Linux X11）；锁屏或无头时结果带 `env` |
+| `pty_open` / `pty_write` / `pty_resize` / `pty_close` | 真终端（PTY / ConPTY），默认关闭，需 share 带 `--allow-pty` |
 
 `upload_file` / `download_file` 为 host 端复合工具，内部循环调用 `write_file` / `read_file`，share 端零改动。
+
+想让 AI Agent 自动按最佳实践用这些工具，可运行 `remote skill install`：会把 `SKILL.md` 装到
+`~/.claude/skills/remote-assist-debug/` 与 `~/.agents/skills/remote-assist-debug/`，并打印 MCP 配置片段。
 
 ## 安全特性
 

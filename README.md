@@ -404,12 +404,12 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `--self-update` | `off` | Same as share, but help only ever stages (installs for the next start); replacing a running helper would drop the SSH/MCP session |
 | `--plain` | `false` | Non-TLS (development only) |
 
-## MCP Tools Overview (12)
+## MCP Tools Overview (21)
 
 | Tool | Description |
 |------|------|
 | `connect` | Pair with the remote side using the assist code; must be called first; optional `server=` overrides the relay address (for standalone/LAN) |
-| `exec` | Run a command on the remote side by argv (not through a shell) |
+| `exec` | Run a command on the remote side by argv (not through a shell); `detach=true` starts it in the background and returns `pid` + `log_path` at once (read with `tail_log`, stop with `process_kill`) |
 | `read_file` / `write_file` | Read / write remote files (limited to the `--root` subtree if set; at most 1 MiB per call) |
 | `list_dir` / `stat` / `glob` / `grep` | Explore the remote file system |
 | `process_list` | List remote processes; `stats=true` also samples per-process CPU%/memory (and NVIDIA GPU memory), and the result carries `self_pid` (the share's own PID) |
@@ -417,8 +417,15 @@ remote-assist-relay-windows-amd64.exe run --listen :8443 --ttl 1h
 | `tail_log` | Read the last N lines of a remote log |
 | `upload_file` | Push a local file to the remote side in chunks (512 KiB) — binaries such as DLL/EXE/zip |
 | `download_file` | Pull a remote file to the local machine in chunks — crash dumps / log archives, etc. |
+| `screen_capture` | Capture the remote screen as JPEG (requires `--enable-desktop` on share); `region` (normalized x/y/w/h) or `window` (id from `list_windows`) crops to a part of the screen, default quality 80 |
+| `input` | Inject mouse/keyboard (requires `--enable-desktop`); coordinates are normalized 0..1, or relative to the `region` you pass (paired with `screen_capture`); long/multiline/non-ASCII text is pasted via the clipboard on Windows and the previous clipboard is restored |
+| `list_windows` / `focus_window` | List visible top-level windows / bring one to the foreground (Windows and Linux X11); results carry `env` when the desktop is locked or headless |
+| `pty_open` / `pty_write` / `pty_resize` / `pty_close` | Real terminal (PTY / ConPTY); off by default, requires `--allow-pty` on share |
 
 `upload_file` / `download_file` are host-side composite tools that loop over `write_file` / `read_file` internally, with zero changes on the share side.
+
+To let an AI agent use these tools by the book, run `remote skill install`: it writes `SKILL.md` to
+`~/.claude/skills/remote-assist-debug/` and `~/.agents/skills/remote-assist-debug/` and prints the MCP config snippet.
 
 ## Security Features
 
