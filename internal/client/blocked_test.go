@@ -251,6 +251,7 @@ func TestLogTransportWording(t *testing.T) {
 		{"TCP 仍在途", nil, "TCP 不可达"},
 		{"拨号被拒", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, "TCP 不可达"},
 		{"超时", context.DeadlineExceeded, "TCP 不可达"},
+		{"TCP 也连上了（竞速输了）", errTCPAlsoConnected, "均可达"},
 		{"连上后被关", io.EOF, "TCP 连接失败（EOF）"},
 		{"连上后被重置", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}, "TCP 连接失败（read tcp: connection reset）"},
 	}

@@ -98,14 +98,32 @@ func probeFFmpegEncoders() (string, map[string]bool) {
 // 却返回 0x80004005；虚拟机/远程桌面里 NVENC/QSV 也可能没有可用设备。这里对候选编码器做一次
 // 极小的真实编码（64x64、3 帧、输出到 null），成功才认为可用；结果按进程缓存。
 
+// encoderUsableEntry 试编结果缓存：成功永久可信；失败只短缓存——硬件编码器可能因为
+// 上一次流刚停（QSV 会话/驱动未释放）瞬时试编失败，若把 false 永久缓存，整个 share
+// 进程生命周期都会跳过该编码器（H.265 就一直协商不上，只能回退 H.264）。
+type encoderUsableEntry struct {
+	ok bool
+	at time.Time
+}
+
+const (
+	// encoderFailTTL 试编失败结果的缓存时长，过期后重新试编。
+	encoderFailTTL = 15 * time.Second
+	// encoderProbeTimeout 单次试编超时（硬件编码器首次初始化较慢，QSV HEVC 约 1~3s）。
+	encoderProbeTimeout = 6 * time.Second
+)
+
 var (
 	encoderUsableMu sync.Mutex
-	encoderUsableOK = map[string]bool{}
+	encoderUsableOK = map[string]encoderUsableEntry{}
+	// encoderProbeMu 串行化真实试编：硬件编码器（尤其 QSV）不支持并发会话，预热 goroutine 与
+	// 首次 desktop_stream 同时试编同一/不同硬件编码器会互相挤掉，误判为不可用。
+	encoderProbeMu sync.Mutex
 )
 
 func resetEncoderUsabilityCacheForTest() {
 	encoderUsableMu.Lock()
-	encoderUsableOK = map[string]bool{}
+	encoderUsableOK = map[string]encoderUsableEntry{}
 	encoderUsableMu.Unlock()
 }
 
@@ -123,12 +141,26 @@ func videoEncoderTuning(name string) []string {
 	low := strings.ToLower(name)
 	switch {
 	case strings.Contains(low, "nvenc"):
-		return []string{"-preset", "p1", "-tune", "ull", "-rc", "vbr", "-zerolatency", "1", "-delay", "0"}
+		args := []string{"-preset", "p1", "-tune", "ull", "-rc", "vbr", "-zerolatency", "1", "-delay", "0"}
+		if strings.HasPrefix(low, "h264_") {
+			args = append(args, "-profile:v", "main")
+		}
+		return args
 	case strings.Contains(low, "qsv"):
 		// async_depth 默认 4 会把首帧压住好几帧，实时流必须降到 1
-		return []string{"-preset", "veryfast", "-look_ahead", "0", "-async_depth", "1"}
+		args := []string{"-preset", "veryfast", "-look_ahead", "0", "-async_depth", "1"}
+		if strings.HasPrefix(low, "h264_") {
+			// QSV 默认输出 High profile；约束成 Main，与前端 WebCodecs 首选
+			// avc1.4D40..（Main）一致，避免 profile 不符造成解码异常。
+			args = append(args, "-profile:v", "main")
+		}
+		return args
 	case strings.Contains(low, "amf"):
-		return []string{"-quality", "speed", "-usage", "ultralowlatency"}
+		args := []string{"-quality", "speed", "-usage", "ultralowlatency"}
+		if strings.HasPrefix(low, "h264_") {
+			args = append(args, "-profile:v", "main")
+		}
+		return args
 	case strings.Contains(low, "videotoolbox"):
 		return []string{"-realtime", "1"}
 	}
@@ -151,23 +183,48 @@ func encoderSmokeArgs(name string) []string {
 }
 
 func encoderUsable(bin, name string) bool {
+	now := time.Now()
 	encoderUsableMu.Lock()
-	if v, ok := encoderUsableOK[name]; ok {
-		encoderUsableMu.Unlock()
-		return v
+	if e, ok := encoderUsableOK[name]; ok {
+		if e.ok || now.Sub(e.at) < encoderFailTTL {
+			encoderUsableMu.Unlock()
+			return e.ok
+		}
 	}
 	encoderUsableMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	encoderProbeMu.Lock()
+	defer encoderProbeMu.Unlock()
+	// 拿到串行锁后复查：可能已被并发的预热/建流探测过。
+	now = time.Now()
+	encoderUsableMu.Lock()
+	if e, ok := encoderUsableOK[name]; ok {
+		if e.ok || now.Sub(e.at) < encoderFailTTL {
+			encoderUsableMu.Unlock()
+			return e.ok
+		}
+	}
+	encoderUsableMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), encoderProbeTimeout)
 	defer cancel()
 	ok := exec.CommandContext(ctx, bin, encoderSmokeArgs(name)...).Run() == nil
 	encoderUsableMu.Lock()
-	encoderUsableOK[name] = ok
+	encoderUsableOK[name] = encoderUsableEntry{ok: ok, at: time.Now()}
 	encoderUsableMu.Unlock()
 	return ok
 }
 
-// autoEncoderOrder 平台默认的硬件优先顺序。H.264 保持 libx264 优先（画质/延迟更稳），
-// 仅在没有 libx264 时才用系统 MFT；H.265 只在硬件编码器真实可用时自动启用。
+// autoEncoderOrder 平台默认的编码器顺序：**硬件优先、软编兜底**。
+//
+// 2026-12 调整：此前 H.264 固定 libx264 优先（画质稳），但软编在 1080p60 / 高码率下
+// 吃 CPU 且码率效率不如硬件编码（实测同画质 QSV 码流约小 2 倍），慢上行链路下更容易
+// 掉帧。现在：
+//   - Windows: nvenc → qsv → amf → libx264 → h264_mf（MFT 放最后：部分机器运行时探针
+//     能过，但 1080p 实际编码会超时/质量差，只在前面的都不可用时才用它）
+//   - Linux: nvenc → qsv → vaapi → libx264
+//   - macOS: videotoolbox → libx264
+//
+// 想强制软编可设 REMOTE_DESKTOP_VIDEO_ENCODER=x264。
+// H.265 仍只在硬件编码器真实可用时自动启用（libx265 软编太慢）。
 func autoEncoderOrder(family, goos string) []string {
 	if family == "h265" || family == "hevc" {
 		switch goos {
@@ -182,7 +239,9 @@ func autoEncoderOrder(family, goos string) []string {
 	}
 	switch goos {
 	case "windows":
-		return []string{"libx264", "h264_mf"}
+		return []string{"h264_nvenc", "h264_qsv", "h264_amf", "libx264", "h264_mf"}
+	case "linux":
+		return []string{"h264_nvenc", "h264_qsv", "h264_vaapi", "libx264"}
 	case "darwin":
 		return []string{"h264_videotoolbox", "libx264"}
 	default:
@@ -356,9 +415,13 @@ func newSystemVideoEncoder(family string, w, h, bitrateBps, fps int) (VideoEncod
 	return enc, nil
 }
 
-// libx264Preset 按分辨率选 x264 预设：≤1080p 用 superfast（同码率下比 ultrafast 明显更
-// 清晰，软编单帧仍在帧间隔内）；更高分辨率回 ultrafast，避免软编吃满 CPU 反而掉帧。
-func libx264Preset(w, h int) string {
+// libx264Preset 按分辨率与帧率选 x264 预设：
+//   - 帧率 ≥50：优先保延迟/吞吐，用 ultrafast（otherwise 软编在 1080p60 下可能吃不消）；
+//   - 帧率较低：≤1080p 用 superfast（同码率画质更好），更高分辨率回 ultrafast。
+func libx264Preset(w, h, fps int) string {
+	if fps >= 50 {
+		return "ultrafast"
+	}
 	if w*h <= 1920*1200 {
 		return "superfast"
 	}
@@ -399,7 +462,8 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 		// 硬件编码器用 VBR + 半码率 VBV，压低首帧/突发延迟
 		args = append(args, "-maxrate", strconv.Itoa(e.bitrateBps), "-bufsize", strconv.Itoa(e.bitrateBps/2))
 	}
-	args = append(args, "-g", strconv.Itoa(e.fps*2), "-bf", "0")
+	// GOP 1 秒：数据报丢帧/缺参考后会停等下一个关键帧，GOP 太长等于花屏/冻结更久。
+	args = append(args, "-g", strconv.Itoa(e.fps), "-bf", "0")
 	args = append(args, videoEncoderTuning(e.name)...)
 	if e.family == "h265" {
 		if e.name == "libx265" {
@@ -411,7 +475,7 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 		// bufsize 取 1×码率：0.5× 在运动画面下率控窗口太窄、块效应明显；zerolatency 已经
 		// 保证无帧级缓冲，放宽到 1× 只影响 VBV 窗口、不增加端到端延迟。
 		args = append(args,
-			"-preset", libx264Preset(e.w, e.h),
+			"-preset", libx264Preset(e.w, e.h, e.fps),
 			"-tune", "zerolatency",
 			"-threads", "0",
 			"-maxrate", strconv.Itoa(e.bitrateBps),

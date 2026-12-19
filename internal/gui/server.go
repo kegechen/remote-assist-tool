@@ -38,9 +38,9 @@ type Server struct {
 	cliVersion    string // 本地 help cli 版本（优先读 buildinfo，启动时可由 SetCLIVersion 补充）
 	token         string // 启动时随机生成，见 guard
 
-	mu         sync.Mutex
-	client     *MCPClient
-	connected  bool
+	mu        sync.Mutex
+	client    *MCPClient
+	connected bool
 	// connGen 每次用户主动改变连接意图（connect/disconnect）时自增。守护线程发起自动
 	// 重连时捕获它，安装前若发现已变，说明用户在退避/连接期间自己接管了连接，这次过期
 	// 重连必须放弃、绝不覆盖用户当前的 client。
@@ -52,27 +52,28 @@ type Server struct {
 	lastServer        string
 	lastNoAuth        bool
 	lastIgnoreDefault bool
-	connectCancel context.CancelFunc // 正在建立中的 /api/connect，被新连接/取消顶替时调用
-	dropClient      *MCPClient // 与 dropWhy 配对：哪条 client 是因何被 watchPeer 主动关闭的
-	dropWhy         dropInfo
-	reconnectFail   dropInfo // 最近一次重连失败的可归类原因
-	reconnectFailOK bool
-	lastMinProto string // 经降级/用户确认以 v1 连上时为 "1"；自动重连必须沿用，否则断线重连会退回默认值被拒
-	protoVersion string
-	peerVersion  string
-	helpVersion  string
-	peerHost     string
-	effectiveSrv string
-	sessionID    string
-	p2p          bool
-	p2pPath      string // direct / udp_relay，见 proto.P2PPath*
-	connectedAt  time.Time
-	guardStarted bool
-	upgradeMu    sync.Mutex
-	upgrading    atomic.Bool
-	previewCache string
-	previewMu    sync.Mutex
-	previewLoads map[string]*previewLoad
+	connectCancel     context.CancelFunc // 正在建立中的 /api/connect，被新连接/取消顶替时调用
+	dropClient        *MCPClient         // 与 dropWhy 配对：哪条 client 是因何被 watchPeer 主动关闭的
+	dropWhy           dropInfo
+	reconnectFail     dropInfo // 最近一次重连失败的可归类原因
+	reconnectFailOK   bool
+	lastMinProto      string // 经降级/用户确认以 v1 连上时为 "1"；自动重连必须沿用，否则断线重连会退回默认值被拒
+	protoVersion      string
+	datagram          bool // 桌面流数据报是否协商成功（来自 connect 元数据）
+	peerVersion       string
+	helpVersion       string
+	peerHost          string
+	effectiveSrv      string
+	sessionID         string
+	p2p               bool
+	p2pPath           string // direct / udp_relay，见 proto.P2PPath*
+	connectedAt       time.Time
+	guardStarted      bool
+	upgradeMu         sync.Mutex
+	upgrading         atomic.Bool
+	previewCache      string
+	previewMu         sync.Mutex
+	previewLoads      map[string]*previewLoad
 
 	// 远程桌面低延迟输入管线（严格保序 + 最多 6 路在途）
 	inputMu       sync.Mutex
@@ -610,6 +611,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"webui_version": version.Info(), "p2p": s.p2p,
 		"p2p_path":      s.p2pPath,
 		"proto_version": s.protoVersion,
+		"datagram":      s.datagram,
 	}
 	if !s.connectedAt.IsZero() {
 		result["connected_seconds"] = int64(time.Since(s.connectedAt).Seconds())
@@ -864,6 +866,7 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 		s.p2p = false
 		s.p2pPath = ""
 		s.protoVersion = ""
+		s.datagram = false
 		s.connectedAt = time.Time{}
 	}
 	s.mu.Unlock()

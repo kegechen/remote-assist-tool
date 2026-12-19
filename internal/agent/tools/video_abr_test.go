@@ -3,10 +3,15 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/remote-assist/tool/internal/agent"
+	"github.com/remote-assist/tool/internal/proto"
 )
 
 func TestVideoABRBackpressureAndHysteresis(t *testing.T) {
@@ -205,8 +210,10 @@ func TestDesktopStreamABRDropsFPSAtBottomTier(t *testing.T) {
 		},
 	}
 	sink := &slowSink{delay: 140 * time.Millisecond}
-	ctx, cancel := context.WithCancel(context.Background())
+	// 需要会话协商了数据报，初始 60fps 才不会被可靠流上限压到 30（否则不会走降帧率分支）。
+	baseCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	ctx := proto.WithSession(baseCtx, proto.Session{Version: proto.ToolProtocolVersionV3, DeskDatagram: true})
 	done := make(chan error, 1)
 	go func() {
 		_, err := tool.Run(ctx, json.RawMessage(`{"max_fps":60,"max_width":800,"codecs":["h264"]}`), sink)
@@ -258,4 +265,272 @@ func TestVideoABRObserveLoss(t *testing.T) {
 	if act := a.Observe(0, t0.Add(5*time.Second+12*time.Second+time.Millisecond)); act != abrUp {
 		t.Fatalf("平静满 growAfter 应回升: %v", act)
 	}
+}
+
+// 没有数据报（session.DeskDatagram=false，即 relay 没开 QUIC / TCP 回退）时，自动帧率
+// 上限压到 30：这是可靠流（JSON+base64 单流）下的合理参数。
+func TestDesktopStreamClampsFPSWithoutDatagram(t *testing.T) {
+	var seq atomic.Int32
+	ops := &DesktopOps{
+		Displays: func() (int, error) { return 1, nil },
+		Bounds:   func(int) (image.Rectangle, error) { return image.Rect(0, 0, 1280, 720), nil },
+		Capture: func(int) (*image.RGBA, image.Rectangle, error) {
+			img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+			v := uint8(seq.Add(1))
+			for i := 0; i < len(img.Pix); i += 4 {
+				img.Pix[i], img.Pix[i+3] = v, 255
+			}
+			return img, image.Rect(0, 0, 1280, 720), nil
+		},
+	}
+	var createdFPS atomic.Int64
+	enc := &abrFakeEnc{}
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     ops,
+		encoderFactory: func(_, _, _, fps int) (VideoEncoder, error) {
+			createdFPS.Store(int64(fps))
+			return enc, nil
+		},
+	}
+	sink := newMemStreamSink()
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// 会话存在但没协商数据报（真实 TCP 回退路径）
+	ctx := proto.WithSession(baseCtx, proto.Session{Version: proto.ToolProtocolVersionV3, DeskDatagram: false})
+	go func() {
+		_, _ = tool.Run(ctx, json.RawMessage(`{"max_fps":60,"max_width":1280,"codecs":["h264"]}`), sink)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for createdFPS.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if got := createdFPS.Load(); got == 0 || got > 30 {
+		t.Fatalf("无数据报时编码器初始帧率=%d，应被压到 ≤30", got)
+	}
+}
+
+// datagramSink 在 memStreamSink 之上模拟数据报反馈通道：前几帧报 Active，随后报 Fallback。
+type datagramSink struct {
+	*memStreamSink
+	active   atomic.Bool
+	fallback atomic.Bool
+}
+
+func (s *datagramSink) DatagramStats() agent.DatagramStats {
+	return agent.DatagramStats{Active: s.active.Load(), Fallback: s.fallback.Load()}
+}
+
+// 数据报在运行中回退可靠流（发送失败/停摆/持续高丢帧）：desktop_stream 应把帧率上限收到
+// 30（通过重配编码器生效），而不是继续按 60fps 往可靠流里灌。
+func TestDesktopStreamDatagramFallbackCapsFPS(t *testing.T) {
+	var seq atomic.Int32
+	ops := &DesktopOps{
+		Displays: func() (int, error) { return 1, nil },
+		Bounds:   func(int) (image.Rectangle, error) { return image.Rect(0, 0, 1280, 720), nil },
+		Capture: func(int) (*image.RGBA, image.Rectangle, error) {
+			img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+			v := uint8(seq.Add(1))
+			for i := 0; i < len(img.Pix); i += 4 {
+				img.Pix[i], img.Pix[i+3] = v, 255
+			}
+			return img, image.Rect(0, 0, 1280, 720), nil
+		},
+	}
+	enc := &abrFakeEnc{}
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     ops,
+		encoderFactory: func(_, _, _, _ int) (VideoEncoder, error) {
+			return enc, nil
+		},
+	}
+	sink := &datagramSink{memStreamSink: newMemStreamSink()}
+	sink.active.Store(true) // 一开始数据报在用
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := proto.WithSession(baseCtx, proto.Session{Version: proto.ToolProtocolVersionV3, DeskDatagram: true})
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Run(ctx, json.RawMessage(`{"max_fps":60,"max_width":1280,"codecs":["h264"]}`), sink)
+		done <- err
+	}()
+	// 让它按 60fps 先跑一会儿，再模拟回退（Active=false, Fallback=true）。
+	time.Sleep(150 * time.Millisecond)
+	sink.active.Store(false)
+	sink.fallback.Store(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if enc.lastFPS.Load() == int64(abrMinFPS) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if got := enc.lastFPS.Load(); got != int64(abrMinFPS) {
+		t.Fatalf("数据报回退后编码器帧率=%d，应被收到 %d", got, abrMinFPS)
+	}
+}
+
+// 显式 datagram:false（即使会话协商过数据报）也应走可靠流保守上限 30fps。
+func TestDesktopStreamClampsFPSWhenDatagramDisabledByRequest(t *testing.T) {
+	var seq atomic.Int32
+	ops := &DesktopOps{
+		Displays: func() (int, error) { return 1, nil },
+		Bounds:   func(int) (image.Rectangle, error) { return image.Rect(0, 0, 1280, 720), nil },
+		Capture: func(int) (*image.RGBA, image.Rectangle, error) {
+			img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+			v := uint8(seq.Add(1))
+			for i := 0; i < len(img.Pix); i += 4 {
+				img.Pix[i], img.Pix[i+3] = v, 255
+			}
+			return img, image.Rect(0, 0, 1280, 720), nil
+		},
+	}
+	var createdFPS atomic.Int64
+	enc := &abrFakeEnc{}
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     ops,
+		encoderFactory: func(_, _, _, fps int) (VideoEncoder, error) {
+			createdFPS.Store(int64(fps))
+			return enc, nil
+		},
+	}
+	sink := newMemStreamSink()
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := proto.WithSession(baseCtx, proto.Session{Version: proto.ToolProtocolVersionV3, DeskDatagram: true})
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Run(ctx, json.RawMessage(`{"max_fps":60,"max_width":1280,"codecs":["h264"],"datagram":false}`), sink)
+		done <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for createdFPS.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if got := createdFPS.Load(); got == 0 || got > 30 {
+		t.Fatalf("datagram:false 时初始帧率=%d，应 ≤30", got)
+	}
+}
+
+// 数据报回退可靠流时必须强制重建编码器（出 IDR）：即使帧率本来就是 30 不能靠
+// curFPS 变化触发重配，也必须重配，否则可靠流从丢帧后的 P 帧续传会花屏。
+func TestDesktopStreamDatagramFallbackForcesReconfigureAt30FPS(t *testing.T) {
+	var seq atomic.Int32
+	ops := &DesktopOps{
+		Displays: func() (int, error) { return 1, nil },
+		Bounds:   func(int) (image.Rectangle, error) { return image.Rect(0, 0, 1280, 720), nil },
+		Capture: func(int) (*image.RGBA, image.Rectangle, error) {
+			img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+			v := uint8(seq.Add(1))
+			for i := 0; i < len(img.Pix); i += 4 {
+				img.Pix[i], img.Pix[i+3] = v, 255
+			}
+			return img, image.Rect(0, 0, 1280, 720), nil
+		},
+	}
+	enc := &abrFakeEnc{}
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     ops,
+		encoderFactory: func(_, _, _, _ int) (VideoEncoder, error) {
+			return enc, nil
+		},
+	}
+	sink := &datagramSink{memStreamSink: newMemStreamSink()}
+	sink.active.Store(true)
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := proto.WithSession(baseCtx, proto.Session{Version: proto.ToolProtocolVersionV3, DeskDatagram: true})
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Run(ctx, json.RawMessage(`{"max_fps":30,"max_width":1280,"codecs":["h264"]}`), sink)
+		done <- err
+	}()
+	time.Sleep(120 * time.Millisecond)
+	sink.active.Store(false)
+	sink.fallback.Store(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for enc.reconfigs.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if enc.reconfigs.Load() == 0 {
+		t.Fatal("回退可靠流时（帧率未变）也必须 Reconfigure 强制出关键帧")
+	}
+}
+
+// 重配失败必须按该编码器故障处理：移除失败的一族（如 H.265）并尝试下一个候选
+// （H.264），而不是把本次调用直接判成 videoDisabled 永久回落 JPEG。
+func TestDesktopStreamReconfigFailureTriesNextCodec(t *testing.T) {
+	var seq atomic.Int32
+	ops := &DesktopOps{
+		Displays: func() (int, error) { return 1, nil },
+		Bounds:   func(int) (image.Rectangle, error) { return image.Rect(0, 0, 1280, 720), nil },
+		Capture: func(int) (*image.RGBA, image.Rectangle, error) {
+			img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+			v := uint8(seq.Add(1))
+			for i := 0; i < len(img.Pix); i += 4 {
+				img.Pix[i], img.Pix[i+3] = v, 255
+			}
+			return img, image.Rect(0, 0, 1280, 720), nil
+		},
+	}
+	var mu sync.Mutex
+	var seen []string
+	h265 := &abrFakeEnc{}
+	h264 := &abrFakeEnc{}
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     ops,
+		videoEncoderFactory: func(codec string, _, _, _, _ int) (VideoEncoder, error) {
+			mu.Lock()
+			seen = append(seen, codec)
+			mu.Unlock()
+			if codec == "h265" {
+				return &reconfigFailEnc{abrFakeEnc: h265}, nil
+			}
+			return h264, nil
+		},
+	}
+	sink := &slowSink{delay: 140 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Run(ctx, json.RawMessage(`{"max_fps":30,"max_width":1280,"codecs":["h265","h264"]}`), sink)
+		done <- err
+	}()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		got := append([]string(nil), seen...)
+		mu.Unlock()
+		if len(got) >= 2 && got[0] == "h265" && got[1] == "h264" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	mu.Lock()
+	got := append([]string(nil), seen...)
+	mu.Unlock()
+	if len(got) < 2 || got[0] != "h265" || got[1] != "h264" {
+		t.Fatalf("H.265 重配失败后应创建 H.264 候选，实际创建序列=%v", got)
+	}
+}
+
+type reconfigFailEnc struct{ *abrFakeEnc }
+
+func (f *reconfigFailEnc) Reconfigure(_, _, _, _ int) error {
+	f.reconfigs.Add(1)
+	return errors.New("reconfig boom")
 }

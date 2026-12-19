@@ -11,8 +11,9 @@ import "time"
 //   - 两次变更至少隔 minCutGap，避免编码器反复重建；
 //   - 持续 growAfter 无阻塞才回升一档。
 //
-// 只调码率（走 VideoEncoder.Reconfigure），不动分辨率与帧率：浏览器 VideoDecoder 配置后
-// 不接受 coded size 变化，改分辨率需要前端重建解码器，留给前端的「换档重连」。
+// ABR 动作由 desktop_stream 落到 resolution ladder 与帧率上，真正改档时在下一帧通过
+// VideoEncoder.Reconfigure 重建 ffmpeg 编码器并强制关键帧；浏览器 VideoDecoder 在关键帧
+// 处从 SPS 跟随新分辨率出画（前端按输出 VideoFrame 尺寸调整画布）。
 type abrConfig struct {
 	stallFrame time.Duration
 	evalWindow time.Duration

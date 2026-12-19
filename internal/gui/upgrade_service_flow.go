@@ -296,6 +296,7 @@ func (s *Server) setLiveTarget(code, server string, meta connectMetadata) {
 	if meta.SessionID != "" {
 		s.sessionID = meta.SessionID
 	}
+	s.datagram = meta.Datagram
 	s.connected = true
 }
 

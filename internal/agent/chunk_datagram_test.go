@@ -122,10 +122,11 @@ func TestChunkSinkDesktopDatagramPath(t *testing.T) {
 	if string(frames[1]) != string(f1) || string(frames[2]) != string(f2) || string(frames[3]) != string(f3) {
 		t.Fatal("数据报还原出的帧与发送不一致")
 	}
-	// 分片数应为每块 32+8=40 片（按块）。
+	// 分片数按密文长度自适应（data 片取实际所需，parity 按比例缩放），不再固定 32+8。
 	for seq, f := range map[uint32][]byte{1: f1, 2: f2, 3: f3} {
 		cipherLen := len(f) + 24 + 16
-		wantShards := deskfec.BlocksFor(cipherLen, deskfec.DefaultDataShards) * (deskfec.DefaultDataShards + deskfec.DefaultParityShards)
+		k, m := datagramShardParams(cipherLen, deskfec.DefaultParityShards)
+		wantShards := deskfec.BlocksFor(cipherLen, k) * (k + m)
 		got := 0
 		for _, dg := range sender.snapshot() {
 			if h, ok := deskfec.ParseHeader(dg); ok && h.FrameSeq == seq {
@@ -133,7 +134,7 @@ func TestChunkSinkDesktopDatagramPath(t *testing.T) {
 			}
 		}
 		if got != wantShards {
-			t.Errorf("seq=%d 分片数=%d 期望 %d", seq, got, wantShards)
+			t.Errorf("seq=%d 分片数=%d 期望 %d (k=%d m=%d)", seq, got, wantShards, k, m)
 		}
 	}
 }
@@ -300,8 +301,8 @@ func TestChunkSinkAdaptiveFECAndStalled(t *testing.T) {
 		}
 		return h.ParityShards
 	}
-	// 默认 8 片校验。
-	if err := s.Send("desktop", append([]byte("RATF"), make([]byte, 600)...)); err != nil {
+	// 3960B 载荷 → 密文 4000B → k=4 片；校验片按 desiredParity 比例缩放（8/32→1）。
+	if err := s.Send("desktop", append([]byte("RATF"), make([]byte, 3956)...)); err != nil {
 		t.Fatal(err)
 	}
 	waitSent := func(n int) {
@@ -311,10 +312,10 @@ func TestChunkSinkAdaptiveFECAndStalled(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	// 默认参数：32 数据片 + 8 校验片 = 40 片；等这一帧全部发完，后面清除时 pacer 才空闲。
-	waitSent(40)
-	if got := paritySeen(); got != 8 {
-		t.Fatalf("默认 FEC 校验片数=%d 期望 8", got)
+	// 等这一帧全部发完（4+1=5 片），后面清除时 pacer 才空闲。
+	waitSent(5)
+	if got := paritySeen(); got != 1 {
+		t.Fatalf("默认 FEC 校验片数(k=4)=%d 期望 1", got)
 	}
 	if st := s.DatagramStats(); st.Active {
 		t.Fatalf("尚未收到反馈不应 Active: %+v", st)
@@ -351,12 +352,13 @@ func TestChunkSinkAdaptiveFECAndStalled(t *testing.T) {
 	sender.mu.Lock()
 	sender.dgs = nil
 	sender.mu.Unlock()
-	if err := s.Send("desktop", append([]byte("RATF"), make([]byte, 600)...)); err != nil {
+	if err := s.Send("desktop", append([]byte("RATF"), make([]byte, 3956)...)); err != nil {
 		t.Fatal(err)
 	}
 	waitSent(1)
-	if got := paritySeen(); got != 12 {
-		t.Fatalf("降 FEC 后新帧校验片=%d 期望 12", got)
+	// desiredParity=12/32，k=4 → ceil(4*12/32)=2 片。
+	if got := paritySeen(); got != 2 {
+		t.Fatalf("降 FEC 后新帧校验片=%d 期望 2", got)
 	}
 
 	// 对端报告 stalled：置 dgramOff，下一次 Send 走可靠流。
@@ -421,4 +423,143 @@ func TestDaemonRoutesDeskReport(t *testing.T) {
 		t.Fatal("stalled 报告未生效")
 	}
 	_ = key
+}
+
+// 数据报连续 3 个反馈窗口坏帧率 ≥50%：FEC/ABR 已经救不回来，置 Fallback 停止数据报，
+// 本次调用余下帧走可靠流（desktop_stream 据 Fallback 把帧率收到 30）。
+func TestChunkSinkHighLossFallsBackToReliable(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, relay, _ := newLaneTestDaemon(t, sess)
+	sender := &fakeDgramSender{}
+	d.SetDatagram(sender)
+	s := &chunkSink{daemon: d, id: 31, dgramAllowed: true}
+
+	if err := s.Send("desktop", append([]byte("RATF"), make([]byte, 900)...)); err != nil {
+		t.Fatal(err)
+	}
+	// 等 pacer 发出第一帧（dgramWasActive 置位）。
+	deadline := time.Now().Add(2 * time.Second)
+	for !s.dgramWasActive.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !s.dgramWasActive.Load() {
+		t.Fatal("首帧未走数据报")
+	}
+	// 三个窗口各 10 帧里 6 帧坏（60% ≥ 50%）。
+	ok, bad := uint32(0), uint32(0)
+	for i := 0; i < 3; i++ {
+		ok += 4
+		bad += 6
+		s.applyDeskReport(proto.DeskReportBody{FramesOK: ok, FramesBad: bad})
+	}
+	if st := s.DatagramStats(); !st.Fallback || st.Active {
+		t.Fatalf("连续高坏帧率应回退可靠流: %+v", st)
+	}
+	// 之后发帧必须落到可靠流。
+	if err := s.Send("desktop", []byte("RATF-reliable")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	chunks := drainChunks(t, relay)
+	found := false
+	for _, c := range chunks {
+		if !c.Fin && len(c.Data) > 0 && c.Seq == 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("回退后帧应走可靠流，实际块: %+v", chunks)
+	}
+}
+
+// datagramShardParams 小帧不再固定 32+8 片（每帧至少 40×1028B≈41KB 的恒定开销），
+// data 片按实际密文长度取，parity 按反馈比例缩放且至少 1 片。
+func TestDatagramShardParamsAdaptive(t *testing.T) {
+	cases := []struct {
+		cipherLen, desired, wantK, wantM int
+	}{
+		{76, 8, 1, 1},     // 36B 心跳级小帧
+		{1000, 8, 1, 1},   // 1 片
+		{1001, 8, 2, 1},   // 2 片 → ceil(16/32)=1
+		{4000, 8, 4, 1},   // 4 → 1
+		{4000, 16, 4, 2},  // 4*16/32=2
+		{4000, 24, 4, 3},  // 4*24/32=3
+		{16000, 8, 16, 4}, // 16 → 4
+		{32000, 8, 32, 8}, // 满 32 片 → 8（与原默认一致）
+		{64000, 8, 32, 8}, // 大帧仍按 32 数据片分多块
+	}
+	for _, c := range cases {
+		k, m := datagramShardParams(c.cipherLen, c.desired)
+		if k != c.wantK || m != c.wantM {
+			t.Errorf("datagramShardParams(%d,%d)=(%d,%d) want (%d,%d)", c.cipherLen, c.desired, k, m, c.wantK, c.wantM)
+		}
+	}
+	if k, m := datagramShardParams(200, 0); k != 1 || m != 1 {
+		t.Errorf("desiredParity<=0 应用默认并按比例缩放，实际 k=%d m=%d", k, m)
+	}
+}
+
+// 36B 无载荷保活心跳固定走可靠流：不占数据报 frameSeq（丢了不会制造缺帧假象），也不浪费 FEC。
+func TestChunkSinkHeartbeatStaysReliable(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, relay, _ := newLaneTestDaemon(t, sess)
+	sender := &fakeDgramSender{}
+	d.SetDatagram(sender)
+	s := &chunkSink{daemon: d, id: 41, dgramAllowed: true}
+	hb := append([]byte("RATF"), make([]byte, 32)...)
+	hb[6] = 1 << 2 // DesktopFlagUnchanged
+	if err := s.Send("desktop", hb); err != nil {
+		t.Fatal(err)
+	}
+	// 同时发一帧真视频数据报，确认只有视频帧走数据报。
+	video := append([]byte("RATF"), make([]byte, 1500)...)
+	if err := s.Send("desktop", video); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(sender.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if err := s.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	frames := decodeDatagramFrames(t, &sess.Key, 41, sender.snapshot())
+	if len(frames) != 1 || string(frames[1]) != string(video) {
+		t.Fatalf("数据报应只有视频帧，实际 %d 帧", len(frames))
+	}
+	foundHeatbeat := false
+	for _, ch := range drainChunks(t, relay) {
+		if ch.Fin {
+			continue
+		}
+		plain, err := proto.AEADOpen(&sess.Key, ch.Data, sess.StreamAAD(ch.ID, ch.Seq, ch.Stream, ch.Fin, ch.Lane, nil, nil))
+		if err == nil && string(plain) == string(hb) {
+			foundHeatbeat = true
+		}
+	}
+	if !foundHeatbeat {
+		t.Fatal("保活心跳应走可靠流")
+	}
+}
+
+// 数据报开关回退状态：还没发出首帧就被判停摆也算 Fallback（帧率同样要收到 30）；
+// 显式 datagram:false 的调用收到任何反馈都不应进入回退状态。
+func TestChunkSinkFallbackStatsBeforeFirstSendAndWhenDisallowed(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, _, _ := newLaneTestDaemon(t, sess)
+	s := &chunkSink{daemon: d, id: 42, dgramAllowed: true}
+	if st := s.DatagramStats(); st.Fallback {
+		t.Fatalf("初始不应 Fallback: %+v", st)
+	}
+	s.applyDeskReport(proto.DeskReportBody{Stalled: true})
+	if st := s.DatagramStats(); !st.Fallback || st.Active {
+		t.Fatalf("启动停摆回退应标 Fallback 且非 Active: %+v", st)
+	}
+	s2 := &chunkSink{daemon: d, id: 43, dgramAllowed: false}
+	s2.applyDeskReport(proto.DeskReportBody{FramesOK: 0, FramesBad: 5, Stalled: true})
+	if s2.dgramOff.Load() || s2.DatagramStats().Fallback {
+		t.Fatal("datagram:false 调用不应被反馈标成回退")
+	}
 }

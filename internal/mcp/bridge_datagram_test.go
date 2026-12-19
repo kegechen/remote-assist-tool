@@ -31,13 +31,143 @@ func sealDesktopDatagramFrame(t *testing.T, key *[32]byte, callID uint64, seq ui
 }
 
 func makeDesktopFrame(marker string, size int) []byte {
+	f := makeDesktopFrameFlags(marker, size, 1<<1) // 默认关键帧（首帧/可独立解码）
+	return f
+}
+
+func makeDesktopFrameFlags(marker string, size int, flags byte) []byte {
 	f := make([]byte, size)
 	copy(f, "RATF")
+	f[6] = flags
 	copy(f[36:], marker)
 	for i := 36 + len(marker); i < size; i++ {
 		f[i] = byte(i * 7)
 	}
 	return f
+}
+
+// 乱序完成的数据报帧必须按 frameSeq 顺序交付（H.264 参考链）；缺帧时不得把后续 P 帧
+// 送进解码器，要等关键帧重同步（否则浏览器马赛克到下一个关键帧）。
+func TestBridgeDatagramInOrderAndKeyframeResync(t *testing.T) {
+	key := streamKey
+	sess := proto.Session{Key: key, Version: proto.ToolProtocolVersionV3, DeskDatagram: true}
+	conn := &stubConn{sent: make(chan *proto.Message, 4)}
+	br := NewBridge(conn, sess)
+	gotCh := make(chan string, 16)
+
+	go func() {
+		req := <-conn.sent
+		var r proto.ToolReq
+		proto.DecodePayload(req, &r)
+		id := r.ID
+		send := func(seq uint32, f []byte) {
+			for _, dg := range sealDesktopDatagramFrame(t, &key, id, seq, f) {
+				br.HandleDatagram(dg)
+			}
+		}
+		// 乱序：seq=2 先完成，seq=1 后完成 → 必须按 1,2 交付。
+		send(2, makeDesktopFrameFlags("f2", 1500, 0))
+		time.Sleep(20 * time.Millisecond)
+		send(1, makeDesktopFrameFlags("f1", 1500, 1<<1))
+		// 缺 seq=3：seq=4（P 帧）完成也不能交付；seq=5 关键帧到达后重同步交付 5。
+		send(4, makeDesktopFrameFlags("f4", 1500, 0))
+		send(5, makeDesktopFrameFlags("f5", 1500, 1<<1))
+		// 再缺 seq=6：seq=7 P 帧只缓存，超时后丢弃；seq=8 P 丢弃；seq=9 关键帧恢复。
+		send(7, makeDesktopFrameFlags("f7", 1500, 0))
+		if v, ok := br.dgramCalls.Load(id); ok {
+			dc := v.(*dgramCall)
+			dc.mu.Lock()
+			dc.gapSince = time.Now().Add(-2 * dgramReorderWait)
+			dc.mu.Unlock()
+		}
+		send(8, makeDesktopFrameFlags("f8", 1500, 0))
+		send(9, makeDesktopFrameFlags("f9", 1500, 1<<1))
+		br.HandleInbound(sealFin(t, id, 0))
+		br.HandleInbound(sealResp(t, id, `{"frames":5}`))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := br.CallToolStream(ctx, "desktop_stream", json.RawMessage(`{"max_fps":60}`), func(stream string, data []byte) {
+		if stream == "desktop" && len(data) >= 38 {
+			gotCh <- string(data[36:38])
+		}
+	})
+	if err != nil {
+		t.Fatalf("call err: %v", err)
+	}
+	if string(out) != `{"frames":5}` {
+		t.Fatalf("out=%s", out)
+	}
+	close(gotCh)
+	var got []string
+	for s := range gotCh {
+		got = append(got, s)
+	}
+	// 期望：f1,f2,f5,f9（f4/f7/f8 不可解码，不得交付）
+	want := []string{"f1", "f2", "f5", "f9"}
+	if len(got) != len(want) {
+		t.Fatalf("交付序列=%v 期望 %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("交付序列=%v 期望 %v", got, want)
+		}
+	}
+}
+
+// 缺失关键帧（P 帧丢、超时）后 waitKey：期间到达的 P 帧一律丢弃、不交付。
+func TestBridgeDatagramGapTimeoutWaitsForKeyframe(t *testing.T) {
+	key := streamKey
+	sess := proto.Session{Key: key, Version: proto.ToolProtocolVersionV3, DeskDatagram: true}
+	conn := &stubConn{sent: make(chan *proto.Message, 4)}
+	br := NewBridge(conn, sess)
+	delivered := make(chan string, 8)
+
+	go func() {
+		req := <-conn.sent
+		var r proto.ToolReq
+		proto.DecodePayload(req, &r)
+		id := r.ID
+		send := func(seq uint32, f []byte) {
+			for _, dg := range sealDesktopDatagramFrame(t, &key, id, seq, f) {
+				br.HandleDatagram(dg)
+			}
+		}
+		send(1, makeDesktopFrameFlags("a1", 1200, 1<<1))
+		// 缺 seq=2、3：seq=4 到达 → 进入乱序缓存，手动把 gapSince 拨老后 seq=5 触发超时。
+		send(4, makeDesktopFrameFlags("p4", 1200, 0))
+		if v, ok := br.dgramCalls.Load(id); ok {
+			dc := v.(*dgramCall)
+			dc.mu.Lock()
+			dc.gapSince = time.Now().Add(-2 * dgramReorderWait)
+			dc.mu.Unlock()
+		}
+		send(5, makeDesktopFrameFlags("p5", 1200, 0))
+		send(6, makeDesktopFrameFlags("p6", 1200, 0)) // waitKey 期间丢弃
+		send(7, makeDesktopFrameFlags("k7", 1200, 1<<1))
+		br.HandleInbound(sealFin(t, id, 0))
+		br.HandleInbound(sealResp(t, id, `{"frames":2}`))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := br.CallToolStream(ctx, "desktop_stream", json.RawMessage(`{"max_fps":60}`), func(stream string, data []byte) {
+		if stream == "desktop" && len(data) >= 38 {
+			delivered <- string(data[36:38])
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(delivered)
+	var got []string
+	for s := range delivered {
+		got = append(got, s)
+	}
+	want := []string{"a1", "k7"}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("交付=%v 期望 %v（缺帧后 P 帧必须全部丢弃直到关键帧）", got, want)
+	}
 }
 
 // 数据报路径：整帧 AEAD 验真后直接交给 onChunk；乱序、丢片（FEC 恢复）都可交付；不可信
@@ -233,5 +363,152 @@ func TestBridgeSetDatagramLoopAndCancel(t *testing.T) {
 	case <-recv.done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("SetDatagram(nil) 后接收循环未退出")
+	}
+}
+
+// datagram:false 的 desktop_stream 请求：不登记数据报重组器（收到数据报也忽略），
+// 且不启动数据报反馈循环（否则会误报停摆触发回退）。
+func TestDesktopStreamDatagramDisabledSkipsReportLoop(t *testing.T) {
+	key := streamKey
+	sess := proto.Session{Key: key, Version: proto.ToolProtocolVersionV3, DeskDatagram: true}
+	conn := &stubConn{sent: make(chan *proto.Message, 16)}
+	br := NewBridge(conn, sess)
+	old := dgramReportInterval
+	dgramReportInterval = 20 * time.Millisecond
+	defer func() { dgramReportInterval = old }()
+
+	go func() {
+		req := <-conn.sent
+		var r proto.ToolReq
+		proto.DecodePayload(req, &r)
+		id := r.ID
+		// 即使对端错误地发了数据报，也不该交付。
+		for _, dg := range sealDesktopDatagramFrame(t, &key, id, 1, makeDesktopFrame("dgram", 600)) {
+			br.HandleDatagram(dg)
+		}
+		time.Sleep(80 * time.Millisecond)
+		br.HandleInbound(sealChunk(t, id, 0, "desktop", "RATF-reliable"))
+		br.HandleInbound(sealFin(t, id, 1))
+		br.HandleInbound(sealResp(t, id, `{"ok":1}`))
+	}()
+
+	var mu sync.Mutex
+	var got []string
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := br.CallToolStream(ctx, "desktop_stream", json.RawMessage(`{"max_fps":30,"datagram":false}`), func(stream string, data []byte) {
+		mu.Lock()
+		got = append(got, string(data))
+		mu.Unlock()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || got[0] != "RATF-reliable" {
+		t.Fatalf("datagram:false 时只应交付可靠流帧，实际 %v", got)
+	}
+	// conn.sent 里除初始 ToolReq 外不应有 MsgDeskReport。
+	for {
+		select {
+		case m := <-conn.sent:
+			if m.Type == proto.MsgDeskReport {
+				t.Fatalf("datagram:false 不应发数据报反馈报告")
+			}
+		default:
+			return
+		}
+	}
+}
+
+func TestDesktopStreamDatagramDisabledHelper(t *testing.T) {
+	cases := []struct {
+		args string
+		want bool
+	}{
+		{``, false},
+		{`{}`, false},
+		{`{"datagram":true}`, false},
+		{`{"datagram":false}`, true},
+		{`not-json`, false},
+	}
+	for _, c := range cases {
+		if got := desktopStreamDatagramDisabled(json.RawMessage(c.args)); got != c.want {
+			t.Errorf("desktopStreamDatagramDisabled(%s)=%v want %v", c.args, got, c.want)
+		}
+	}
+	hb := make([]byte, 36)
+	copy(hb, "RATF")
+	hb[6] = 1 << 2
+	if !isDesktopHeartbeatData(hb) {
+		t.Fatal("应识别 36B Unchanged 保活心跳")
+	}
+	if isDesktopHeartbeatData(make([]byte, 40)) {
+		t.Fatal("带载荷帧不应识别为心跳")
+	}
+}
+
+// 静止画面只有可靠流保活心跳、没有数据报视频帧：心跳到达应刷新数据报 liveness，
+// 不能把流误判成数据报停摆。
+func TestBridgeHeartbeatKeepsDatagramAlive(t *testing.T) {
+	key := streamKey
+	sess := proto.Session{Key: key, Version: proto.ToolProtocolVersionV3, DeskDatagram: true}
+	conn := &stubConn{sent: make(chan *proto.Message, 128)}
+	br := NewBridge(conn, sess)
+	oldInt, oldStall := dgramReportInterval, dgramStallAfter
+	dgramReportInterval, dgramStallAfter = 30*time.Millisecond, 150*time.Millisecond
+	defer func() { dgramReportInterval, dgramStallAfter = oldInt, oldStall }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := br.CallToolStream(context.Background(), "desktop_stream", json.RawMessage(`{"max_fps":30}`), func(string, []byte) {})
+		done <- err
+	}()
+	var req proto.ToolReq
+	proto.DecodePayload(<-conn.sent, &req)
+	for _, dg := range sealDesktopDatagramFrame(t, &key, req.ID, 1, makeDesktopFrame("first", 800)) {
+		br.HandleDatagram(dg)
+	}
+	hb := make([]byte, 36)
+	copy(hb, "RATF")
+	hb[6] = 1 << 2
+	sawStalled := false
+	for i := 0; i < 8; i++ {
+		time.Sleep(30 * time.Millisecond)
+		br.HandleInbound(sealChunk(t, req.ID, uint32(i), "desktop", string(hb)))
+		drain := true
+		for drain {
+			select {
+			case msg := <-conn.sent:
+				if msg.Type != proto.MsgDeskReport {
+					continue
+				}
+				var r proto.DeskReport
+				if proto.DecodePayload(msg, &r) == nil {
+					plain, err := proto.AEADOpen(&key, r.Body, proto.DeskReportAAD(r.ID))
+					if err == nil {
+						var body proto.DeskReportBody
+						if json.Unmarshal(plain, &body) == nil && body.Stalled {
+							sawStalled = true
+						}
+					}
+				}
+			default:
+				drain = false
+			}
+		}
+	}
+	if sawStalled {
+		t.Fatal("保活心跳持续到达时不应报告 Stalled")
+	}
+	br.HandleInbound(sealFin(t, req.ID, 8))
+	br.HandleInbound(sealResp(t, req.ID, `{"ok":1}`))
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("调用未返回")
 	}
 }

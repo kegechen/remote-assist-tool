@@ -625,21 +625,24 @@ type chunkSink struct {
 	// 桌面流数据报（工具协议 v3）：dgramAllowed 由请求参数 datagram!=false 决定；dgramOff 在
 	// 数据报发送出错后置位，本次调用余下帧改走可靠流（单向回退：可靠流的 Seq 此前没动过，
 	// 接收侧仍把它当成一次干净的可靠流）。dgramSeq 只数数据报路径的帧，与 StreamChunk.Seq 无关。
-	dgramAllowed bool
-	dgramOff     atomic.Bool // 发送失败或收到 stalled 反馈后置位：余下帧单向切回可靠流
-	dgramSeq     uint32
-	dgramCh      chan [][]byte
-	dgramDone    chan struct{}
-	dgramErr     atomic.Bool
-	dgramParity  atomic.Int32 // 当前每块校验片数（0 = DefaultParityShards），由反馈自适应
+	dgramAllowed   bool
+	dgramOff       atomic.Bool // 发送失败或收到 stalled 反馈后置位：余下帧单向切回可靠流
+	dgramSeq       uint32
+	dgramCh        chan [][]byte
+	dgramDropped   atomic.Bool // 数据报队列满载丢过整帧：desktop_stream 据此立刻重建编码器出关键帧
+	dgramDone      chan struct{}
+	dgramErr       atomic.Bool
+	dgramWasActive atomic.Bool  // 至少成功发出过一帧数据报（用于“数据报通道启用”只记一次日志）
+	dgramParity    atomic.Int32 // 期望校验比例：每 32 数据片的校验片数（0 = DefaultParityShards），按帧大小等比缩放
 
 	// 数据报反馈统计（applyDeskReport / DatagramStats 跨 goroutine 访问）。
-	reportMu   sync.Mutex
-	repLastOK  uint32
-	repLastBad uint32
-	repSeen    bool
-	repLoss    float64 // 近期坏帧率 EWMA（%）
-	repClean   int     // 连续干净窗口数（用于回落 FEC）
+	reportMu    sync.Mutex
+	repLastOK   uint32
+	repLastBad  uint32
+	repSeen     bool
+	repLoss     float64 // 近期坏帧率 EWMA（%）
+	repClean    int     // 连续干净窗口数（用于回落 FEC）
+	repHighLoss int     // 连续坏帧率 ≥50% 的窗口数（持续不降即回退可靠流）
 }
 
 // DatagramStats 是数据报通道的当前反馈快照（desktop_stream 的 ABR 据此降档）。
@@ -647,6 +650,8 @@ type DatagramStats struct {
 	Active  bool    // 数据报确实在用且已收到反馈
 	LossPct float64 // 近期坏帧率（0..100）
 	Stalled bool    // 对端报告数据报停摆
+	// Fallback 数据报曾启用过、现已回退到可靠流（发送失败 / 停摆 / 持续高丢帧）。
+	Fallback bool
 }
 
 // DatagramFeedback 可选接口：流 sink 支持数据报反馈时由工具读取（desktop_stream）。
@@ -654,9 +659,20 @@ type DatagramFeedback interface {
 	DatagramStats() DatagramStats
 }
 
+// DatagramDropFeedback 可选接口：数据报队列持续满载丢过整帧（读取即清）。接收端缺帧后
+// 需要等下一个关键帧才能恢复解码，desktop_stream 据此立即重建编码器强制出 IDR。
+type DatagramDropFeedback interface {
+	TakeDatagramDrop() bool
+}
+
 // applyDeskReport 吸收 help 的数据报反馈（累计计数，取差值）：坏帧率上升调高 FEC 校验片
 // 数，连续干净窗口回落；报告 Stalled 则立即把本次调用余下帧切回可靠流（单向回退）。
 func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
+	// 显式 datagram:false 的调用根本没有数据报通路：旧版 help 仍可能按周期回报
+	// 「数据报停摆」，绝不能因此把本调用标成回退可靠流（也不影响任何状态）。
+	if !s.dgramAllowed {
+		return
+	}
 	if body.Stalled {
 		s.dgramOff.Store(true)
 	}
@@ -680,6 +696,17 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 	if total > 0 {
 		loss := float64(dBad) / float64(total)
 		s.repLoss = 0.6*s.repLoss + 0.4*loss*100
+		// 持续一半以上帧都坏：FEC/ABR 已经救不回来了，直接回退可靠流（单向），由
+		// desktop_stream 收到 Fallback 后把帧率收到可靠流上限。
+		if loss >= 0.5 {
+			s.repHighLoss++
+			if s.repHighLoss >= 3 && !s.dgramOff.Load() {
+				s.dgramOff.Store(true)
+				log.Printf("tool | desktop_stream | 数据报连续 %d 窗坏帧率 ≥50%%（当前 %.0f%%），回退可靠流 (call=%d)", s.repHighLoss, loss*100, s.id)
+			}
+		} else {
+			s.repHighLoss = 0
+		}
 		switch {
 		case loss >= 0.25:
 			next = 24
@@ -714,6 +741,9 @@ func (s *chunkSink) DatagramStats() DatagramStats {
 		Active:  seen && !s.dgramOff.Load(),
 		LossPct: loss,
 		Stalled: s.dgramOff.Load(),
+		// 只要本次调用允许数据报并已关闭数据报通路就算回退（含还没发出首帧就因启动
+		// 停摆回退的情况：此时 dgramWasActive 仍为 false，但帧率同样必须收到 30）。
+		Fallback: s.dgramAllowed && s.dgramOff.Load(),
 	}
 }
 
@@ -723,9 +753,13 @@ func (s *chunkSink) DatagramStats() DatagramStats {
 // 限速，分批发只是把突发摊开、少撑浅队列。
 const (
 	dgramQueueDepth   = 2
+	dgramEnqueueWait  = 600 * time.Millisecond // 队列满时最多等 pacer 腾位这么久（关键帧突发靠背压，不中途丢 P 帧）
 	dgramDrainTimeout = 500 * time.Millisecond
 	dgramBatchGap     = time.Millisecond
-	dgramMaxBatches   = 8
+	// dgramBatchShards 每批最多几片：QUIC datagram 发送队列很浅（约 32 条），一帧上百片
+	// 一次塞进去会溢出丢片（尤其关键帧突发）；按每毫秒 ≤8 片摊开（≈8000pps 短突发，
+	// 远低于 relay 的 12000 突发/6000 持续 pps 限额，且每批远小于发送队列），把突发摊平。
+	dgramBatchShards = 8
 )
 
 // requestDisablesDatagram 报告本次调用是否显式关闭数据报（desktop_stream 的 datagram:false）。
@@ -748,6 +782,12 @@ func (s *chunkSink) useLanes(sess proto.Session) bool {
 	return s.daemon.hasLane1()
 }
 
+// isDesktopHeartbeat 判断是否是 36B 无载荷保活心跳（RATF 头 + Unchanged 标志位 1<<2，
+// 与 tools.DesktopFlagUnchanged 一致）。心跳与画面解码顺序无关，固定走可靠流。
+func isDesktopHeartbeat(data []byte) bool {
+	return len(data) == 36 && data[0] == 'R' && data[1] == 'A' && data[2] == 'T' && data[3] == 'F' && data[6]&(1<<2) != 0
+}
+
 func (s *chunkSink) Send(stream string, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -759,15 +799,22 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	// 桌面流视频帧（RATF，非光标）优先走 QUIC 数据报（工具协议 v3）：整帧 AEAD 后按 FEC
 	// 分片，pacer 摊开发送。光标帧仍走可靠流（小，且 KEEP_SHAPE 依赖先后顺序）。
 	isCursor := len(data) >= 4 && data[0] == 'R' && data[1] == 'A' && data[2] == 'T' && data[3] == 'C'
-	if stream == "desktop" && !isCursor && s.dgramAllowed && sess.DeskDatagram && sess.Active() && !s.dgramOff.Load() {
+	// 36B 无载荷保活心跳同样走可靠流：它不参与解码顺序，走数据报既白占 FEC 份额，
+	// 丢一个还会让数据报 frameSeq 出现「缺帧」假象、逼接收端无谓等下一个关键帧。
+	isHeartbeat := isDesktopHeartbeat(data)
+	if stream == "desktop" && !isCursor && !isHeartbeat && s.dgramAllowed && sess.DeskDatagram && sess.Active() && !s.dgramOff.Load() {
 		if s.dgramErr.Load() {
-			s.dgramOff.Store(true)
+			if !s.dgramOff.Swap(true) {
+				log.Printf("tool | desktop_stream | 数据报发送失败，回退可靠流 (call=%d)", s.id)
+			}
 		} else if sender := s.daemon.datagramSender(); sender != nil {
 			if s.sendDesktopDatagram(sess, sender, data) {
 				return nil
 			}
 			// 封帧/分片失败：本次调用余下改走可靠流，并让这一帧继续落到下面发出。
-			s.dgramOff.Store(true)
+			if !s.dgramOff.Swap(true) {
+				log.Printf("tool | desktop_stream | 数据报封帧失败，回退可靠流 (call=%d)", s.id)
+			}
 		}
 	}
 	// 只有桌面推流这种高吞吐流吃多 lane；exec/tail_log 这类输出小而突发，分流反而
@@ -819,17 +866,43 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 
 // sendDesktopDatagram 把一帧桌面视频帧（36B 帧头 + 编码 payload）封成整帧密文、切成
 // FEC 分片并入队 pacer。返回 true 表示本帧已由数据报路径接管（即使因队列满丢了旧帧）。
-func (s *chunkSink) sendDesktopDatagram(sess proto.Session, sender DatagramSender, data []byte) bool {
-	const k = deskfec.DefaultDataShards
-	m := int(s.dgramParity.Load())
-	if m <= 0 {
-		m = deskfec.DefaultParityShards
+// datagramShardParams 按帧密文长度与期望校验比例选 FEC 参数：data 片只取实际需要的
+// 数量（≤ DefaultDataShards），parity 按比例缩放（至少 1 片）。固定 32+8 片时每帧
+// 哪怕只有 76B 也要发 40×1028B≈41KB，60fps 下等于 20Mbps 起步的恒定开销，小帧多的
+// 桌面流会把上行和浅发送队列直接打爆；按需分片后 1KB 帧只发 2 片，大帧仍保持约 25%
+// （或反馈调高后的）冗余。
+func datagramShardParams(cipherLen, desiredParity int) (dataShards, parityShards int) {
+	if desiredParity <= 0 {
+		desiredParity = deskfec.DefaultParityShards
 	}
+	dataShards = (cipherLen + deskfec.ShardPayloadSize - 1) / deskfec.ShardPayloadSize
+	if dataShards < 1 {
+		dataShards = 1
+	}
+	if dataShards > deskfec.DefaultDataShards {
+		dataShards = deskfec.DefaultDataShards
+	}
+	parityShards = (dataShards*desiredParity + deskfec.DefaultDataShards - 1) / deskfec.DefaultDataShards
+	if parityShards < 1 {
+		parityShards = 1
+	}
+	if parityShards > deskfec.MaxParityShards {
+		parityShards = deskfec.MaxParityShards
+	}
+	return dataShards, parityShards
+}
+
+func (s *chunkSink) sendDesktopDatagram(sess proto.Session, sender DatagramSender, data []byte) bool {
 	const overhead = 24 + 16 // XChaCha20-Poly1305：24B nonce + 16B tag
 	cipherLen := len(data) + overhead
 	if cipherLen > deskfec.MaxCipherLen {
 		return false
 	}
+	desiredParity := int(s.dgramParity.Load())
+	if desiredParity <= 0 {
+		desiredParity = deskfec.DefaultParityShards
+	}
+	k, m := datagramShardParams(cipherLen, desiredParity)
 	blockCount := deskfec.BlocksFor(cipherLen, k)
 	seq := s.dgramSeq + 1
 	sealed, err := proto.AEADSeal(&sess.Key, data, proto.DeskFrameAAD(s.id, seq, cipherLen, blockCount, k, m))
@@ -846,21 +919,41 @@ func (s *chunkSink) sendDesktopDatagram(sess proto.Session, sender DatagramSende
 		s.dgramDone = make(chan struct{})
 		go s.dgramPacer(s.dgramCh, s.dgramDone, sender)
 	}
+	if !s.dgramWasActive.Swap(true) {
+		log.Printf("tool | desktop_stream | 数据报通道启用 (call=%d 校验=%d/%d 片, 首帧=%d+%d 片)", s.id, desiredParity, deskfec.DefaultDataShards, k, m)
+	}
+	// 队列满时先阻塞等 pacer 排空（背压回流到捕获循环：宁可这一瞬降帧率也不丢帧）：
+	// H.264/H.265 参考链断一帧，浏览器会马赛克/卡到下一个关键帧，勉强丢旧帧反而更差。
+	// pacer 正在发关键帧大帧时 SendDatagram 阻塞，队列腾空后这里自然放行；只有确实等
+	// 满 dgramEnqueueWait 仍无空间才丢最旧帧兜底，并置标志让 desktop_stream 马上重建
+	// 编码器出关键帧恢复参考链。
 	select {
 	case s.dgramCh <- dgs:
 	default:
-		// 队列满：丢最旧一帧，保最新画面（丢帧由接收端等待下一关键帧与前端解码自愈处理）。
-		select {
-		case <-s.dgramCh:
-		default:
-		}
+		t := time.NewTimer(dgramEnqueueWait)
 		select {
 		case s.dgramCh <- dgs:
-		default:
+			t.Stop()
+		case <-t.C:
+			select {
+			case <-s.dgramCh:
+			default:
+			}
+			select {
+			case s.dgramCh <- dgs:
+			default:
+			}
+			if !s.dgramDropped.Swap(true) {
+				log.Printf("tool | desktop_stream | 数据报队列持续满载 %.0fms，丢弃最旧帧 (call=%d)",
+					dgramEnqueueWait.Seconds()*1000, s.id)
+			}
 		}
 	}
 	return true
 }
+
+// TakeDatagramDrop 返回并清除「队列满载丢过整帧」标志（DatagramDropFeedback 可选接口）。
+func (s *chunkSink) TakeDatagramDrop() bool { return s.dgramDropped.Swap(false) }
 
 // dgramPacer 把排队的数据报帧分批摊开发送：一帧几十上百片一次全塞进 QUIC 发送队列会
 // 瞬间打满浅队列/触发丢包，分批加小间隔把突发摊到 ~20ms 内。
@@ -872,11 +965,8 @@ func (s *chunkSink) dgramPacer(ch <-chan [][]byte, done chan<- struct{}, sender 
 			continue
 		}
 		batches := 1
-		if n > 8 {
-			batches = dgramMaxBatches
-			if batches > n {
-				batches = n
-			}
+		if n > dgramBatchShards {
+			batches = (n + dgramBatchShards - 1) / dgramBatchShards
 		}
 		failed := false
 		for b := 0; b < batches && !failed; b++ {

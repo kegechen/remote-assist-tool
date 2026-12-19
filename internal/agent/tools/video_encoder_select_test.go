@@ -15,7 +15,9 @@ func TestAutoEncoderOrderByPlatform(t *testing.T) {
 		{"h265", "windows", []string{"hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf"}},
 		{"h265", "linux", []string{"hevc_nvenc", "hevc_qsv", "hevc_vaapi", "hevc_v4l2m2m"}},
 		{"h265", "darwin", []string{"hevc_videotoolbox"}},
-		{"h264", "windows", []string{"libx264", "h264_mf"}},
+		// 硬件优先、软编兜底；MF 放最后（部分机器上探针能过但 1080p 编码超时）
+		{"h264", "windows", []string{"h264_nvenc", "h264_qsv", "h264_amf", "libx264", "h264_mf"}},
+		{"h264", "linux", []string{"h264_nvenc", "h264_qsv", "h264_vaapi", "libx264"}},
 		{"h264", "darwin", []string{"h264_videotoolbox", "libx264"}},
 	}
 	for _, c := range cases {

@@ -347,12 +347,16 @@ type videoTier struct {
 	BitrateBps int
 }
 
+// defaultVideoTiers 清晰度/码率阶梯（从高到低）。ABR 按此逐档降/升，档位同时决定有效
+// 缩放宽度与目标码率。末尾两档（480p/360p）给慢上行/弱网兜底：原阶梯最低 800px/1.5Mbps
+// 在 0.4~1Mbps 的链路上还是放不下，帧会被背压拖到个位数帧率。
 var defaultVideoTiers = []videoTier{
 	{Name: "4K", MaxWidth: 3840, BitrateBps: 24_000_000},
 	{Name: "2K", MaxWidth: 2560, BitrateBps: 14_000_000},
 	{Name: "1080p", MaxWidth: 1920, BitrateBps: 8_000_000},
 	{Name: "720p", MaxWidth: 1280, BitrateBps: 4_000_000},
-	{Name: "low", MaxWidth: 800, BitrateBps: 1_500_000},
+	{Name: "480p", MaxWidth: 854, BitrateBps: 1_500_000},
+	{Name: "360p", MaxWidth: 640, BitrateBps: 500_000},
 }
 
 type videoResolutionLadder struct {

@@ -4,19 +4,23 @@ import "testing"
 
 func TestLibX264PresetByResolution(t *testing.T) {
 	cases := []struct {
-		w, h int
-		want string
+		w, h, fps int
+		want      string
 	}{
-		{1280, 720, "superfast"},
-		{1920, 1080, "superfast"},
-		{1920, 1200, "superfast"},
-		{1920, 1201, "ultrafast"},
-		{2560, 1440, "ultrafast"},
-		{3840, 2160, "ultrafast"},
+		{1280, 720, 30, "superfast"},
+		{1920, 1080, 30, "superfast"},
+		{1920, 1200, 30, "superfast"},
+		{1920, 1201, 30, "ultrafast"},
+		{2560, 1440, 30, "ultrafast"},
+		{3840, 2160, 30, "ultrafast"},
+		// 高帧率优先吞吐/延迟：1080p60 也回 ultrafast
+		{1920, 1080, 60, "ultrafast"},
+		{1280, 720, 50, "ultrafast"},
+		{1280, 720, 49, "superfast"},
 	}
 	for _, c := range cases {
-		if got := libx264Preset(c.w, c.h); got != c.want {
-			t.Errorf("libx264Preset(%d,%d)=%s want %s", c.w, c.h, got, c.want)
+		if got := libx264Preset(c.w, c.h, c.fps); got != c.want {
+			t.Errorf("libx264Preset(%d,%d,%d)=%s want %s", c.w, c.h, c.fps, got, c.want)
 		}
 	}
 }

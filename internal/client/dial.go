@@ -35,6 +35,10 @@ var quicGrace = 150 * time.Millisecond
 // 告警，例如另一路出示了列表之外的证书），到点还没结果就取消并后台收尸。
 var loserSettle = 100 * time.Millisecond
 
+// errTCPAlsoConnected 标记「QUIC 竞速先赢、另一路 TCP 其实也连上了」。只给日志区分用：
+// 不能对用户说 TCP 不可达（TCP 是通的），与真正没连上的 nil（还在途）分开。
+var errTCPAlsoConnected = errors.New("tcp also connected")
+
 // tcpStalls 是本进程里发现 TCP 连得上、relay 发来的数据却收不到的地址（小写），见 Client.silentErr。
 // auto 现在总是同时拨 TCP 与 QUIC，不再需要"先拨哪一路"；这份记录仍用于日志（说明为什么改用了 QUIC）
 // 与重试提示，保留原有 15 分钟 TTL 语义。
@@ -202,8 +206,8 @@ func dialRelayAddr(parent context.Context, addr, mode string, tlsConfig *tls.Con
 			received++
 			if lost.conn != nil {
 				abortConn(lost.conn)
-			}
-			if lost.err != nil {
+				failed[lost.transport] = errTCPAlsoConnected
+			} else if lost.err != nil {
 				failed[lost.transport] = lost.err
 			}
 			cancel()
@@ -355,6 +359,11 @@ func logTransport(addr, transport, previous string, otherErr error) {
 		tcpErr := otherErr
 		if tcpErr == nil && tcpStalled(addr) {
 			// 是因为 TCP 收不到数据才先拨的 QUIC，记下的时候已经说过了；说「TCP 不可达」是错的。
+			return
+		}
+		if errors.Is(tcpErr, errTCPAlsoConnected) {
+			// 两路都连上了，竞速选了 QUIC：不能说 TCP 不可达。
+			log.Printf("relay %s 的 TCP 与 QUIC 均可达，已改用 QUIC（UDP）连接", addr)
 			return
 		}
 		if tcpErr == nil || tcpUnreachable(tcpErr) {

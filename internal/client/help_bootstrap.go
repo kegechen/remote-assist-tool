@@ -320,7 +320,10 @@ type connectResult struct {
 	// ProtoVersion 协商出的工具协议版本。降级到 v1 时附带 Warning：stderr 上的告警 AI
 	// 看不到，只有放进结果里，它才能如实转告用户当前处在兼容模式。
 	ProtoVersion string `json:"proto_version,omitempty"`
-	Warning      string `json:"warning,omitempty"`
+	// Datagram 会话是否协商到桌面流数据报（工具协议 v3 + 双方能力位 + relay 2.0 会话级
+	// 数据报可用）。前端据此选自动帧率上限：有数据报用刷新率（≤60），没有则按可靠流 30。
+	Datagram bool   `json:"datagram,omitempty"`
+	Warning  string `json:"warning,omitempty"`
 	// UpdateNotice / PeerUpdateNotice 本机 / 被协助端版本落后于 relay 下发的最新版本时给出，
 	// 附带按各自平台展开的下载链接。只是建议，连接照常可用；同 Warning，放进结果才能让
 	// AI 转告用户。
@@ -605,6 +608,7 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 		PeerHost:     resp.PeerHost,
 		HelpVersion:  version.Info(),
 		ProtoVersion: sess.Version,
+		Datagram:     sess.DeskDatagram,
 	}
 	if sess.Version == proto.ToolProtocolVersionV1 {
 		result.Warning = v1CompatWarning

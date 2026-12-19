@@ -37,6 +37,8 @@ type connectMetadata struct {
 	P2PPath string `json:"p2p_path"`
 	// ProtoVersion 协商出的工具协议版本，"1" 表示兼容旧版的模式（安全防护已降级）。
 	ProtoVersion string `json:"proto_version"`
+	// Datagram 会话是否协商到桌面流数据报（v3 + relay 2.0 可用）。前端据此决定自动帧率上限。
+	Datagram bool `json:"datagram"`
 }
 
 type remoteExecResult struct {
@@ -100,6 +102,7 @@ func (s *Server) recordConnectMetadata(raw json.RawMessage, code, server string,
 	s.p2p = meta.P2P
 	s.p2pPath = meta.P2PPath
 	s.protoVersion = meta.ProtoVersion
+	s.datagram = meta.Datagram
 	s.connectedAt = time.Now()
 }
 
@@ -636,6 +639,7 @@ func (s *Server) markConnectionLost(client *MCPClient) bool {
 	s.p2p = false
 	s.p2pPath = ""
 	s.protoVersion = ""
+	s.datagram = false
 	s.connectedAt = time.Time{}
 	s.mu.Unlock()
 	s.broadcast("event: lost\n")

@@ -548,7 +548,7 @@ const $=s=>document.querySelector(s),status=$('#status');
 // 设不了头，只能退回 query 参数（令牌本身即凭据，跨站方拿不到，同样安全）。
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
 function withToken(path){return path+(path.includes('?')?'&':'?')+'token='+encodeURIComponent(TOKEN)}
-let connecting=null,protoLegacy=false;
+let connecting=null,protoLegacy=false,protoDatagram=false;
 let connected=false,cmdHistory=[],histIdx=-1,currentFilePath='',peerVersion='',helpVersion='',peerHost='',webuiVersion='',cliVersion='',defaultServerFromBackend='';
 let tabs=[],activeTab=null;
 function renderVersionBadge(w,c){
@@ -618,6 +618,7 @@ async function refreshProto(){
   if(r.webui_version||r.help_version||r.cli_version)renderVersionBadge(r.webui_version,r.help_version||r.cli_version);
   if(typeof r.latency_ms==='number')desk.rtt=r.latency_ms;
   if(r.proto_version){protoLegacy=String(r.proto_version)==='1';setCompat(protoLegacy)}
+  protoDatagram=!!r.datagram;
   applyTransportBadge(r);
 }
 es.addEventListener('disconnected',()=>{setStatus(false,'已断开');termOnDisconnected()});
@@ -718,7 +719,7 @@ async function showConnectionInfo(){
   const mode=r.p2p?(r.p2p_path==='udp_relay'?'UDP 中继':'P2P 直连'):'中继转发',latency=r.latency_ms!==undefined?r.latency_ms+' ms':'不可用';
   panel.innerHTML='<div class="conn-title"><span>连接状态</span><span class="ok">'+esc(mode)+'</span></div>'+
     connectionRow('服务器',r.server)+connectionRow('传输',mode,r.p2p&&r.p2p_path!=='udp_relay'?'transport-p2p':'')+connectionRow('往返延迟',latency)+
-    connectionRow('远端主机',r.peer_host)+connectionRow('远端版本',r.peer_version)+connectionRow('工具协议',r.proto_version?('v'+r.proto_version+(r.proto_version==='1'?'（兼容模式，安全防护已降级）':'')):'')+connectionRow('Help 版本',r.help_version||r.cli_version||cliVersion)+
+    connectionRow('远端主机',r.peer_host)+connectionRow('远端版本',r.peer_version)+connectionRow('工具协议',r.proto_version?('v'+r.proto_version+(r.proto_version==='1'?'（兼容模式，安全防护已降级）':'')):'')+connectionRow('桌面通道',r.datagram?'数据报（QUIC）':'可靠流')+connectionRow('Help 版本',r.help_version||r.cli_version||cliVersion)+
     connectionRow('WebUI 版本',r.webui_version||webuiVersion)+
     connectionRow('会话 ID',r.session_id)+connectionRow('已连接',formatConnectedTime(r.connected_seconds));
 }
@@ -858,6 +859,7 @@ async function doConnect(allowLegacy){
     if(customOn&&server)saveServerMemo(server);
     const d=parseMCP(r.result);
     protoLegacy=String(d.proto_version||'')==='1';
+    protoDatagram=!!d.datagram;
     setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();window.PtyTerm&&PtyTerm.connected();openTerm();termOnConnected();refreshProto();scheduleTransportPoll();
     if(protoLegacy||r.fallback){
       const m='对端是旧版，已用兼容模式连接：安全性较低，仅限可信网络';
@@ -903,7 +905,7 @@ async function doDisconnect(){
 function resetRemoteState(){
   driveLoadGeneration++;
   for(const k in treeCache)delete treeCache[k];
-  remoteOS='';protoLegacy=false;
+  remoteOS='';protoLegacy=false;protoDatagram=false;
   $('#treePath').value='';
   peerVersion='';helpVersion='';peerHost='';deskLockUnavailable=false;$('#upgrade-notice').style.display='none';$('#upgrade-notice').className='';
   // 进程页缓存一并作废：连到另一台机器后，旧列表/旧 self_pid 都是错的
@@ -3059,18 +3061,27 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   desk.drawnWin=0; // 帧率窗口计数（与候选档位判定配套）
   function deskTargetProfile(){
     const v=+$('#deskW').value;
-    if(v===1280)return{w:1280,q:55};
-    if(v===1920)return{w:1920,q:78};
-    if(v===2560)return{w:2560,q:85};
-    if(v>=3840)return{w:3840,q:90};
-    const dpr=Math.max(1,window.devicePixelRatio||1);
-    const view=$('#desk-view');
-    const cssW=document.fullscreenElement?(window.screen&&window.screen.width||window.innerWidth||1920):Math.max(view&&view.clientWidth||0,1280);
-    const phys=Math.round(cssW*dpr);
-    let w=Math.min(3840,Math.max(1280,Math.ceil(phys/16)*16));
-    const lv=+$('#deskQ').value?0:level; // 手动选了画质就不自动调档
-    if(lv>=2)w=Math.min(w,1280); // 很慢：先把像素量砍半，比单纯降画质省得多
-    return{w:w,q:[85,55,35][lv]};
+    const qAuto=!+$('#deskQ').value;
+    const lv=qAuto?Math.min(level,2):0; // 手动选了画质就不自动调档
+    let w,q;
+    if(v===1280){w=1280;q=55}
+    else if(v===1920){w=1920;q=78}
+    else if(v===2560){w=2560;q=85}
+    else if(v>=3840){w=3840;q=90}
+    else{
+      const dpr=Math.max(1,window.devicePixelRatio||1);
+      const view=$('#desk-view');
+      const cssW=document.fullscreenElement?(window.screen&&window.screen.width||window.innerWidth||1920):Math.max(view&&view.clientWidth||0,1280);
+      const phys=Math.round(cssW*dpr);
+      w=Math.min(3840,Math.max(1280,Math.ceil(phys/16)*16));
+      q=[85,55,35][lv];
+    }
+    // 自动降档同样约束手动选的分辨率：慢链路（帧率持续跑不满）先把像素量降下来，
+    // 否则选了「高清/原画」以后自动降档重连还是同一个请求，白重启流。
+    if(lv>=1)w=Math.min(w,1920);
+    if(lv>=2)w=Math.min(w,1280);
+    if(qAuto)q=[85,55,35][lv];
+    return{w:w,q:q};
   }
   // 「自动」帧率取显示器刷新率（上限 60，与后端 desktopStreamMaxFPS 对齐）：用 rAF 间隔中位数
   // 估一次并缓存。后台标签页的 rAF 被浏览器节流到约 1Hz，估出来会明显偏低，这种情况与异常
@@ -3078,8 +3089,11 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   let deskHzPromise=null;
   function deskRefreshHz(){
     if(deskHzPromise)return deskHzPromise;
+    // 没有数据报通道（relay 没开 QUIC / 走了 TCP 回退）时自动帧率上限 30：1080p60 走
+    // JSON+base64 的单条可靠流会把慢上行打满；有数据报才按显示器刷新率（≤60）。
+    const cap=protoDatagram?60:30;
     deskHzPromise=new Promise(res=>{
-      if(typeof requestAnimationFrame!=='function'||document.hidden===true){res(60);return}
+      if(typeof requestAnimationFrame!=='function'||document.hidden===true){res(cap);return}
       const gaps=[];let last=0,n=0;
       const step=t=>{
         if(last>0)gaps.push(t-last);
@@ -3088,7 +3102,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
         gaps.sort((a,b)=>a-b);
         const med=gaps[Math.floor(gaps.length/2)]||16.7;
         const hz=Math.round(1000/med);
-        res(hz>=25?Math.min(60,Math.max(30,hz)):60);
+        res(hz>=25?Math.min(cap,Math.max(30,hz)):cap);
       };
       requestAnimationFrame(step);
     });

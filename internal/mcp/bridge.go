@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,23 +90,78 @@ type DatagramReceiver interface {
 type dgramCall struct {
 	dec *deskfec.Decoder
 
-	mu           sync.Mutex
-	started      time.Time
-	framesOK     uint32
-	framesBad    uint32
-	shardsRecv   uint32
-	bytes        uint64
-	lastComplete time.Time
+	mu            sync.Mutex
+	started       time.Time
+	framesOK      uint32
+	framesBad     uint32
+	shardsRecv    uint32
+	bytes         uint64
+	lastComplete  time.Time
+	lastAlive     time.Time // 最近一次收到该调用的可靠桌面保活心跳（静止画面没有数据报帧，但流还活着）
+	stalledLogged bool
+
+	// 按 frameSeq 顺序交付（H.264/H.265 参考链严格依赖前一帧：乱序/缺帧直接送进解码器
+	// 会花屏到下一个关键帧）。数据报可乱序/丢失，这里把完成帧排成一条有序链：
+	// 缺帧超过容忍窗口后进入 waitKey，丢弃后续 P 帧直到下一个关键帧再恢复交付。
+	synced   bool                     // 已有交付基准（首帧关键帧，或从关键帧恢复后）
+	nextSeq  uint32                   // 下一个期望交付的 frameSeq
+	waitKey  bool                     // 缺帧后等待关键帧
+	gapSince time.Time                // 首次发现缺帧的时间
+	pending  map[uint32]*dgramDeliver // 早于缺帧完成、待按序交付的帧
+}
+
+// dgramDeliver 一帧已通过 AEAD 验真、等待按序交付的桌面帧。
+type dgramDeliver struct {
+	seq   uint32
+	key   bool
+	plain []byte
+}
+
+// 数据报顺序交付参数（var 仅测试可调）。
+var (
+	// dgramReorderWait 发现缺帧后等待迟到帧的最长时间；超过即判丢帧并转等关键帧。
+	dgramReorderWait = 100 * time.Millisecond
+	// dgramMaxPending 乱序待交付帧上限，防止异常流量堆积内存。
+	dgramMaxPending = 8
+)
+
+// dgramPlainKeyframe 判断已解密的桌面帧是否关键帧（RATF 头：magic[4] version codec flags
+// ...，DesktopFlagKeyframe = 1<<1）。H.264 IDR / JPEG 全帧可独立解码，用于缺帧后重同步。
+func dgramPlainKeyframe(p []byte) bool {
+	return len(p) >= 36 && p[0] == 'R' && p[1] == 'A' && p[2] == 'T' && p[3] == 'F' && p[6]&(1<<1) != 0
+}
+
+// isDesktopHeartbeatData 判断桌面帧是否 36 字节无载荷保活心跳（RATF 头 flags 的
+// Unchanged 位 1<<2，与 tools.DesktopFlagUnchanged 一致）。心跳走可靠流，不参与数据报
+// 帧序；收到它说明流还活着，即使画面静止没有数据报视频帧也不该判数据报停摆。
+func isDesktopHeartbeatData(p []byte) bool {
+	return len(p) == 36 && p[0] == 'R' && p[1] == 'A' && p[2] == 'T' && p[3] == 'F' && p[6]&(1<<2) != 0
+}
+
+// desktopStreamDatagramDisabled 报告本次 desktop_stream 请求是否显式要求强制可靠流
+// （datagram:false）。此时 help 不该起数据报反馈循环，更不该在 8 秒后误报「数据报停摆」。
+func desktopStreamDatagramDisabled(args json.RawMessage) bool {
+	var a struct {
+		Datagram *bool `json:"datagram"`
+	}
+	if json.Unmarshal(args, &a) != nil || a.Datagram == nil {
+		return false
+	}
+	return !*a.Datagram
 }
 
 // 数据报反馈节奏（var 仅测试可调）。
 var (
 	// dgramReportInterval 周期反馈间隔。
 	dgramReportInterval = 500 * time.Millisecond
-	// dgramStallAfter 收到过完整帧之后，这么久没有新的完整帧就判 stalled（UDP 中途被封等）。
-	dgramStallAfter = 1200 * time.Millisecond
-	// dgramStartupStallAfter 从未收到完整帧时的启动宽限（硬件编码器首帧可能较慢）。
-	dgramStartupStallAfter = 5 * time.Second
+	// dgramStallAfter 收到过完整帧之后，这么久没有新的完整帧才判 stalled（UDP 中途被封等）。
+	// 必须容忍发送侧 ABR 改档重建编码器的停顿：QSV HEVC 重新初始化约 2.8s，加上重启
+	// 与首个关键帧可能接近 3s；判得太短会把一次正常改档误判为数据报断流并永久回退可靠流。
+	dgramStallAfter = 4 * time.Second
+	// dgramStartupStallAfter 从未收到完整帧时的启动宽限。首次 desktop_stream 要先探测
+	// 可用硬件编码器（ffmpeg 试编）再拉起编码器，冷启动可能 3~5s，宽限给足 8s；真的
+	// 数据报不通（UDP 被封）8s 后仍会判停摆并回退可靠流。
+	dgramStartupStallAfter = 8 * time.Second
 )
 
 // SetDatagram 设置（或清空，传 nil）数据报接收器并启动接收循环。旧循环随 cancel 退出；
@@ -188,15 +244,130 @@ func (b *Bridge) HandleDatagram(dgram []byte) {
 		dc.mu.Unlock()
 		return
 	}
-	dc.dec.Commit(done.FrameSeq)
-	dc.framesOK++
-	dc.lastComplete = now
+	out := dc.acceptFrameLocked(done.FrameSeq, plain, dgramPlainKeyframe(plain), now)
 	dc.mu.Unlock()
+	if len(out) == 0 {
+		return
+	}
 	sv, ok := b.streamCbs.Load(hdr.CallID)
 	if !ok {
 		return
 	}
-	sv.(*streamRecv).deliverDatagram(plain)
+	recv := sv.(*streamRecv)
+	for i := range out {
+		recv.deliverDatagram(out[i].plain)
+	}
+}
+
+// acceptFrameLocked 把一帧已完成 AEAD 验真的数据报帧排入顺序交付链，返回可立即交付的
+// 帧（按 frameSeq 递增）。调用方须持有 dc.mu。
+//
+// 规则：H.264/H.265 的 P 帧严格依赖前一帧，乱序/缺帧时送进浏览器只会花屏到下一个
+// 关键帧；数据报本身可乱序、可丢，所以这里只在「连续」时交付，关键帧（可独立解码）
+// 随时可以建立新基准并把缓存的后续连续帧接上。
+func (dc *dgramCall) acceptFrameLocked(seq uint32, plain []byte, key bool, now time.Time) []dgramDeliver {
+	f := &dgramDeliver{seq: seq, key: key, plain: plain}
+	if dc.pending == nil {
+		dc.pending = make(map[uint32]*dgramDeliver)
+	}
+
+	if key {
+		// 关键帧：丢弃比它旧/同序号的缓存（属于断掉或旧链），交付它，再按序接上缓存中
+		// 连续的后继帧（它们依赖的这个关键帧已经交付）。
+		for s := range dc.pending {
+			if s <= seq {
+				dc.dec.Reject(s)
+				dc.framesBad++
+				delete(dc.pending, s)
+			}
+		}
+		dc.waitKey = false
+		dc.synced = true
+		dc.nextSeq = seq + 1
+		dc.dec.Commit(seq)
+		dc.framesOK++
+		dc.lastComplete = now
+		out := []dgramDeliver{*f}
+		if len(dc.pending) > 0 {
+			dc.gapSince = now
+		} else {
+			dc.gapSince = time.Time{}
+		}
+		return dc.drainPendingLocked(out, now)
+	}
+
+	// 非关键帧：仅当已同步且正是下一个期望帧才交付；过期帧丢弃。
+	if dc.synced && seq == dc.nextSeq {
+		dc.dec.Commit(seq)
+		dc.framesOK++
+		dc.lastComplete = now
+		dc.nextSeq++
+		if len(dc.pending) == 0 {
+			dc.gapSince = time.Time{}
+		} else {
+			dc.gapSince = now
+		}
+		return dc.drainPendingLocked([]dgramDeliver{*f}, now)
+	}
+	if dc.synced && seq < dc.nextSeq {
+		dc.dec.Reject(seq)
+		dc.framesBad++
+		return nil
+	}
+	if dc.waitKey {
+		// 已判定缺帧/乱序超时：只等关键帧，期间到达的 P 帧直接丢弃不交付。
+		dc.dec.Reject(seq)
+		dc.framesBad++
+		return nil
+	}
+	// 乱序晚到的 P 帧（缺帧或还没基准）：先缓存，超过容忍窗口/缓存上限就判丢帧、
+	// 转等关键帧。
+	if dc.gapSince.IsZero() {
+		dc.gapSince = now
+	}
+	if len(dc.pending) >= dgramMaxPending || now.Sub(dc.gapSince) >= dgramReorderWait {
+		dc.waitKey = true
+		dc.dropPendingLocked()
+		dc.dec.Reject(seq)
+		dc.framesBad++
+		return nil
+	}
+	dc.pending[seq] = f
+	return nil
+}
+
+// drainPendingLocked 交付缓存中紧随 nextSeq 的连续帧（调用方须持有 dc.mu）。
+func (dc *dgramCall) drainPendingLocked(out []dgramDeliver, now time.Time) []dgramDeliver {
+	if !dc.synced {
+		return out
+	}
+	for {
+		p, ok := dc.pending[dc.nextSeq]
+		if !ok {
+			break
+		}
+		delete(dc.pending, dc.nextSeq)
+		dc.dec.Commit(dc.nextSeq)
+		dc.framesOK++
+		dc.lastComplete = now
+		out = append(out, *p)
+		dc.nextSeq++
+	}
+	if len(dc.pending) == 0 {
+		dc.gapSince = time.Time{}
+	}
+	return out
+}
+
+// dropPendingLocked 丢弃全部缓存的乱序帧：它们都依赖已经缺失的参考帧，送进解码器只会
+// 花屏。调用方须持有 dc.mu。
+func (dc *dgramCall) dropPendingLocked() {
+	for seq := range dc.pending {
+		dc.dec.Reject(seq)
+		dc.framesBad++
+	}
+	dc.pending = nil
+	dc.gapSince = time.Time{}
 }
 
 // dgramReportLoop 周期把数据报通道的统计反馈给 share（经可靠控制连接，MsgDeskReport）。
@@ -216,6 +387,15 @@ func (b *Bridge) dgramReportLoop(ctx context.Context, id uint64, dc *dgramCall) 
 func (b *Bridge) sendDeskReport(id uint64, dc *dgramCall, now time.Time) {
 	dc.mu.Lock()
 	dc.dec.Expire(now) // 让超时未完成的帧计入坏帧
+	// 缓存的乱序帧等缺帧超过容忍窗口仍没等到：判丢帧转等关键帧，别让它们一直占着。
+	if dc.synced && !dc.waitKey && len(dc.pending) > 0 && now.Sub(dc.gapSince) >= dgramReorderWait {
+		dc.waitKey = true
+		dc.dropPendingLocked()
+	}
+	alive := dc.lastComplete
+	if dc.lastAlive.After(alive) {
+		alive = dc.lastAlive
+	}
 	body := proto.DeskReportBody{
 		FramesOK:   dc.framesOK,
 		FramesBad:  dc.framesBad + uint32(dc.dec.ExpiredFrames()),
@@ -223,13 +403,23 @@ func (b *Bridge) sendDeskReport(id uint64, dc *dgramCall, now time.Time) {
 		Bytes:      dc.bytes,
 		TsMs:       now.UnixMilli(),
 	}
-	switch {
-	case !dc.lastComplete.IsZero():
-		body.Stalled = now.Sub(dc.lastComplete) >= dgramStallAfter
-	default:
-		body.Stalled = now.Sub(dc.started) >= dgramStartupStallAfter
+	var stallFor time.Duration
+	if !alive.IsZero() {
+		stallFor = now.Sub(alive)
+		body.Stalled = stallFor >= dgramStallAfter
+	} else {
+		stallFor = now.Sub(dc.started)
+		body.Stalled = stallFor >= dgramStartupStallAfter
+	}
+	logStall := body.Stalled && !dc.stalledLogged
+	if logStall {
+		dc.stalledLogged = true
 	}
 	dc.mu.Unlock()
+	if logStall {
+		log.Printf("mcp: desktop_stream id=%d 数据报停摆（%.1fs 无完整帧/保活；OK=%d Bad=%d），已请 share 切回可靠流",
+			id, stallFor.Seconds(), body.FramesOK, body.FramesBad)
+	}
 	conn, sess := b.snapshot()
 	if conn == nil || !sess.Active() {
 		return
@@ -245,7 +435,7 @@ func (b *Bridge) sendDeskReport(id uint64, dc *dgramCall, now time.Time) {
 	_ = conn.SendMessage(proto.MsgDeskReport, &proto.DeskReport{ID: id, Body: ct})
 }
 
-// deliverDatagram 把数据报恢复出的桌面帧直接交给回调（不进按 lane 的 Seq 空洞账本）。
+// deliverDatagram 把数据报恢复出的桌面帧按序交给回调（不进按 lane 的 Seq 空洞账本）。
 func (s *streamRecv) deliverDatagram(data []byte) {
 	if s == nil || s.cb == nil || len(data) == 0 {
 		return
@@ -647,19 +837,22 @@ func (b *Bridge) callToolInner(ctx context.Context, name string, args json.RawMe
 		b.streamCbs.Store(id, recv)
 		defer b.streamCbs.Delete(id)
 		if name == "desktop_stream" {
-			// 数据报路径的帧不进可靠流账本，独立重组器按调用 ID 登记。
-			dc := &dgramCall{dec: deskfec.NewDecoder(), started: time.Now()}
-			b.dgramCalls.Store(id, dc)
-			b.dgramActive.Add(1)
-			defer func() {
-				b.dgramCalls.Delete(id)
-				b.dgramActive.Add(-1)
-			}()
-			if _, sess0 := b.snapshot(); sess0.DeskDatagram {
+			_, sess0 := b.snapshot()
+			dgramOn := sess0.DeskDatagram && !desktopStreamDatagramDisabled(args)
+			if dgramOn {
+				// 数据报路径的帧不进可靠流账本，独立重组器按调用 ID 登记。
+				dc := &dgramCall{dec: deskfec.NewDecoder(), started: time.Now()}
+				b.dgramCalls.Store(id, dc)
+				b.dgramActive.Add(1)
+				defer func() {
+					b.dgramCalls.Delete(id)
+					b.dgramActive.Add(-1)
+				}()
 				rctx, rcancel := context.WithCancel(ctx)
 				go b.dgramReportLoop(rctx, id, dc)
 				defer rcancel()
 			}
+			log.Printf("mcp: desktop_stream start id=%d proto=v%s datagram=%v", id, sess0.Version, dgramOn)
 		}
 	}
 
@@ -844,6 +1037,16 @@ func (b *Bridge) HandleInbound(msg *proto.Message) {
 		// 让「Write 报错但消息最终送达」发生。桌面流另有 GUI 层按帧头 Seq 去重，exec/pty
 		// 没有——直接再交付一次就是用户看得见的多余输出。
 		if len(data) > 0 && fresh {
+			// 静止画面没有数据报视频帧，share 会周期性经可靠流发 36B 保活心跳：至少让
+			// 数据报反馈把该调用视为活着，别把「画面没变」误判成 UDP 断流而回退可靠流。
+			if c.Stream == "desktop" && isDesktopHeartbeatData(data) {
+				if v, ok := b.dgramCalls.Load(c.ID); ok {
+					dc := v.(*dgramCall)
+					dc.mu.Lock()
+					dc.lastAlive = time.Now()
+					dc.mu.Unlock()
+				}
+			}
 			recv.cb(c.Stream, data)
 		}
 	}
