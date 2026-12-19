@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -331,16 +332,30 @@ func startFakeRelay(t *testing.T, cert tls.Certificate) fakeRelay {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ql.Close() })
+	// 不主动抢先关连接：fetchFingerprint 拿到证书后自己关。若这里在 Accept 后立刻
+	// CloseWithError(0, "")，满载 runner 上客户端可能在握手刚完成的瞬间就收到这条应用层
+	// 关闭，DialAddr 直接回报错（假失败）。连接留到 Cleanup 统一关。
+	var connMu sync.Mutex
+	var conns []*quic.Conn
 	go func() {
 		for {
 			qc, err := ql.Accept(context.Background())
 			if err != nil {
 				return
 			}
-			_ = qc.CloseWithError(0, "")
+			connMu.Lock()
+			conns = append(conns, qc)
+			connMu.Unlock()
 		}
 	}()
+	t.Cleanup(func() {
+		ql.Close()
+		connMu.Lock()
+		for _, c := range conns {
+			_ = c.CloseWithError(0, "")
+		}
+		connMu.Unlock()
+	})
 	return fakeRelay{tcp: ln.Addr().String(), quic: ql.Addr().String()}
 }
 
