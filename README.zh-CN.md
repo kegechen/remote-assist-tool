@@ -14,6 +14,7 @@
 - **两种协助通道**：经典 SSH 隧道；MCP 工具通道（12 个远程工具，含文件上传/下载），适用于任何支持 MCP 的 AI agent。
 - **三种连接方式**：公网 relay 中转；LAN 内 `--standalone` 进程内 relay 直连；NAT 穿透 P2P 直连（STUN 打洞，失败自动回落中转）。
 - **分层加密**：relay 链路 TLS；MCP 工具通道额外以协助码派生密钥做 XChaCha20-Poly1305 AEAD，防的是 relay 之外的网络路径。**relay 本身是可信边界**（协助码由它生成，见下方[安全特性](#安全特性)），请使用自己部署的 relay。
+- **桌面流数据报（工具协议 v3 + relay 2.0）**：两端协商到 v3、都通告 `desk_datagram`、relay 2.0 通告会话级数据报可用且都走 QUIC 时，`desktop_stream` 的视频帧改走 QUIC DATAGRAM（整帧 AEAD 后 RS(32+8) 分片 + 发送端 pacing，P2P 直连可用时优先走 P2P）；按 help 反馈的坏帧率自适应 FEC 与 ABR，停摆自动切回可靠流；任一端或 relay 不满足条件时行为与原可靠流完全一致。`--transport auto` 改为 TCP 与 QUIC 并行竞速（QUIC 有 150ms 宽限），UDP 可用时优先 QUIC。
 - **护栏**：exec 命令黑/白名单；可选 `--root` 把文件工具限制在某子树内（防手滑，非安全边界 —— exec 不受其约束）。
 - **relay 加固**：连接数限流（全局 + 每 IP）、读/写超时、单消息大小上限，抵御资源耗尽型 DoS / slowloris。
 
