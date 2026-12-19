@@ -513,6 +513,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		return newSystemVideoEncoder(codec, w, h, bitrateBps, fps)
 	}
 	ladder := newVideoLadder(a.MaxWidth)
+	abr := newVideoABR(defaultABRConfig())
 	cb := newEncoderCircuitBreaker(3, 20, 120*time.Millisecond)
 	type videoEncoderInterrupter interface {
 		Interrupt()
@@ -580,6 +581,38 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		flushRemain   int // FFmpeg 管线尾帧冲刷计数：画面刚静止时立刻把压在管线里的最新画面顶出来
 		needFullFrame = true
 	)
+	// applyVideoTier 把阶梯当前档位的码率应用到运行中的编码器。改码率要重建 ffmpeg 子进程
+	// （新码率只认启动参数），因此会顺带把下一帧变成关键帧；重配失败按编码器故障处理——
+	// 关闭当前编码器、下一帧换候选或回落 JPEG。
+	applyVideoTier := func() {
+		vencMu.Lock()
+		e := venc
+		vencMu.Unlock()
+		if e == nil || videoDisabled {
+			return
+		}
+		fam := vencFam
+		bps := videoBitrateForFamily(ladder.current().BitrateBps, fam)
+		if err := e.Reconfigure(vencW, vencH, bps, a.MaxFPS); err != nil {
+			cb.recordFailure()
+			closeActiveVenc()
+			var rest []string
+			for _, p := range videoPrefs {
+				if p != fam {
+					rest = append(rest, p)
+				}
+			}
+			videoPrefs = rest
+			if len(videoPrefs) == 0 {
+				videoDisabled = true
+			}
+			flushRemain = 0
+			needFullFrame = true
+			return
+		}
+		flushRemain = 0
+		needFullFrame = true
+	}
 	// 独立光标帧：只在对端（help）通告了 CapDeskCursor、且本平台有 Cursor 采样时才发。
 	// 旧前端遇到不认识的 RATC 会直接终止整条流，所以"没通告就完全不发"是硬约束。
 	// 会话取 ctx 里的快照（agent 派发时放入），不是包级变量——多会话并发时不串。
@@ -989,14 +1022,31 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		pkt := EncodeDesktopFrame(hdr, data)
 		if sentVideo {
 			// H.264/H.265 必须保证 P 帧参考链完整，使用编码前背压而非丢弃已编码帧。
+			putT0 := time.Now()
 			if !mb.putBlocking(streamCtx, pkt) {
 				break
 			}
 			needFullFrame = false
-			if flushingTail {
-				flushRemain--
-			} else if rep, ok := venc.(pipelineDepthReporter); ok {
-				flushRemain = rep.PipelineDepth()
+			// 往邮箱塞帧被挡住的时长就是链路/对端消费不过来的信号，交给 ABR 决定降档或回升；
+			// 改档会重建编码器进程并强制下一帧关键帧（applyVideoTier 里置 needFullFrame）。
+			switch abr.Observe(time.Since(putT0), time.Now()) {
+			case abrDown:
+				if ladder.stepDown() {
+					applyVideoTier()
+				}
+				abr.Applied(time.Now())
+			case abrUp:
+				if ladder.stepUp() {
+					applyVideoTier()
+				}
+				abr.Applied(time.Now())
+			}
+			if !needFullFrame {
+				if flushingTail {
+					flushRemain--
+				} else if rep, ok := venc.(pipelineDepthReporter); ok {
+					flushRemain = rep.PipelineDepth()
+				}
 			}
 		} else {
 			flushRemain = 0

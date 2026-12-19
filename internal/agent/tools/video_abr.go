@@ -1,0 +1,107 @@
+package tools
+
+import "time"
+
+// 发送侧自适应码率（ABR）：唯一的拥塞信号是「往隧道塞帧时被阻塞了多久」——发送协程被
+// sink.Send 拖住，说明链路带宽或对端消费跟不上。它不依赖协议改动，也不用等前端发现帧率
+// 掉了再重开整条流。
+//
+// 与 remote-control 的 AutoSize 同思路的滞回：
+//   - 单帧阻塞超过 stallFrame 记一次拥塞；evalWindow 内的拥塞累计到 cutStrikes 才降档；
+//   - 两次变更至少隔 minCutGap，避免编码器反复重建；
+//   - 持续 growAfter 无阻塞才回升一档。
+//
+// 只调码率（走 VideoEncoder.Reconfigure），不动分辨率与帧率：浏览器 VideoDecoder 配置后
+// 不接受 coded size 变化，改分辨率需要前端重建解码器，留给前端的「换档重连」。
+type abrConfig struct {
+	stallFrame time.Duration
+	evalWindow time.Duration
+	cutStrikes int
+	minCutGap  time.Duration
+	growAfter  time.Duration
+}
+
+func defaultABRConfig() abrConfig {
+	// stallFrame 取 60ms：30fps 的帧间隔才 33ms，单帧往邮箱里塞就被挡 60ms 以上说明
+	// 发送侧已经积压。其余参数参考 AutoSize 的 SHRINK/GROW 滞回量级。
+	return abrConfig{
+		stallFrame: 60 * time.Millisecond,
+		evalWindow: 2 * time.Second,
+		cutStrikes: 2,
+		minCutGap:  2 * time.Second,
+		growAfter:  12 * time.Second,
+	}
+}
+
+type abrAction int
+
+const (
+	abrHold abrAction = iota
+	abrDown
+	abrUp
+)
+
+type videoABR struct {
+	cfg        abrConfig
+	strikes    int
+	lastStall  time.Time
+	lastChange time.Time
+	started    time.Time
+}
+
+func newVideoABR(cfg abrConfig) *videoABR {
+	if cfg.stallFrame <= 0 {
+		cfg.stallFrame = 60 * time.Millisecond
+	}
+	if cfg.evalWindow <= 0 {
+		cfg.evalWindow = 2 * time.Second
+	}
+	if cfg.cutStrikes <= 0 {
+		cfg.cutStrikes = 2
+	}
+	if cfg.minCutGap <= 0 {
+		cfg.minCutGap = 2 * time.Second
+	}
+	if cfg.growAfter <= 0 {
+		cfg.growAfter = 12 * time.Second
+	}
+	return &videoABR{cfg: cfg}
+}
+
+// Observe 记录一帧的发送阻塞时长（没阻塞传 0 或很小的值），返回要求的调档动作。
+func (a *videoABR) Observe(stall time.Duration, now time.Time) abrAction {
+	if a.started.IsZero() {
+		a.started = now
+	}
+	if stall >= a.cfg.stallFrame {
+		if a.strikes > 0 && now.Sub(a.lastStall) <= a.cfg.evalWindow {
+			a.strikes++
+		} else {
+			a.strikes = 1
+		}
+		a.lastStall = now
+		if a.strikes >= a.cfg.cutStrikes && now.Sub(a.lastChange) >= a.cfg.minCutGap {
+			return abrDown
+		}
+		return abrHold
+	}
+	// 没有拥塞：从「最近一次任一事件」起算，连续平静 growAfter 才允许回升。
+	ref := a.started
+	if a.lastChange.After(ref) {
+		ref = a.lastChange
+	}
+	if a.lastStall.After(ref) {
+		ref = a.lastStall
+	}
+	if now.Sub(ref) >= a.cfg.growAfter {
+		return abrUp
+	}
+	return abrHold
+}
+
+// Applied 在调用方处理完一次判定（含已到阶梯尽头无档可调）后调用：重置窗口计时，避免
+// 下一帧立刻重复判定同一件事。
+func (a *videoABR) Applied(now time.Time) {
+	a.lastChange = now
+	a.strikes = 0
+}
