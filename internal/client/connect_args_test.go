@@ -56,7 +56,7 @@ func TestConnectArgsRoundTripSurvivesStrictDecode(t *testing.T) {
 // min_proto="3" 却连上了 v2，会以为自己设了什么。校验发生在拨号之前。
 func TestDoConnectRejectsInvalidMinProto(t *testing.T) {
 	b := NewHelpMCPBootstrap(&Config{ServerAddr: "127.0.0.1:1"})
-	for _, bad := range []string{"3", "0", "abc", "v1"} {
+	for _, bad := range []string{"0", "abc", "v1", "4"} {
 		raw, _ := json.Marshal(map[string]any{"code": "ABCD-EFGHIJ", "min_proto": bad})
 		_, err := b.doConnect(context.Background(), raw)
 		if err == nil || !strings.Contains(err.Error(), "bad args: min_proto") {

@@ -2,29 +2,25 @@ package client
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"math/rand/v2"
 	"net"
 	"path/filepath"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"github.com/remote-assist/tool/internal/crypto"
 	"github.com/remote-assist/tool/internal/proto"
-	"github.com/remote-assist/tool/internal/quictransport"
 	"github.com/remote-assist/tool/internal/relay"
 )
 
-func setQuicRaceDelay(t *testing.T, d time.Duration) {
+func setQuicGrace(t *testing.T, d time.Duration) {
 	t.Helper()
-	orig := quicRaceDelay
-	quicRaceDelay = d
-	t.Cleanup(func() { quicRaceDelay = orig })
+	orig := quicGrace
+	quicGrace = d
+	t.Cleanup(func() { quicGrace = orig })
 }
 
 func setDialTimeout(t *testing.T, d time.Duration) {
@@ -202,10 +198,10 @@ func registerRoundTrip(t *testing.T, c *Client) {
 	}
 }
 
-// 本次修复的核心场景：relay 的 TCP 被丢回程（这里用只 Accept 不握手的黑洞模拟），
-// UDP 正常。auto 必须在竞速延迟后改走 QUIC 并完整可用，而不是挂到 dialTimeout。
+// relay 的 TCP 被丢回程（这里用只 Accept 不握手的黑洞模拟），UDP 正常：auto 同时拨两路，
+// QUIC 先完成就直接用它，不必等 TCP 超时。
 func TestAutoFallsBackToQUICWhenTCPBlackholed(t *testing.T) {
-	setQuicRaceDelay(t, 300*time.Millisecond)
+	setQuicGrace(t, 300*time.Millisecond)
 	setDialTimeout(t, 10*time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)
@@ -221,58 +217,80 @@ func TestAutoFallsBackToQUICWhenTCPBlackholed(t *testing.T) {
 	if c.transport != TransportQUIC {
 		t.Fatalf("transport=%q，期望 quic", c.transport)
 	}
-	if elapsed < 300*time.Millisecond || elapsed > 5*time.Second {
-		t.Fatalf("耗时 %v，期望在竞速延迟（300ms）之后、远早于 dialTimeout 完成", elapsed)
+	if elapsed > 5*time.Second {
+		t.Fatalf("耗时 %v，应远早于 dialTimeout 完成", elapsed)
 	}
 	registerRoundTrip(t, c)
 }
 
-// TCP 正常时只走 TCP，QUIC 一路根本不该被拨：不给 relay 和网络平白加一倍握手。
-func TestAutoUsesTCPWithoutDialingQUICWhenHealthy(t *testing.T) {
-	setQuicRaceDelay(t, 300*time.Millisecond)
+// auto 同时拨 TCP 与 QUIC：relay 的 QUIC 正常（UDP 可用）时优先选 QUIC（数据报通道的前提）。
+func TestAutoPrefersQUICWhenBothAvailable(t *testing.T) {
+	setQuicGrace(t, 300*time.Millisecond)
+	setDialTimeout(t, 10*time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)
-	startRelay(t, addr, "", cert, key)
+	startRelay(t, addr, addr, cert, key)
 
-	// 在同一 UDP 端口上挂一个只计数的 QUIC 监听，看客户端有没有去拨它。
-	tlsCert, err := tls.LoadX509KeyPair(cert, key)
+	c := testClient(t, addr, "")
+	start := time.Now()
+	if err := c.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	if c.transport != TransportQUIC {
+		t.Fatalf("transport=%q，TCP/QUIC 都可用时应选 quic", c.transport)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("耗时 %v", elapsed)
+	}
+	registerRoundTrip(t, c)
+}
+
+// UDP 被墙（这里用只收不回的 UDP socket 占住端口模拟 QUIC 永远握不上手）：TCP 先成功，
+// 最多等 quicGrace 后仍用 TCP，且不挂到 dialTimeout。
+func TestAutoUsesTCPWhenQUICSilent(t *testing.T) {
+	setQuicGrace(t, 200*time.Millisecond)
+	setDialTimeout(t, 10*time.Second)
+	addr := freePort(t)
+	cert, key := newCertPair(t)
+	startRelay(t, addr, "", cert, key) // relay 不开 QUIC
+
+	// 在 addr 的 UDP 端口上挂一个只收不回的 socket：QUIC 握手包得到处丢，dial 一直挂着。
+	ua, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := quic.ListenAddr(addr, quictransport.TLSConfig(&tls.Config{Certificates: []tls.Certificate{tlsCert}}), quictransport.ServerConfig())
+	sink, err := net.ListenUDP("udp", ua)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	var quicDials atomic.Int32
+	defer sink.Close()
 	go func() {
+		buf := make([]byte, 2048)
 		for {
-			qc, err := ln.Accept(context.Background())
-			if err != nil {
+			if _, _, err := sink.ReadFromUDP(buf); err != nil {
 				return
 			}
-			quicDials.Add(1)
-			qc.CloseWithError(0, "")
 		}
 	}()
 
 	c := testClient(t, addr, "")
+	start := time.Now()
 	if err := c.Connect(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("QUIC 被墙时 auto 应走 TCP，却失败: %v", err)
 	}
+	elapsed := time.Since(start)
 	if c.transport != TransportTCP {
-		t.Fatalf("transport=%q，TCP 正常时期望 tcp", c.transport)
+		t.Fatalf("transport=%q，QUIC 无响应时期望 tcp", c.transport)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("耗时 %v，应只多等 quicGrace 而不是 dialTimeout", elapsed)
 	}
 	registerRoundTrip(t, c)
-	time.Sleep(3 * quicRaceDelay)
-	if n := quicDials.Load(); n != 0 {
-		t.Fatalf("TCP 已成功，QUIC 却被拨了 %d 次", n)
-	}
 }
 
-// TCP 被明确拒绝（端口没开）时不必等满竞速延迟，立刻换 QUIC。
+// TCP 被明确拒绝（端口没开）时 QUIC 照常完成、被选中。
 func TestAutoStartsQUICImmediatelyWhenTCPRefused(t *testing.T) {
-	setQuicRaceDelay(t, 10*time.Second)
+	setQuicGrace(t, 10*time.Second)
 	setDialTimeout(t, 20*time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)
@@ -284,13 +302,13 @@ func TestAutoStartsQUICImmediatelyWhenTCPRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second || c.transport != TransportQUIC {
-		t.Fatalf("耗时 %v transport=%q，期望不等 10s 竞速延迟就走 QUIC", elapsed, c.transport)
+		t.Fatalf("耗时 %v transport=%q，期望走 QUIC", elapsed, c.transport)
 	}
 }
 
-// 记住上次成功的传输：share 断线重连时先拨 QUIC，不再每次都白等竞速延迟。
-func TestReconnectDialsPreviouslySuccessfulTransportFirst(t *testing.T) {
-	setQuicRaceDelay(t, time.Second)
+// 断线重连同样并发竞速：TCP 被黑洞时仍走 QUIC，并在宽限内完成。
+func TestReconnectStillUsesQUICWhenTCPBlackholed(t *testing.T) {
+	setQuicGrace(t, 500*time.Millisecond)
 	setDialTimeout(t, 10*time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)
@@ -306,14 +324,14 @@ func TestReconnectDialsPreviouslySuccessfulTransportFirst(t *testing.T) {
 	if err := c.Connect(); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed >= quicRaceDelay || c.transport != TransportQUIC {
-		t.Fatalf("重连耗时 %v transport=%q，期望直接走上次成功的 QUIC", elapsed, c.transport)
+	if elapsed := time.Since(start); elapsed > 5*time.Second || c.transport != TransportQUIC {
+		t.Fatalf("重连耗时 %v transport=%q，期望走 QUIC", elapsed, c.transport)
 	}
 }
 
 // --transport tcp 保持旧行为：TCP 不通就失败，不碰 UDP。
 func TestTCPModeNeverFallsBackToQUIC(t *testing.T) {
-	setQuicRaceDelay(t, 100*time.Millisecond)
+	setQuicGrace(t, 100*time.Millisecond)
 	setDialTimeout(t, time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)
@@ -328,7 +346,7 @@ func TestTCPModeNeverFallsBackToQUIC(t *testing.T) {
 
 // --transport quic 只走 QUIC，不等 TCP。
 func TestQUICModeSkipsTCP(t *testing.T) {
-	setQuicRaceDelay(t, 10*time.Second)
+	setQuicGrace(t, 10*time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)
 	blackholeTCP(t, addr)
@@ -397,5 +415,41 @@ func TestValidTransport(t *testing.T) {
 		if ValidTransport(s) {
 			t.Errorf("%q 应非法", s)
 		}
+	}
+}
+
+// 数据报能力跟着连接走：QUIC 连接上 SupportsDatagram()=true 且声明 quic_datagram；
+// --transport tcp 的连接上两者都不成立（旧 relay 根本没有这个字段）。
+func TestDatagramCapabilityFollowsTransport(t *testing.T) {
+	addr := freePort(t)
+	cert, key := newCertPair(t)
+	startRelay(t, addr, addr, cert, key)
+
+	qc := testClient(t, addr, "")
+	if err := qc.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	if qc.transport != TransportQUIC {
+		t.Fatalf("auto 在 TCP/QUIC 都可用时应选 QUIC，实际 %q", qc.transport)
+	}
+	if !qc.SupportsDatagram() {
+		t.Fatal("QUIC 连接应报告 SupportsDatagram()=true")
+	}
+	if caps := qc.relayCapsDeclaration(); len(caps) != 1 || caps[0] != proto.CapQuicDatagram {
+		t.Fatalf("QUIC 连接应声明 quic_datagram，得到 %v", caps)
+	}
+
+	tc := testClient(t, addr, TransportTCP)
+	if err := tc.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	if tc.SupportsDatagram() {
+		t.Fatal("TCP 连接不应报告 SupportsDatagram()")
+	}
+	if caps := tc.relayCapsDeclaration(); len(caps) != 0 {
+		t.Fatalf("TCP 连接不应声明 quic_datagram，得到 %v", caps)
+	}
+	if err := tc.SendDatagram([]byte("x")); err == nil {
+		t.Fatal("TCP 连接 SendDatagram 应返回错误")
 	}
 }

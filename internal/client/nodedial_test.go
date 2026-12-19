@@ -194,7 +194,7 @@ func TestAdoptedNodeReconnectKeepsAddressTransport(t *testing.T) {
 
 // 地址只在 QUIC 里列出：只走 QUIC，不碰 TCP。
 func TestDialNodeQUICOnlyAddress(t *testing.T) {
-	setQuicRaceDelay(t, 10*time.Second)
+	setQuicGrace(t, 10*time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)
 	blackholeTCP(t, addr) // 若误拨 TCP 会挂住
@@ -214,7 +214,7 @@ func TestDialNodeQUICOnlyAddress(t *testing.T) {
 
 // 地址同时有 TCP 与 QUIC：照旧竞速，TCP 被丢回程时改走 QUIC。
 func TestDialNodeAutoRacesWithinAddress(t *testing.T) {
-	setQuicRaceDelay(t, 200*time.Millisecond)
+	setQuicGrace(t, 200*time.Millisecond)
 	setDialTimeout(t, 10*time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)
@@ -518,69 +518,51 @@ func udpCounter(t *testing.T, addr string) *atomic.Int32 {
 	return &n
 }
 
-// 调用方取消后不再起另一路：首选一路因取消失败时，不能接着拿已取消的 ctx 去拨另一路。
-// quic-go 拿到已取消的 ctx 发不发 Initial 包取决于它内部的时序，不能指望它，这里由竞速自己守住。
+// 调用方在拨号前就已取消：一路都不拨。
 func TestDialRelayAddrCanceledDoesNotStartSecond(t *testing.T) {
-	setQuicRaceDelay(t, 10*time.Second)
 	var mu sync.Mutex
 	var kinds []string
 	orig := dialOneFunc
 	t.Cleanup(func() { dialOneFunc = orig })
 	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 	dialOneFunc = func(c context.Context, addr, kind string, cfg *tls.Config) (net.Conn, error) {
 		mu.Lock()
 		kinds = append(kinds, kind)
 		mu.Unlock()
-		if kind == TransportTCP {
-			cancel()
-			<-c.Done()
-			return nil, c.Err()
-		}
-		return nil, errors.New("不该拨这一路")
+		return nil, errors.New("不该拨任何一路")
 	}
-	if _, _, _, err := dialRelayAddr(ctx, "relay.example.test:8443", TransportAuto, &tls.Config{}, ""); err == nil {
-		t.Fatal("取消了却返回成功")
+	if _, _, _, err := dialRelayAddr(ctx, "relay.example.test:8443", TransportAuto, &tls.Config{}, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("预取消应返回 context.Canceled，得到 %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(kinds) != 1 || kinds[0] != TransportTCP {
-		t.Fatalf("拨了 %v，取消后只该有首选的 tcp 一路", kinds)
+	if len(kinds) != 0 {
+		t.Fatalf("预取消不该拨任何一路，实际拨了 %v", kinds)
 	}
 }
 
-// 端到端看同一件事：取消后 QUIC 一路不往地址上发包。自动选节点时输掉的节点都是这样被取消的。
+// 端到端：auto 同时拨 TCP（黑洞）与 QUIC（只收不回）；调用方取消后两路都被中止并迅速返回，
+// 不等 dialTimeout。自动选节点时输掉的节点都是这样被取消的。
 func TestDialRelayAddrCanceledDoesNotStartQUIC(t *testing.T) {
 	setDialTimeout(t, 30*time.Second)
-	setQuicRaceDelay(t, 10*time.Second)
 	addr := freePort(t)
 	blackholeTCP(t, addr)
 	udp := udpCounter(t, addr)
-	tlsConfig, err := crypto.NewClientTLSConfig(crypto.ClientTLSOptions{AllowedFPs: []string{strings.Repeat("a", 64)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 对照：不取消时 QUIC 一路确实会发包，计数有效。
-	probe, stop := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	if conn, err := dialOne(probe, addr, TransportQUIC, tlsConfig); err == nil {
-		conn.Close()
-	}
-	stop()
-	if udp.Load() == 0 {
-		t.Fatal("对照组没收到 UDP 包，计数无效")
-	}
-	udp.Store(0)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(150*time.Millisecond, cancel)
-	conn, _, _, err := dialRelayAddr(ctx, addr, TransportAuto, tlsConfig, "")
+	start := time.Now()
+	conn, _, _, err := dialRelayAddr(ctx, addr, TransportAuto, &tls.Config{InsecureSkipVerify: true}, "")
 	if err == nil {
 		conn.Close()
 		t.Fatal("黑洞地址不该连上")
 	}
-	time.Sleep(300 * time.Millisecond)
-	if n := udp.Load(); n != 0 {
-		t.Fatalf("取消后还拨了 QUIC（收到 %d 个 UDP 包）", n)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("取消后应在 ~150ms 返回，实际 %v", d)
+	}
+	if udp.Load() == 0 {
+		t.Fatal("auto 应同时拨过 QUIC（UDP 计数为 0）")
 	}
 }
 
@@ -641,32 +623,48 @@ func TestDialNodeCancelSkipsRemainingAddrs(t *testing.T) {
 	}
 }
 
-// 取消恰好赶上 QUIC 起跑的定时器：首选一路还没返回（握手卡在不看 ctx 的地方），定时器先到，也不能拿已取消的 ctx 起另一路。
+// 宽限期内调用方取消：立即返回取消错误（不等宽限到点，也不交出已被取消方丢弃的连接）。
 func TestDialRelayAddrTimerDoesNotStartSecondAfterCancel(t *testing.T) {
-	setQuicRaceDelay(t, 50*time.Millisecond)
+	setQuicGrace(t, 10*time.Second)
+	setDialTimeout(t, 30*time.Second)
 	var mu sync.Mutex
 	var kinds []string
 	orig := dialOneFunc
 	t.Cleanup(func() { dialOneFunc = orig })
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clientSide, serverSide := net.Pipe()
+	defer serverSide.Close()
 	dialOneFunc = func(c context.Context, addr, kind string, cfg *tls.Config) (net.Conn, error) {
 		mu.Lock()
 		kinds = append(kinds, kind)
 		mu.Unlock()
 		if kind == TransportTCP {
-			cancel()
-			time.Sleep(300 * time.Millisecond)
-			return nil, errors.New("tcp 握手失败")
+			return clientSide, nil // TCP 先成功
 		}
-		return nil, errors.New("不该拨这一路")
+		<-c.Done() // QUIC 卡住，等取消
+		return nil, c.Err()
 	}
-	if _, _, _, err := dialRelayAddr(ctx, "relay.example.test:8443", TransportAuto, &tls.Config{}, ""); err == nil {
-		t.Fatal("取消了却返回成功")
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	conn, _, _, err := dialRelayAddr(ctx, "relay.example.test:8443", TransportAuto, &tls.Config{}, "")
+	if err == nil || conn != nil {
+		t.Fatalf("宽限期内取消应返回错误且不交出连接，conn=%v err=%v", conn, err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("应返回 context.Canceled，得到 %v", err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("取消后应在宽限期之前返回，实际 %v", d)
 	}
 	mu.Lock()
-	defer mu.Unlock()
-	if len(kinds) != 1 || kinds[0] != TransportTCP {
-		t.Fatalf("拨了 %v，取消后定时器到点也只该有首选的 tcp 一路", kinds)
+	n := len(kinds)
+	mu.Unlock()
+	if n != 2 {
+		t.Fatalf("auto 应同时拨两路，实际 %v", kinds)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 
 	"github.com/remote-assist/tool/internal/logger"
 	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/quictransport"
 	"github.com/remote-assist/tool/pkg/relayext"
 )
 
@@ -98,6 +99,14 @@ type ClientConn struct {
 	// helpTag 协助端连接的标识，join 时生成（发布进会话之前），随 SessionReady.HelpTag 发给
 	// share。单独随机生成而不复用连接 ID：连接 ID 是 relay 内部的路由键，不外发。
 	helpTag string
+	// dgramConn 本连接的数据报收发能力（仅 QUIC 且两端开了 RFC 9221 时非 nil）。serveConn 构造
+	// ClientConn 时写入，之后只读；供 relay 2.0 在会话两端之间转发数据报。
+	dgramConn quictransport.DatagramConn
+	// declaresDgram register/join 首帧声明的 CapQuicDatagram（读循环 goroutine 写入）。
+	declaresDgram bool
+	// dgramReady = declaresDgram && dgramConn 支持数据报。register/join 把连接发布进会话之前
+	// 写入，之后只读：数据报转发循环无锁读它，不再加锁。
+	dgramReady bool
 	// lastUpdateFingerprint 最近一次向该连接下发的 UpdateInfo 指纹（含注册/加入响应与心跳增量推送）。
 	// 仅由该连接的读循环 goroutine 读写，用于避免每次心跳重复发送未变化的 UpdateInfo。
 	lastUpdateFingerprint string

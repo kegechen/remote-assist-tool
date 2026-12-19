@@ -6,6 +6,7 @@
 package quictransport
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"net"
@@ -49,6 +50,10 @@ func ServerConfig() *quic.Config {
 		MaxIdleTimeout:          maxIdleTimeout,
 		HandshakeIdleTimeout:    handshakeIdleTimeout,
 		DisablePathMTUDiscovery: true,
+		// EnableDatagrams 打开 RFC 9221 QUIC 数据报（relay 2.0 / 工具协议 v3 的桌面流数据报
+		// 通道）。这是传输参数协商：旧对端不开则双方都看到 SupportsDatagrams.Remote=false，
+		// 不声明、不使用，行为与没有这一项一致。
+		EnableDatagrams: true,
 	}
 }
 
@@ -61,6 +66,7 @@ func ClientConfig() *quic.Config {
 		MaxIdleTimeout:          maxIdleTimeout,
 		HandshakeIdleTimeout:    handshakeIdleTimeout,
 		DisablePathMTUDiscovery: true, // 见 ServerConfig 注释
+		EnableDatagrams:         true, // 见 ServerConfig 注释
 	}
 }
 
@@ -91,6 +97,18 @@ type Conn struct {
 }
 
 var _ net.Conn = (*Conn)(nil)
+
+// DatagramConn 是 RFC 9221 QUIC 数据报的收发接口。只有 quictransport.Conn（且对端也开了
+// 数据报）才实现它；TCP 连接、TLS over TCP 不实现，调用方据此判断"这条连接能不能发数据报"。
+type DatagramConn interface {
+	// SupportsDatagram 报告本连接与对端都打开了 QUIC 数据报扩展。
+	SupportsDatagram() bool
+	// SendDatagram 发一条不可靠数据报；载荷超过当前路径上限时返回 *quic.DatagramTooLargeError，
+	// 发送队列满时直接丢弃并返回 nil（不可靠语义，不阻塞调用方）。
+	SendDatagram(p []byte) error
+	// ReceiveDatagram 阻塞等下一条数据报；ctx 取消或连接关闭时返回错误。
+	ReceiveDatagram(ctx context.Context) ([]byte, error)
+}
 
 // NewConn 包装 relay 侧的连接与其上唯一的一条流。Close 会同时关闭两者，关连接异步完成。
 func NewConn(conn *quic.Conn, stream *quic.Stream) *Conn {
@@ -169,6 +187,20 @@ func (c *Conn) RemoteAddr() net.Addr               { return c.conn.RemoteAddr() 
 func (c *Conn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
 func (c *Conn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
 func (c *Conn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }
+
+// SupportsDatagram 报告两端都打开了 RFC 9221 数据报扩展（本端 EnableDatagrams + 对端传输参数）。
+func (c *Conn) SupportsDatagram() bool {
+	st := c.conn.ConnectionState()
+	return st.SupportsDatagrams.Local && st.SupportsDatagrams.Remote
+}
+
+// SendDatagram 发一条 QUIC 数据报（不可靠；过大的载荷返回 *quic.DatagramTooLargeError）。
+func (c *Conn) SendDatagram(p []byte) error { return c.conn.SendDatagram(p) }
+
+// ReceiveDatagram 等下一条 QUIC 数据报；ctx 取消或连接关闭时返回错误。
+func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return c.conn.ReceiveDatagram(ctx)
+}
 
 // ConnectionState 返回这条 QUIC 连接的 TLS 状态，与 *tls.Conn 的同名方法一致：调用方不分传输就能取对端证书。
 func (c *Conn) ConnectionState() tls.ConnectionState { return c.conn.ConnectionState().TLS }

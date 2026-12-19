@@ -47,9 +47,9 @@ type ShareMode struct {
 	// serviceManaged：由系统服务（Windows SCM / systemd）监管的 share。它使用持久
 	// ClientID（而不是 --new-instance 的进程内随机 ID）：服务重启后代号不变，升级编排
 	// 才能用「重启服务」把协助码接住。
-	serviceManaged bool
-	clientID       string
-	conflictHinted bool // 本轮冲突的醒目提示已打印过；注册成功后复位
+	serviceManaged    bool
+	clientID          string
+	conflictHinted    bool   // 本轮冲突的醒目提示已打印过；注册成功后复位
 	updateHinted      bool   // 新版本提示已打印过；重连再注册不重复刷屏
 	lastHintedVersion string // 最近一次打印过升级提示的版本号；心跳推来更新版本时允许再提示一次
 	// deprecatedHinted 低版本「即将停止服务」提醒已打印过。与 updateHinted 分开：
@@ -86,6 +86,10 @@ type ShareMode struct {
 	codeFPs              []string
 	// stunFollowsRelay：config.STUNServer 为空时用当前 relay 主机的 3478（自动模式，见 p2pSTUN）。
 	stunFollowsRelay bool
+	// relayDgram 最近一次 relay 是否通告本会话可用 QUIC 数据报转发（RegisterResponse /
+	// SessionReady 的 Datagram 字段）。只在工具协议 v3 + 双方能力位也满足时才真正启用，
+	// 由 buildHelloAck 汇总成 Session.DeskDatagram。原子读写：写在本端读循环，读在工具握手路径。
+	relayDgram atomic.Bool
 
 	// P2P 后台升级相关状态。relay 主循环与升级 goroutine 并发访问，统一由 p2pMu 保护。
 	p2pMu         sync.Mutex
@@ -901,6 +905,7 @@ func (s *ShareMode) register() error {
 		ClientID: clientID, Version: version.Info(), Host: hostInfo, SupportsUpdateNotice: true,
 		SupportsStickyCode: true,
 		P2PAlive:           &p2pAlive,
+		Caps:               s.client.relayCapsDeclaration(),
 	}
 	// 携带进程内缓存的码：首次注册为空；重连（含 relay 重启、掉线超宽限）时请 relay 原样复用，
 	// 使码在本进程存活期间不变。旧 relay 忽略这两个字段并按旧逻辑发码。换了节点时不带（见 codePrefix）。
@@ -978,7 +983,8 @@ func (s *ShareMode) register() error {
 	s.setRelayKeptHelp(keepHelp != "" && resp.HelpKept && prevCode == resp.Code)
 	s.code = resp.Code
 	s.codePrefix, s.codeAddr, s.codeFPs = s.nodes.currentPrefix(), s.client.config.ServerAddr, s.relayFPs()
-	s.reuseToken = resp.ReuseToken // 旧 relay 不发：置空，之后不带令牌（旧 relay 本就忽略 request_code）
+	s.relayDgram.Store(resp.Datagram) // 续会话(HelpKept)时 relay 按两端能力给出；首次注册恒 false，等 SessionReady 再更新
+	s.reuseToken = resp.ReuseToken    // 旧 relay 不发：置空，之后不带令牌（旧 relay 本就忽略 request_code）
 	s.codeSticky = resp.CodeSticky
 	if resp.ExpiresAt == 0 && resp.CodeSticky {
 		s.expiresAt = time.Time{}
@@ -1476,6 +1482,7 @@ func (s *ShareMode) waitSessionReady(onToolHello func()) (*proto.SessionReady, e
 			if err := proto.DecodePayload(msg, &ready); err != nil {
 				return nil, err
 			}
+			s.relayDgram.Store(ready.Datagram)
 			return &ready, nil
 		case proto.MsgHeartbeat:
 			s.handleRelayHeartbeat(msg)
@@ -1571,7 +1578,7 @@ func (s *ShareMode) handleToolOverP2P(tunnel *p2p.UDPTunnel, epoch uint64) {
 			}
 			var hello proto.Hello
 			proto.DecodePayload(msg, &hello)
-			ack, sess, negErr := buildHelloAck(hello, s.code, s.minProto)
+			ack, sess, negErr := buildHelloAck(hello, s.code, s.minProto, s.relayDgram.Load())
 			if negErr != nil {
 				reportToolHandshakeErr(negErr)
 			}
@@ -1809,6 +1816,7 @@ func (s *ShareMode) handleTunnel() error {
 			if err := proto.DecodePayload(msg, &ready); err != nil {
 				return err
 			}
+			s.relayDgram.Store(ready.Datagram)
 			if s.tryResumeP2P(&ready) {
 				s.println("协助端已重新接入中转（续会话校验通过），继续使用 P2P 直连")
 				continue
@@ -1937,7 +1945,7 @@ func dispatchToolMessage(msg *proto.Message, d daemonSink) bool {
 // 也就是唯一能加 --min-proto=1 的那一端（旧版 help 根本没有这个参数）。只把理由塞进
 // ErrorMsg 发走的话，本机会一声不吭地拒掉一个又一个连接，用户在这台机器上完全看不出
 // 发生了什么。
-func buildHelloAck(hello proto.Hello, code, minProto string) (proto.HelloAck, proto.Session, error) {
+func buildHelloAck(hello proto.Hello, code, minProto string, relayDgram bool) (proto.HelloAck, proto.Session, error) {
 	version, err := proto.NegotiateToolVersion(hello.Version, hello.Versions, minProto, proto.SideShare, proto.SideHelp)
 	if err != nil {
 		msg := err.Error()
@@ -1969,6 +1977,8 @@ func buildHelloAck(hello proto.Hello, code, minProto string) (proto.HelloAck, pr
 		StreamLanes:     proto.HasCapability(hello.Capabilities, proto.CapStreamLanes),
 		DeskCursor:      proto.HasCapability(hello.Capabilities, proto.CapDeskCursor),
 		DeskCursorCache: proto.HasCapability(hello.Capabilities, proto.CapDeskCursorCache),
+		// 桌面流数据报：v3 + 双方能力位（本端静态含 desk_datagram）+ relay 会话数据报可用。
+		DeskDatagram: proto.DeskDatagramNegotiated(version, hello.Capabilities, relayDgram),
 	}
 	return ack, sess, nil
 }
@@ -2006,7 +2016,7 @@ func (s *ShareMode) handleRelayToolHello(msg *proto.Message) error {
 	if err := proto.DecodePayload(msg, &hello); err != nil {
 		return fmt.Errorf("decode relay tool hello: %w", err)
 	}
-	ack, sess, negErr := buildHelloAck(hello, s.code, s.minProto)
+	ack, sess, negErr := buildHelloAck(hello, s.code, s.minProto, s.relayDgram.Load())
 	if negErr != nil {
 		reportToolHandshakeErr(negErr)
 	}

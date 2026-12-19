@@ -76,7 +76,18 @@ type RegisterRequest struct {
 	// DirectoryKeySerial 客户端缓存的列表所用状态密钥的授权序号，没有缓存时为 0。
 	// 列表的新旧按（状态密钥授权序号, 列表序号）的字典序比较：换了状态密钥后列表序号可以从头算，只比列表序号会漏发。
 	DirectoryKeySerial uint64 `json:"directory_key_serial,omitempty"`
+	// Caps 本连接的能力声明（见 proto.CapQuicDatagram）。只在自己这条到 relay 的连接确实是
+	// 支持 RFC 9221 数据报的 QUIC 连接时才声明。旧 relay 忽略本字段。
+	Caps []string `json:"caps,omitempty"`
 }
+
+// 客户端在 RegisterRequest/JoinRequest 的 Caps 里声明的能力位。
+// CapQuicDatagram：本连接可收发 QUIC 数据报（relay 2.0 据此决定能不能给会话转发数据报）。
+const CapQuicDatagram = "quic_datagram"
+
+// relay 在 RegisterResponse/JoinResponse/SessionReady 的 Caps 里通告的能力位。
+// RelayCapDgramFwd：本 relay 支持在会话两端的 QUIC 连接之间转发数据报（relay 2.0+）。
+const RelayCapDgramFwd = "dgram_fwd"
 
 // RegisterResponse 注册响应
 type RegisterResponse struct {
@@ -101,6 +112,12 @@ type RegisterResponse struct {
 	// NodeStatus 本节点在列表里的状态（active / draining），只在节点模式下发给声明了 directory_serial 的 share。
 	// draining 表示 share 应在空闲时迁到别的节点。
 	NodeStatus string `json:"node_status,omitempty"`
+	// Caps relay 自身能力通告（见 proto.RelayCapDgramFwd 等）。旧 relay 不发、旧客户端忽略。
+	Caps []string `json:"caps,omitempty"`
+	// Datagram 续会话（HelpKept）时本会话是否满足 relay 转发 QUIC 数据报条件（新 share 连接与
+	// 被保留的 help 连接都声明了 quic_datagram）。首次注册时还没有 help，恒为 false，真正的
+	// 判定结果随 JoinResponse/SessionReady 下发。
+	Datagram bool `json:"datagram,omitempty"`
 }
 
 // UpdateInfo relay 下发的新版本软提示（旧 relay 不发、旧客户端忽略）。只用于提示，
@@ -152,6 +169,8 @@ type JoinRequest struct {
 	// 原文（原文能让 relay 接管 share 的会话），每个 relay 收到的值都不同。relay 只用它派生黑名单的设备键：
 	// join 失败按设备计分、按设备封禁。客户端自报，可伪造，不作身份凭据。旧 relay 忽略本字段。
 	ClientID string `json:"client_id,omitempty"`
+	// Caps 本连接的能力声明（见 proto.CapQuicDatagram）。旧 relay 忽略。
+	Caps []string `json:"caps,omitempty"`
 }
 
 // JoinResponse 加入响应
@@ -169,6 +188,11 @@ type JoinResponse struct {
 	Code string `json:"code,omitempty"`
 	// Directory 同 RegisterResponse.Directory，只在加入成功时下发。
 	Directory json.RawMessage `json:"directory,omitempty"`
+	// Caps relay 能力通告（同 RegisterResponse.Caps）。旧 relay 不发、旧客户端忽略。
+	Caps []string `json:"caps,omitempty"`
+	// Datagram 本会话是否满足 relay 转发 QUIC 数据报（relay 有 dgram_fwd 且两端连接都声明
+	// 了 quic_datagram 且 QUIC 数据报协商成功）。任一端/旧 relay 不满足一律 false。
+	Datagram bool `json:"datagram,omitempty"`
 }
 
 // TunnelData 隧道数据
@@ -200,6 +224,10 @@ type SessionReady struct {
 	// HelpTag relay 给这次加入的协助端连接的标识，只用于 share 重连时回传（RegisterRequest.KeepHelp），
 	// 让 relay 确认在线的仍是 share 与之跑着 P2P 的那个协助端连接。旧 relay 不发。
 	HelpTag string `json:"help_tag,omitempty"`
+	// Caps relay 能力通告（同 RegisterResponse.Caps）。旧 relay 不发、旧客户端忽略。
+	Caps []string `json:"caps,omitempty"`
+	// Datagram 同 JoinResponse.Datagram：本会话是否满足 relay 转发 QUIC 数据报条件。
+	Datagram bool `json:"datagram,omitempty"`
 }
 
 // ErrorMessage 错误消息

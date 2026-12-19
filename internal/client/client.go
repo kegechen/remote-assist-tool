@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/remote-assist/tool/internal/crypto"
 	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/quictransport"
 )
 
 // writeTimeout 单次写超时兜底：对端慢读 / 半死隧道撑满发送缓冲会让 enc.Encode 无限
@@ -327,6 +329,60 @@ func (c *Client) Connect() error {
 	c.transport = transport
 	c.installConnLocked(conn)
 	return nil
+}
+
+// datagramOf 返回一条连接的数据报收发接口：只有 QUIC 且两端都开了 RFC 9221 数据报时非 nil。
+// TCP / TLS over TCP 不实现 quictransport.DatagramConn，一律返回 nil。
+func datagramOf(conn net.Conn) quictransport.DatagramConn {
+	if conn == nil {
+		return nil
+	}
+	if dc, ok := conn.(quictransport.DatagramConn); ok && dc.SupportsDatagram() {
+		return dc
+	}
+	return nil
+}
+
+// SupportsDatagram 报告当前到 relay 的连接是否可收发 QUIC 数据报（工具协议 v3 的桌面流
+// 数据报通道）。重连换成 TCP 后会变成 false。
+func (c *Client) SupportsDatagram() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return datagramOf(c.conn) != nil
+}
+
+// relayCapsDeclaration 返回向 relay 声明的能力位（RegisterRequest/JoinRequest 的 Caps）：
+// 只有当前连接真的能收发 QUIC 数据报时才声明 quic_datagram，否则什么也不声明。旧 relay
+// 忽略本字段；新 relay 据此判定会话能否转发数据报。
+func (c *Client) relayCapsDeclaration() []string {
+	if c.SupportsDatagram() {
+		return []string{proto.CapQuicDatagram}
+	}
+	return nil
+}
+
+// SendDatagram 经当前 relay 连接发一条 QUIC 数据报。连接不是 QUIC/数据报不可用时返回错误，
+// 调用方据此回退可靠流。
+func (c *Client) SendDatagram(p []byte) error {
+	c.mu.Lock()
+	dc := datagramOf(c.conn)
+	c.mu.Unlock()
+	if dc == nil {
+		return errors.New("relay connection does not support datagrams")
+	}
+	return dc.SendDatagram(p)
+}
+
+// ReceiveDatagram 在当前连接上等下一条 QUIC 数据报；ctx 取消或连接关闭（含重连换连接）
+// 时返回错误，循环接收方应在换连接后重新调用。
+func (c *Client) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	c.mu.Lock()
+	dc := datagramOf(c.conn)
+	c.mu.Unlock()
+	if dc == nil {
+		return nil, errors.New("relay connection does not support datagrams")
+	}
+	return dc.ReceiveDatagram(ctx)
 }
 
 // installConnLocked 把建好的连接装进 Client。调用方持有 c.mu。

@@ -27,6 +27,23 @@ type Session struct {
 	// DeskCursorCache 对端是否通告了 CapDeskCursorCache（支持 RATC v2 KEEP_SHAPE 复用缓存形状）。
 	// 零值 false 对旧前端天然安全（仍按全量发送，不会因不认 KEEP_SHAPE 而闪烁成默认箭头）。
 	DeskCursorCache bool
+	// DeskDatagram 桌面流视频帧是否可以走 QUIC 数据报（分片 + FEC + pacer）。必须同时满足：
+	// 协商版本为 v3、双方能力集都含 CapDeskDatagram、且 relay 会话通告了数据报转发
+	// （SessionReady/JoinResponse.Datagram，要求两端连接都是支持 RFC 9221 的 QUIC），由两端在
+	// 握手完成处用 DeskDatagramNegotiated 算出。零值 false 即走现有可靠 JSON 流。
+	DeskDatagram bool
+}
+
+// ProtoV3 报告协商出的工具协议版本是否是 v3（数据报语义的前提之一）。
+func (s Session) ProtoV3() bool { return s.effectiveVersion() == ToolProtocolVersionV3 }
+
+// DeskDatagramNegotiated 汇总数据报启用条件（本端能力为静态恒真，不用再判）：协商版本是 v3、
+// 对端通告了 CapDeskDatagram、且 relay 会话通告了数据报转发。任何一项为假都退回可靠流。
+func DeskDatagramNegotiated(version string, peerCaps []string, relayDgram bool) bool {
+	if version == "" {
+		version = ToolProtocolVersion
+	}
+	return version == ToolProtocolVersionV3 && relayDgram && HasCapability(peerCaps, CapDeskDatagram)
 }
 
 // Active 报告握手是否已完成。零 key 表示尚未协商出密钥，此时所有加解密都跳过

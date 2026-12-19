@@ -9,7 +9,7 @@ import (
 
 func TestHandleHelloProducesAck(t *testing.T) {
 	hello := proto.NewHello("")
-	ack, sess, err := buildHelloAck(hello, "CODE-1234", "")
+	ack, sess, err := buildHelloAck(hello, "CODE-1234", "", false)
 	if err != nil {
 		t.Fatalf("unexpected negotiation error: %v", err)
 	}
@@ -29,7 +29,7 @@ func TestHandleHelloRejectsBadVersion(t *testing.T) {
 	hello := proto.NewHello("")
 	hello.Version = "999"
 	hello.Versions = []string{"999"}
-	ack, _, err := buildHelloAck(hello, "CODE-1234", "")
+	ack, _, err := buildHelloAck(hello, "CODE-1234", "", false)
 	if ack.Accept {
 		t.Fatal("expected reject for unknown version")
 	}
@@ -45,7 +45,7 @@ func TestHandleHelloRejectsBadVersion(t *testing.T) {
 // 那是旧客户端用户唯一能看到的提示，必须告诉他该怎么办，而不是只说一句版本不对。
 func TestHandleHelloRejectsLegacyByDefault(t *testing.T) {
 	hello := proto.Hello{Version: proto.ToolProtocolVersionV1, NonceB64: proto.NewNonceB64()}
-	ack, sess, err := buildHelloAck(hello, "CODE-1234", "")
+	ack, sess, err := buildHelloAck(hello, "CODE-1234", "", false)
 	if ack.Accept {
 		t.Fatal("默认配置不得接受 v1 对端")
 	}
@@ -68,7 +68,7 @@ func TestHandleHelloRejectsLegacyByDefault(t *testing.T) {
 // 要按 v1 的 HKDF info 派生——否则握手看着成功了，之后每条请求都 decrypt_failed。
 func TestHandleHelloAcceptsLegacyWhenAllowed(t *testing.T) {
 	hello := proto.Hello{Version: proto.ToolProtocolVersionV1, NonceB64: proto.NewNonceB64()}
-	ack, sess, err := buildHelloAck(hello, "CODE-1234", proto.ToolProtocolVersionV1)
+	ack, sess, err := buildHelloAck(hello, "CODE-1234", proto.ToolProtocolVersionV1, false)
 	if err != nil {
 		t.Fatalf("放宽到 v1 后不应失败: %v", err)
 	}
@@ -91,11 +91,48 @@ func TestHandleHelloAcceptsLegacyWhenAllowed(t *testing.T) {
 // 两端都支持 v2 时仍然必须谈成 v2。否则开了兼容开关的机器会在所有连接上丢掉 AAD。
 func TestHandleHelloPrefersV2WhenBothSupported(t *testing.T) {
 	hello := proto.NewHello(proto.ToolProtocolVersionV1) // 新版 help 开了兼容模式
-	ack, sess, err := buildHelloAck(hello, "CODE-1234", proto.ToolProtocolVersionV1)
+	ack, sess, err := buildHelloAck(hello, "CODE-1234", proto.ToolProtocolVersionV1, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if ack.Version != proto.ToolProtocolVersion || sess.Legacy() {
 		t.Fatalf("双方都支持 v2 时必须谈成 v2，实际 %q", ack.Version)
+	}
+}
+
+// TestDeskDatagramSessionGate 桌面流数据报的会话开关：v3 + 对端通告 desk_datagram + relay
+// 会话级数据报可用，三者齐全才为 true；任一缺失都必须回到可靠流。
+func TestDeskDatagramSessionGate(t *testing.T) {
+	hello := proto.NewHello("")
+	if !proto.HasCapability(hello.Capabilities, proto.CapDeskDatagram) {
+		t.Fatal("新端 hello 应静态通告 desk_datagram")
+	}
+	// 默认（relay 不可用）→ false
+	_, sess, err := buildHelloAck(hello, "CODE-1234", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.DeskDatagram {
+		t.Fatal("relay 未通告数据报时会话不应启用 DeskDatagram")
+	}
+	if !sess.ProtoV3() || sess.Legacy() {
+		t.Fatalf("应协商到 v3，得到 %q", sess.Version)
+	}
+	// relay 可用 → true
+	_, sess, err = buildHelloAck(hello, "CODE-1234", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.DeskDatagram {
+		t.Fatal("v3 + 双方能力 + relay 可用时应启用 DeskDatagram")
+	}
+	// 对端（旧 help）没有 desk_datagram → false
+	old := proto.Hello{Version: proto.ToolProtocolVersionV2, Versions: []string{"2"}, Capabilities: []string{"exec"}, NonceB64: proto.NewNonceB64()}
+	_, sess, err = buildHelloAck(old, "CODE-1234", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.DeskDatagram {
+		t.Fatal("对端为 v2/无能力位时不得启用 DeskDatagram")
 	}
 }

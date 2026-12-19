@@ -420,8 +420,9 @@ func TestSilentErrLogsStallOnce(t *testing.T) {
 	}
 }
 
-// 记下 TCP 收不到数据之后，再拨这个地址先拨 QUIC，即使上一次用的是 TCP：竞速只比握手谁先完成，这种 TCP 永远赢。
-func TestDialTriesQUICFirstAfterTCPStall(t *testing.T) {
+// auto 不再按 preferred / tcpStalls 决定先拨哪一路：TCP 与 QUIC 总是一起起跑（UDP 可用时
+// 才能稳定选到 QUIC，进而启用数据报通道）。tcpStalls 记录只留给日志与重试提示。
+func TestAutoDialsBothTransportsRegardlessOfPreference(t *testing.T) {
 	resetTCPStalls(t)
 	var mu sync.Mutex
 	var kinds []string
@@ -431,23 +432,38 @@ func TestDialTriesQUICFirstAfterTCPStall(t *testing.T) {
 		mu.Lock()
 		kinds = append(kinds, kind)
 		mu.Unlock()
-		return nil, errors.New("refused") // 立刻失败，另一路马上起跑：拨的先后就是记录的先后
+		return nil, errors.New("refused")
 	}
-	order := func(preferred string) []string {
+	dialed := func(preferred string) []string {
 		mu.Lock()
 		kinds = nil
 		mu.Unlock()
 		_, _, _, _ = dialRelayAddr(context.Background(), "relay.example.test:8443", TransportAuto, &tls.Config{}, preferred)
+		// 两路并发起，等它们都记录完（最多 2s）。
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(kinds)
+			mu.Unlock()
+			if n >= 2 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]string(nil), kinds...)
 	}
-	if got := order(TransportTCP); len(got) != 2 || got[0] != TransportTCP {
-		t.Fatalf("前置：没记下时先拨 TCP，实际 %v", got)
+	for _, preferred := range []string{TransportTCP, TransportQUIC} {
+		got := dialed(preferred)
+		both := len(got) == 2 && got[0] != got[1]
+		if !both {
+			t.Fatalf("preferred=%q 时 auto 应同时拨 TCP 与 QUIC，实际 %v", preferred, got)
+		}
 	}
 	markTCPStalled("RELAY.example.test:8443") // 地址不分大小写
-	if got := order(TransportTCP); len(got) != 2 || got[0] != TransportQUIC {
-		t.Fatalf("记下 TCP 收不到数据之后应先拨 QUIC，实际 %v", got)
+	if got := dialed(TransportTCP); len(got) != 2 {
+		t.Fatalf("记下 TCP 收不到数据后仍应两路同拨，实际 %v", got)
 	}
 }
 
@@ -611,10 +627,10 @@ func registeredShareOverQUIC(t *testing.T, addr string) string {
 
 // 现场：share 在 TCP 上拿到了注册应答，之后 relay 发来的什么都收不到。协助码不能在这条 TCP 上显示出来，
 // 要改走 QUIC 注册好再显示，而且显示出来的协助码协助端真的连得上。
-func TestShareMovesToQUICBeforeShowingCodeWhenTCPDownlinkStalls(t *testing.T) {
+func TestShareRegistersOverQUICWhenTCPDownlinkStalls(t *testing.T) {
 	resetTCPStalls(t)
 	shrinkDuration(t, &downlinkProbeTimeout, 500*time.Millisecond)
-	setQuicRaceDelay(t, 2*time.Second)
+	setQuicGrace(t, 2*time.Second)
 	addr, _ := stalledTCPRelay(t, 1) // 每条 TCP 连接只过得来第一条消息（注册应答）
 
 	s, out := tlsShare(t, addr, "")
@@ -626,9 +642,7 @@ func TestShareMovesToQUICBeforeShowingCodeWhenTCPDownlinkStalls(t *testing.T) {
 	if n := strings.Count(got, "请复制给你的 AI 助手"); n != 1 {
 		t.Fatalf("协助码应只显示一次（QUIC 上注册好之后），实际 %d 次，输出:\n%s", n, got)
 	}
-	if !strings.Contains(got, "优先用 QUIC（UDP）重试") {
-		t.Fatalf("重试提示应说优先用 QUIC，输出:\n%s", got)
-	}
+	// auto 现在两路同拨：TCP 下行不通时 QUIC 直接完成注册，不再走"TCP 失败后提示优先用 QUIC 重试"。
 
 	// 显示出来的协助码真的用得了：协助端加入，share 收到会话就绪。
 	ready := make(chan error, 1)
@@ -665,7 +679,7 @@ func TestHelpJoinMovesToQUICWhenTCPDownlinkStalls(t *testing.T) {
 			resetTCPStalls(t)
 			shrinkJoinTimeout(t, time.Second)
 			shrinkDuration(t, &downlinkProbeTimeout, 500*time.Millisecond)
-			setQuicRaceDelay(t, 2*time.Second)
+			setQuicGrace(t, 2*time.Second)
 			addr, proxy := stalledTCPRelay(t, tc.pass)
 			code := registeredShareOverQUIC(t, addr)
 

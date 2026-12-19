@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/remote-assist/tool/internal/directory"
@@ -28,6 +29,9 @@ type HelpMode struct {
 	listenAddr string
 	mcpStdio   bool
 	minProto   string // 可接受的最低工具协议版本，空串视作 proto.DefaultMinProto
+	// relayDgram 最近一次 JoinResponse.Datagram：relay 会话满足转发 QUIC 数据报条件（两端
+	// 连接都声明了 quic_datagram）。与 v3、对端能力位一起汇总成 Session.DeskDatagram。
+	relayDgram atomic.Bool
 	// frontendCaps 是持有前端页面的进程声明的流能力位（并入 tool hello），见 Config.FrontendCapabilities。
 	frontendCaps []string
 
@@ -128,7 +132,7 @@ func isJoinRejected(err error) bool {
 // joinWithProof 同 join，附带续会话证明（nil 即普通 join）。relay 原样转给 share，
 // 由 share 判断这次加入的是不是正在和它跑 P2P 的那个协助端（见 proto.P2PResumeProof）。
 func (h *HelpMode) joinWithProof(proof *proto.P2PResumeProof) (*proto.JoinResponse, error) {
-	req := &proto.JoinRequest{Code: h.code, Version: version.Info(), Host: sysinfo.Summary(), SupportsUpdateNotice: true, SupportsCanonicalCode: true, ResumeProof: proof}
+	req := &proto.JoinRequest{Code: h.code, Version: version.Info(), Host: sysinfo.Summary(), SupportsUpdateNotice: true, SupportsCanonicalCode: true, ResumeProof: proof, Caps: h.client.relayCapsDeclaration()}
 	if dm := h.listManager(); dm != nil {
 		// 带上缓存的列表位置：relay 手里的列表更新时随加入成功的响应下发。显式模式也带，好收下列表（spec 6.1）。
 		serial, keySerial := dm.Position()
@@ -157,6 +161,7 @@ func (h *HelpMode) joinWithProof(proof *proto.P2PResumeProof) (*proto.JoinRespon
 	if !resp.Success {
 		return nil, joinFailureError(resp.Error)
 	}
+	h.relayDgram.Store(resp.Datagram)
 	// 同 ShareMode.register：收到应答只说明那一刻 relay 发来的数据还过得来，确认之后还收得到再报「已连接」。
 	// 不通就当这次加入失败（调用方会关掉连接，relay 随即腾出协助端的位置），auto 模式下 TCP 收不到数据时
 	// joinVia 优先用 QUIC 再加入一次。

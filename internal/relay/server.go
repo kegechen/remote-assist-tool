@@ -24,6 +24,7 @@ import (
 	"github.com/remote-assist/tool/internal/logger"
 	"github.com/remote-assist/tool/internal/p2p"
 	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/quictransport"
 	"github.com/remote-assist/tool/internal/ratelimit"
 	"github.com/remote-assist/tool/internal/relay/blocklist"
 	"github.com/remote-assist/tool/pkg/relayext"
@@ -247,6 +248,8 @@ type Server struct {
 	joinLimiterPerIP  *ratelimit.KeyedLimiter // per-IP Join 尝试限流（自带并发安全）
 	joinLimiterGlobal *ratelimit.Bucket       // 全局 Join 尝试限流（自带并发安全）
 	rejectSampleCtr   uint64                  // 限流拒绝审计采样计数（原子）
+	dgramFwd          atomic.Uint64           // 转发的 QUIC 数据报条数（relay 2.0）
+	dgramDrop         atomic.Uint64           // 丢弃的 QUIC 数据报条数（超限/无对端/超速等）
 	// rejectWin 按拒绝原因做内存滑动窗口计数，超阈值只告警不封禁（G13 拒绝原因观测）。
 	rejectWin *rejectWindow
 
@@ -1157,12 +1160,16 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 	}
 
 	wrapped := &connWrapper{Conn: conn}
+	// QUIC 且两端都开了 RFC 9221 数据报时，这条连接可收发数据报；TCP/TLS 连接不实现该接口。
+	// 断言必须在 connWrapper 包一层之前做（wrapper 不实现 DatagramConn）。
+	dgramConn, _ := conn.(quictransport.DatagramConn)
 
 	client := &ClientConn{
-		ID:       clientID,
-		Conn:     wrapped,
-		Send:     make(chan []byte, 100),
-		remoteIP: host,
+		ID:        clientID,
+		Conn:      wrapped,
+		dgramConn: dgramConn,
+		Send:      make(chan []byte, 100),
+		remoteIP:  host,
 		// 连接接入即算「被扫描过」：之后的失败/成功点按优先级推进，断开时投递最终结果。
 		eventOutcome: relayext.ConnOutcomeScanned,
 		ConnectedAt:  time.Now(),
@@ -1190,6 +1197,14 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 
 	log.Printf("New connection from %s (client_id: %s, version: pending)", clientIP, clientID)
 	logger.LogConnection(clientIP, clientID, true, "客户端已连接")
+
+	// 数据报转发循环（relay 2.0）：只在本连接与对端都支持 QUIC 数据报时才有意义；本端不支持
+	// 就不起循环。ctx 随本连接处理函数退出而取消，ReceiveDatagram 随之返回。
+	dctx, dcancel := context.WithCancel(context.Background())
+	defer dcancel()
+	if dgramConn != nil && dgramConn.SupportsDatagram() {
+		go s.serveDgramLoop(dctx, client, dgramConn)
+	}
 
 	defer func() {
 		s.clientsMu.Lock()
@@ -1285,6 +1300,8 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 		client.Version = sanitizePeerString(req.Version)
 		client.Host = sanitizePeerString(req.Host)
 		client.supportsUpdateNotice = req.SupportsUpdateNotice
+		client.declaresDgram = clientDeclaresDgram(req.Caps)
+		client.dgramReady = client.declaresDgram && client.dgramConn != nil && client.dgramConn.SupportsDatagram()
 		client.supportsStickyCode = req.SupportsStickyCode
 		client.requestCode = req.RequestCode
 		client.reuseToken = req.ReuseToken
@@ -1317,6 +1334,8 @@ func (s *Server) handleMessage(client *ClientConn, msg *proto.Message) (closeCon
 		client.Version = sanitizePeerString(req.Version)
 		client.Host = sanitizePeerString(req.Host)
 		client.supportsUpdateNotice = req.SupportsUpdateNotice
+		client.declaresDgram = clientDeclaresDgram(req.Caps)
+		client.dgramReady = client.declaresDgram && client.dgramConn != nil && client.dgramConn.SupportsDatagram()
 		client.directoryPos = clientDirectoryPosition(req.DirectorySerial, req.DirectoryKeySerial)
 		return s.handleJoin(client, req)
 	case proto.MsgTunnelData, proto.MsgHeartbeat, proto.MsgPeerAddrAdvertise, proto.MsgP2PConnected,
@@ -1557,6 +1576,9 @@ func (s *Server) handleRegister(client *ClientConn) (closeConn bool) {
 		STUNServers: s.config.AdvertiseSTUN,
 		HelpKept:    reuseResult != nil && reuseResult.KeptHelp != nil,
 		Directory:   view.forwardTo(client.directoryPos),
+		Caps:        relayCaps(),
+		// 首次注册时还没有 help，恒 false；保留原 help 的续会话按下发的两端能力判定。
+		Datagram: reuseResult != nil && reuseResult.KeptHelp != nil && sessionDatagramReady(client, reuseResult.KeptHelp),
 	}
 	client.lastUpdateFingerprint = updateInfoFingerprint(resp.UpdateInfo)
 	if view.self != nil && client.directoryPos != nil {
@@ -1713,13 +1735,15 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 		STUNServers: s.config.AdvertiseSTUN,
 		// 只在加入成功时下发：失败响应保持统一，不给枚举协助码的人多一个信号。
 		Directory: s.nodeView().forwardTo(client.directoryPos),
+		Caps:      relayCaps(),
+		Datagram:  sessionDatagramReady(joinResult.Share, client),
 	}
 	client.lastUpdateFingerprint = updateInfoFingerprint(resp.UpdateInfo)
 	msg, _ := proto.NewMessage(proto.MsgJoinResponse, resp)
 	sendMsg(client, msg)
 
 	// SessionReady 附带 help 端版本与身份串
-	ready := &proto.SessionReady{SessionID: joinResult.SessionID, PeerVersion: client.Version, PeerHost: s.legacyShareSessionReadyHost(joinResult.Share, client.Version, client.Host), HelpTag: client.helpTag}
+	ready := &proto.SessionReady{SessionID: joinResult.SessionID, PeerVersion: client.Version, PeerHost: s.legacyShareSessionReadyHost(joinResult.Share, client.Version, client.Host), HelpTag: client.helpTag, Caps: relayCaps(), Datagram: sessionDatagramReady(joinResult.Share, client)}
 	// 续会话证明原样透传给 share，由它用会话密钥校验（relay 没有、也不该有这把密钥）。
 	// relay 只挡畸形/超长的值；不合格就不转，share 会按新协助端处理，join 本身照常成功。
 	if req.ResumeProof.WellFormed() {

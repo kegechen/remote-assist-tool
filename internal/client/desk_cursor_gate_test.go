@@ -11,7 +11,7 @@ import (
 // 从而让 desktop_stream 发出 RATC 帧。旧页面不通告 → 完全不发 → 旧页面不会被不认识的
 // 魔数打黑屏。
 func TestShareSendsDeskCursorOnlyWhenHelpAdvertises(t *testing.T) {
-	if _, sess, err := buildHelloAck(proto.NewHello(""), "CODE-1234", ""); err != nil {
+	if _, sess, err := buildHelloAck(proto.NewHello(""), "CODE-1234", "", false); err != nil {
 		t.Fatal(err)
 	} else if sess.DeskCursor {
 		t.Fatal("旧页面（不通告 desk_cursor）不应让 share 发 RATC")
@@ -21,7 +21,7 @@ func TestShareSendsDeskCursorOnlyWhenHelpAdvertises(t *testing.T) {
 	if !proto.HasCapability(hello.Capabilities, proto.CapDeskCursor) {
 		t.Fatalf("NewHello 带了前端能力却没并入通告: %v", hello.Capabilities)
 	}
-	_, sess, err := buildHelloAck(hello, "CODE-1234", "")
+	_, sess, err := buildHelloAck(hello, "CODE-1234", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

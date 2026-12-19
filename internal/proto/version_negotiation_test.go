@@ -70,17 +70,26 @@ func acceptedByStrictEqualityShare(h Hello, theirConstant string) bool {
 	return h.Version == theirConstant
 }
 
-// TestFirstHelloReachesReleasedV2Share 第一轮 Hello 必须能过 1.0.0 的相等比对——
-// **哪怕开了 --min-proto=1**。
-//
-// 这是兼容锚点最容易搞反的一处：一个锚点值只能讨好一代人，而 1.0.0 是当前已发布版本。
-// 若一上来就发 "1" 去迁就 0.0.x，一个本意放宽兼容的开关反而会打断所有 1.0.0 对端——
-// 比没有这个开关还糟。所以第一轮固定发最高版本，兼容锚点留到第二轮。
-func TestFirstHelloReachesReleasedV2Share(t *testing.T) {
+// TestFirstHelloAndFallbackReachReleasedV2Share 第一轮 Hello 固定发本端最高版本（现为 v3），
+// 对只认「Version 严格相等」的已发布 1.0.0 share 会被拒绝——随后用 minProto 锚点（默认 v2）
+// 重试一轮就能过它的相等比对，且不越过默认下限（v2，最低认证版本）。
+func TestFirstHelloAndFallbackReachReleasedV2Share(t *testing.T) {
 	for _, minProto := range []string{"", ToolProtocolVersionV1} {
 		h := NewHello(minProto)
-		if !acceptedByStrictEqualityShare(h, ToolProtocolVersionV2) {
-			t.Fatalf("min-proto=%q 时第一轮 Version=%q，会被已发布的 1.0.0 share 拒绝", minProto, h.Version)
+		if h.Version != ToolProtocolVersion {
+			t.Fatalf("min-proto=%q 时第一轮应发最高版本 %q，实际 %q", minProto, ToolProtocolVersion, h.Version)
+		}
+		fb := NewFallbackHello(minProto)
+		want := DefaultMinProto
+		if minProto == ToolProtocolVersionV1 {
+			want = ToolProtocolVersionV1
+		}
+		if fb.Version != want {
+			t.Fatalf("min-proto=%q 时兼容重试锚点应为 %q，实际 %q", minProto, want, fb.Version)
+		}
+		// 默认锚点（v2）必须能过 1.0.0 的严格相等比对。
+		if want == ToolProtocolVersionV2 && !acceptedByStrictEqualityShare(fb, ToolProtocolVersionV2) {
+			t.Fatal("默认回退锚点过不了已发布 1.0.0 share 的相等比对")
 		}
 	}
 }
@@ -97,15 +106,19 @@ func TestFallbackHelloReachesLegacyShare(t *testing.T) {
 	}
 }
 
-// TestFallbackRetryOnlyInCompatMode 默认配置下被拒就是被拒，不能变着法再试一轮，
-// 否则"默认不降级"就成了空话。
-func TestFallbackRetryOnlyInCompatMode(t *testing.T) {
+// TestFallbackRetryAnchorIsMinProto 被拒后以 minProto 为锚点重试一轮。默认下限是 v2（最低
+// 认证版本），所以默认锚点是 v2 而不是 v1——重试不会把会话降级到无认证通道，"默认不降级到 v1"
+// 这条底线不受影响；只是多给"只认相等"的旧 share 一个用 v2 锚点接上的机会。
+func TestFallbackRetryAnchorIsMinProto(t *testing.T) {
 	rejected := HelloAck{Accept: false, Version: ToolProtocolVersionV1}
-	if ShouldRetryWithFallbackAnchor(rejected, "") {
-		t.Fatal("默认配置不得用兼容锚点重试")
+	if !ShouldRetryWithFallbackAnchor(rejected, "") {
+		t.Fatal("被拒后应允许用 minProto 锚点重试一轮")
+	}
+	if h := NewFallbackHello(""); h.Version != DefaultMinProto {
+		t.Fatalf("默认回退锚点应为 %q，实际 %q", DefaultMinProto, h.Version)
 	}
 	if !ShouldRetryWithFallbackAnchor(rejected, ToolProtocolVersionV1) {
-		t.Fatal("开了 --min-proto=1 就该重试一轮")
+		t.Fatal("开了 --min-proto=1 同样应重试一轮")
 	}
 	if ShouldRetryWithFallbackAnchor(HelloAck{Accept: true}, ToolProtocolVersionV1) {
 		t.Fatal("已被接受的握手不该重试")
@@ -223,11 +236,12 @@ func TestRejectionHintsAreActionable(t *testing.T) {
 func TestSessionKeyIsVersionBound(t *testing.T) {
 	v1 := DeriveSessionKey("CODE-1234", "ns", "nh", ToolProtocolVersionV1)
 	v2 := DeriveSessionKey("CODE-1234", "ns", "nh", ToolProtocolVersionV2)
-	if v1 == v2 {
+	v3 := DeriveSessionKey("CODE-1234", "ns", "nh", ToolProtocolVersionV3)
+	if v1 == v2 || v2 == v3 || v1 == v3 {
 		t.Fatal("不同协议版本必须派生出不同会话密钥")
 	}
 	// 空版本按最高版本解释，这是 Session 零值 fail-safe 的基础。
-	if DeriveSessionKey("CODE-1234", "ns", "nh", "") != v2 {
+	if DeriveSessionKey("CODE-1234", "ns", "nh", "") != v3 {
 		t.Fatal("空版本应按当前最高版本派生")
 	}
 }
@@ -276,7 +290,10 @@ func TestNormalizeMinProto(t *testing.T) {
 	if v, err := NormalizeMinProto("1"); err != nil || v != "1" {
 		t.Fatalf("1 应被接受，得到 %q err=%v", v, err)
 	}
-	for _, bad := range []string{"0", "3", "v1", "true"} {
+	if v, err := NormalizeMinProto("3"); err != nil || v != ToolProtocolVersionV3 {
+		t.Fatalf("3 应被接受，得到 %q err=%v", v, err)
+	}
+	for _, bad := range []string{"0", "4", "v1", "true"} {
 		if _, err := NormalizeMinProto(bad); err == nil {
 			t.Fatalf("非法取值 %q 必须报错", bad)
 		}
@@ -306,16 +323,17 @@ func TestPunchKeyIsIndependentOfToolVersion(t *testing.T) {
 // "对端只支持 v3，请升级对端"——把该升级的那一端说反了，还掩盖了"本端加 --min-proto=1
 // 其实就能连"这个事实。可操作的提示正是 IncompatibleVersionError 存在的理由。
 func TestRejectionReportsPeerBestSupportedVersion(t *testing.T) {
-	_, err := NegotiateToolVersion("3", []string{"3", "1"}, ToolProtocolVersionV2, SideShare, SideHelp)
+	// 对端通告 ["9","1"]：9 是本端不认识的未来版本，不能占住 peerBest。
+	_, err := NegotiateToolVersion("9", []string{"9", "1"}, ToolProtocolVersionV2, SideShare, SideHelp)
 	if err == nil {
-		t.Fatal("min-proto=2 遇到只支持 v3/v1 的对端应拒绝")
+		t.Fatal("min-proto=2 遇到只支持 v9/v1 的对端应拒绝")
 	}
 	var incompat *IncompatibleVersionError
 	if !errors.As(err, &incompat) {
 		t.Fatalf("应返回 IncompatibleVersionError，得到 %T", err)
 	}
 	if incompat.Got != ToolProtocolVersionV1 {
-		t.Fatalf("Got = %q，应取本端认识的最高版本 v1（不是本端不支持的 %q）", incompat.Got, "3")
+		t.Fatalf("Got = %q，应取本端认识的最高版本 v1（不是本端不支持的 %q）", incompat.Got, "9")
 	}
 	// 文案据此给出正确的建议方向。
 	if !strings.Contains(incompat.LocalHint(), "--min-proto=1") {
@@ -402,6 +420,33 @@ func TestSatisfiesMinProto(t *testing.T) {
 	for _, c := range cases {
 		if got := SatisfiesMinProto(c.v, c.floor); got != c.want {
 			t.Errorf("SatisfiesMinProto(%q, %q) = %v, want %v", c.v, c.floor, got, c.want)
+		}
+	}
+}
+
+// TestDeskDatagramNegotiated 汇总数据报启用条件：v3 + 对端通告 desk_datagram + relay 通告
+// 会话级数据报转发，三者缺一不可；v2 及更早一律 false（版本闸）。
+func TestDeskDatagramNegotiated(t *testing.T) {
+	caps := []string{CapDeskDatagram}
+	cases := []struct {
+		name       string
+		version    string
+		peerCaps   []string
+		relayDgram bool
+		want       bool
+	}{
+		{"v3+双方能力+relay:启用", ToolProtocolVersionV3, caps, true, true},
+		{"v2:不启用", ToolProtocolVersionV2, caps, true, false},
+		{"v1:不启用", ToolProtocolVersionV1, caps, true, false},
+		{"未知版本:不启用", "9", caps, true, false},
+		{"对端无能力位:不启用", ToolProtocolVersionV3, []string{"exec"}, true, false},
+		{"对端能力为空:不启用", ToolProtocolVersionV3, nil, true, false},
+		{"relay 不支持:不启用", ToolProtocolVersionV3, caps, false, false},
+		{"空版本按最高版本:启用", "", caps, true, true},
+	}
+	for _, c := range cases {
+		if got := DeskDatagramNegotiated(c.version, c.peerCaps, c.relayDgram); got != c.want {
+			t.Errorf("%s: DeskDatagramNegotiated(%q,%v,%v)=%v want %v", c.name, c.version, c.peerCaps, c.relayDgram, got, c.want)
 		}
 	}
 }

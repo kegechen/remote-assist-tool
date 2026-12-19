@@ -25,9 +25,13 @@ import (
 const (
 	ToolProtocolVersionV1 = "1"
 	ToolProtocolVersionV2 = "2"
+	// ToolProtocolVersionV3 相对 v2 的认证规则一字不变，新增的是「只有 v3 才能用的数据报语
+	// 义」：桌面视频帧走不可靠数据报（分片 + FEC），以及数据报反馈报告。两者还要再过一道
+	// 能力位（CapDeskDatagram）与 relay 会话级开关（见 Session.DeskDatagram）。
+	ToolProtocolVersionV3 = "3"
 
 	// ToolProtocolVersion 本端支持的最高版本。
-	ToolProtocolVersion = ToolProtocolVersionV2
+	ToolProtocolVersion = ToolProtocolVersionV3
 
 	// DefaultMinProto 默认可接受的最低版本：**最低的「经过认证」的版本**，当前是 v2。
 	//
@@ -48,7 +52,7 @@ const (
 
 // SupportedToolVersions 本端支持的全部版本，**按优先级降序**。协商取双方交集里靠前的
 // 那个，顺序即优先级，不要改成升序。
-var SupportedToolVersions = []string{ToolProtocolVersionV2, ToolProtocolVersionV1}
+var SupportedToolVersions = []string{ToolProtocolVersionV3, ToolProtocolVersionV2, ToolProtocolVersionV1}
 
 // SideShare / SideHelp 两端角色名，用于组织版本不兼容的人话提示。收在这里而不是让
 // 各调用点写字面量，免得两边一个写"被协助端"一个写"share 端"。
@@ -193,10 +197,16 @@ const CapDeskCursor = "desk_cursor"
 // 34 字节坐标帧（节省约 99% 带宽）；对未通告此能力的旧前端仍每帧带形状，保持零闪烁兼容。
 const CapDeskCursorCache = "desk_cursor_cache"
 
+// CapDeskDatagram 是握手能力集里的非工具能力位：通告「本端支持桌面流视频帧走 QUIC 数据
+// 报（分片 + FEC + pacer）」。只有在工具协议协商到 v3、双方都通告本能力、且本端 relay 会
+// 话通告了数据报转发（SessionReady/JoinResponse.Datagram）时才真正启用（见 Session.DeskDatagram）；
+// 旧对端不认这个字符串，直接忽略，行为与今天一致。
+const CapDeskDatagram = "desk_datagram"
+
 // toolCapabilities 两端通告的**静态**能力集，share 与 help 共用一份，避免两处各写一列表
 // 后漂移。与前端页面相关的能力（如 CapDeskCursor）不在这里，由调用方显式追加，
 // 见 ToolCapabilitiesWith。
-var toolCapabilities = []string{"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep", "process_list", "process_kill", "tail_log", "screen_capture", "input", "list_windows", "focus_window", "pty_open", "pty_write", "pty_resize", "pty_close", CapStreamLanes}
+var toolCapabilities = []string{"exec", "read_file", "write_file", "list_dir", "stat", "glob", "grep", "process_list", "process_kill", "tail_log", "screen_capture", "input", "list_windows", "focus_window", "pty_open", "pty_write", "pty_resize", "pty_close", CapStreamLanes, CapDeskDatagram}
 
 // HasCapability 报告能力集里是否包含某个能力位（如 CapStreamLanes）。
 func HasCapability(caps []string, want string) bool {
@@ -288,9 +298,9 @@ func NewHello(minProto string, frontendCaps ...string) Hello {
 
 // NewFallbackHello 生成被拒后的兼容重试 Hello，Version 填 minProto 当锚点。
 //
-// 只在开了兼容模式（minProto 低于最高版本）时才用得上：0.0.x 的 share 只看这个字段，
-// 填 "1" 才过得了它的相等比对。这是 TLS 1.3 legacy_version 的同款手法，区别是我们把它
-// 放在第二轮——第一轮要留给"版本更高但同样只认相等"的 1.0.0。
+// 锚点取 minProto（默认 v2）：只认「Version 严格相等」的旧 share（0.0.x 要 "1"、1.0.0 要 "2"）
+// 只看这个字段。这是 TLS 1.3 legacy_version 的同款手法，区别是我们把它放在第二轮——第一轮要
+// 留给"版本更高但同样只认相等"的旧实现。
 func NewFallbackHello(minProto string, frontendCaps ...string) Hello {
 	if minProto == "" {
 		minProto = DefaultMinProto
@@ -300,8 +310,9 @@ func NewFallbackHello(minProto string, frontendCaps ...string) Hello {
 
 // ShouldRetryWithFallbackAnchor 报告一次被拒的握手是否值得用兼容锚点重试。
 //
-// 只有开了兼容模式才重试，且只重试一轮：默认配置下被拒就是被拒，不能变着法再试一次，
-// 否则"默认不降级"就成了空话。
+// 重试锚点就是 minProto（不会低于默认下限 v2，所以不会把会话降级到无认证的 v1），且只重试
+// 一轮。最高版本升到 v3 之后，默认 minProto=v2 != 最高版本，因此默认就会重试一轮——这是
+// 让"只认相等"的 1.0.0 share 用 v2 锚点接上的唯一办法，不削弱"默认拒绝 v1"的底线。
 func ShouldRetryWithFallbackAnchor(ack HelloAck, minProto string) bool {
 	if ack.Accept {
 		return false

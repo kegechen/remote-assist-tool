@@ -23,19 +23,24 @@ const (
 	TransportQUIC = "quic" // 只走 QUIC（UDP）
 )
 
-// quicRaceDelay auto 模式下首选传输先跑这么久，还没握完手才并行拨另一路。
+// quicGrace auto 模式下 TCP 先完成时额外等 QUIC 的宽限。
 //
-// TCP 正常时握手远小于 3s，QUIC 根本不会被拨，不给 relay 和网络添额外负载；被丢回程
-// TCP 的 relay（SYN 到得了、SYN-ACK 回不来）会让 TCP 一直挂到 dialTimeout，这时 3s 后
-// QUIC 接手，用户只多等 3s 而不是 20s。var 仅为测试可调。
-var quicRaceDelay = 3 * time.Second
+// auto 现在同时拨 TCP 与 QUIC（见 dialRelayAddr）：QUIC 是工具协议 v3 桌面流数据报通道
+// （RFC 9221）的唯一载体，UDP 可用时优先选它；TCP 先完成就再给 QUIC 这点宽限，完成则改用
+// QUIC，否则用 TCP 并中止 QUIC。UDP 被墙时最多多等这么久（约一个 QUIC 握手），此前是
+// "TCP 正常永不拨 QUIC"。var 仅为测试可调。
+var quicGrace = 150 * time.Millisecond
 
-// tcpStalls 是本进程里发现 TCP 连得上、relay 发来的数据却收不到的地址（小写），见 Client.silentErr。auto 模式下
-// 再拨这些地址时先拨 QUIC；TCP 照旧在 quicRaceDelay 之后起跑（QUIC 先失败时马上起跑），UDP 也不通时还连得上。
-// 只看竞速里握手谁先完成的话，这种 TCP 永远赢：握手的包都过得来，过不来的是之后的数据。
+// loserSettle 是决定采用一路之后、给另一路一个很短的最后收尾窗口（收集它的失败原因/证书
+// 告警，例如另一路出示了列表之外的证书），到点还没结果就取消并后台收尸。
+var loserSettle = 100 * time.Millisecond
+
+// tcpStalls 是本进程里发现 TCP 连得上、relay 发来的数据却收不到的地址（小写），见 Client.silentErr。
+// auto 现在总是同时拨 TCP 与 QUIC，不再需要"先拨哪一路"；这份记录仍用于日志（说明为什么改用了 QUIC）
+// 与重试提示，保留原有 15 分钟 TTL 语义。
 //
-// 记录在 tcpStallTTL 内有效：Wi-Fi 切换、休眠唤醒这类一过性原因也会记下，不该让进程余生都先拨 QUIC。
-// 过期后照旧先拨 TCP，再静默会重新记下（并再打一行说明）。
+// 记录在 tcpStallTTL 内有效：Wi-Fi 切换、休眠唤醒这类一过性原因也会记下，不该让进程余生都当它坏。
+// 过期后照旧先记 TCP，再静默会重新记下（并再打一行说明）。
 //
 // 进程级而不是每个 Client 一份：MCP 每次 connect 都新建 HelpMode 和 Client，记在 Client 上的话下一次 connect
 // 又要先在 TCP 上白等一轮。只记在进程内，理由同 Client.transport。
@@ -136,6 +141,10 @@ func dialRelayAddr(parent context.Context, addr, mode string, tlsConfig *tls.Con
 
 	ctx, cancel := context.WithTimeout(parent, dialTimeout)
 	defer cancel()
+	// 调用方在拨号前就取消了：一路都不拨（不再有"起第二路前再查一次"的窗口，两路在开始时一起起）。
+	if err := ctx.Err(); err != nil {
+		return nil, "", nil, err
+	}
 	// 先取到本地：竞速里的 goroutine 可能比这次调用活得久，读全局变量会和后面的测试替换它冲突。
 	dial := dialOneFunc
 
@@ -145,10 +154,11 @@ func dialRelayAddr(parent context.Context, addr, mode string, tlsConfig *tls.Con
 		return conn, mode, nil, err
 	}
 
-	first, second := TransportTCP, TransportQUIC
-	if preferred == TransportQUIC || tcpStalled(addr) {
-		first, second = TransportQUIC, TransportTCP
-	}
+	// auto：TCP 与 QUIC 同时起跑。QUIC 先成功就用 QUIC；TCP 先成功则最多再等 quicGrace，
+	// QUIC 在这期间完成仍改用 QUIC（数据报可用），否则用 TCP 并中止还在飞的 QUIC。
+	// preferred / tcpStalled 不再决定先拨哪一路（两路都拨），保留参数只为调用方兼容。
+	_ = preferred
+	_ = tcpStalled(addr)
 	results := make(chan dialResult, 2)
 	start := func(kind string) {
 		go func() {
@@ -156,57 +166,115 @@ func dialRelayAddr(parent context.Context, addr, mode string, tlsConfig *tls.Con
 			results <- dialResult{conn: conn, transport: kind, err: err}
 		}()
 	}
+	start(TransportTCP)
+	start(TransportQUIC)
 
-	start(first)
-	started, received := 1, 0
-	timer := time.NewTimer(quicRaceDelay)
-	defer timer.Stop()
 	var errs []error
 	failed := map[string]error{} // 已经失败的那几路
-	for {
+	received := 0
+	var tcpConn net.Conn
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+	// abandonLoser 在决定采用某一路之后收尾另一路：后台等它的结果并把连接中止。
+	abandonLoser := func() {
+		go func() {
+			lost := <-results
+			if lost.conn != nil {
+				abortConn(lost.conn)
+			}
+		}()
+	}
+	// settleLoser 在取消对手路之前先短等一下它的结果（最多 loserSettle）：它的失败原因/证书
+	// 告警（OnFPMismatch）要能落到 failed 与调用方手里；到点还没结果就取消并后台收尸。
+	settleLoser := func() {
+		if received >= 2 {
+			return
+		}
+		t := time.NewTimer(loserSettle)
+		defer t.Stop()
 		select {
-		case <-timer.C:
-			// 已经取消了就不起另一路（理由同下），等首选一路因取消返回。
-			if started == 1 && ctx.Err() == nil {
-				start(second)
-				started = 2
-			}
-		case r := <-results:
+		case lost := <-results:
 			received++
-			if r.err == nil {
-				cancel()
-				closeLosers(results, started-received)
-				other := TransportQUIC
-				if r.transport == TransportQUIC {
-					other = TransportTCP
-				}
-				return r.conn, r.transport, failed[other], nil
+			if lost.conn != nil {
+				abortConn(lost.conn)
 			}
-			if errors.Is(r.err, proto.ErrBlocked) {
-				// relay 已明确拒绝本机：封禁与传输无关，换 QUIC 也一样被拒，还会让用户
-				// 先看到一行误导的「TCP 不可达，已改用 QUIC」。直接结束竞速，不等另一路。
+			if lost.err != nil {
+				failed[lost.transport] = lost.err
+			}
+			cancel()
+		case <-t.C:
+			cancel()
+			abandonLoser()
+		}
+	}
+	for received < 2 {
+		var r dialResult
+		if tcpConn != nil {
+			select {
+			case r = <-results:
+			case <-graceC:
+				// 宽限到：QUIC 还没握手完，用已经连上的 TCP，后台中止它。
 				cancel()
-				closeLosers(results, started-received)
+				abandonLoser()
+				return tcpConn, TransportTCP, failed[TransportQUIC], nil
+			case <-ctx.Done():
+				// 宽限期内调用方取消了：立即放弃（不等宽限到点，也不交出没人要的连接）。
+				cancel()
+				tcpConn.Close()
+				abandonLoser()
+				return nil, "", nil, ctx.Err()
+			}
+		} else {
+			r = <-results
+		}
+		received++
+		if r.err != nil {
+			if errors.Is(r.err, proto.ErrBlocked) {
+				// relay 已明确拒绝本机：封禁与传输无关，换另一路也一样被拒。立即结束，
+				// 并收尾另一路（它可能稍后也握手成功）。
+				cancel()
+				if tcpConn != nil {
+					tcpConn.Close()
+				}
+				if received < 2 {
+					abandonLoser()
+				}
 				return nil, "", nil, r.err
 			}
 			failed[r.transport] = r.err
 			errs = append(errs, fmt.Errorf("%s: %w", r.transport, r.err))
-			if started == 1 {
-				if ctx.Err() != nil {
-					// 调用方取消了（或者到了截止时间）：别拿已取消的 ctx 再起另一路。quic-go 这时发不发
-					// Initial 包取决于它内部的时序，发了就是 relay 那边一次没头没尾的握手。
-					return nil, "", nil, errors.Join(errs...)
-				}
-				// 首选一路已经明确失败（如端口拒绝），不必等满延迟，立刻换另一路。
-				start(second)
-				started = 2
-				continue
+			if tcpConn != nil {
+				// TCP 已经连上了，另一路（QUIC）失败：用 TCP。
+				cancel()
+				return tcpConn, TransportTCP, failed[TransportQUIC], nil
 			}
-			if received == started {
-				return nil, "", nil, errors.Join(errs...)
+			continue
+		}
+		switch r.transport {
+		case TransportQUIC:
+			settleLoser()
+			if tcpConn != nil {
+				tcpConn.Close()
 			}
+			return r.conn, TransportQUIC, failed[TransportTCP], nil
+		case TransportTCP:
+			if failed[TransportQUIC] != nil || received == 2 {
+				// QUIC 已经失败（或运气极好地两路同帧到达、TCP 先被读出），直接用 TCP。
+				cancel()
+				return r.conn, TransportTCP, failed[TransportQUIC], nil
+			}
+			// QUIC 还在飞：给它一个短宽限。
+			tcpConn = r.conn
+			graceTimer = time.NewTimer(quicGrace)
+			graceC = graceTimer.C
 		}
 	}
+	return nil, "", nil, errors.Join(errs...)
 }
 
 // closeLosers 在后台收齐竞速中还没返回的 pending 路结果：它们可能稍后也握手成功，

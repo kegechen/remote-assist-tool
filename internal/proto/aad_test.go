@@ -94,9 +94,17 @@ func TestAADLaneIsBoundAndDistinct(t *testing.T) {
 // 收到 decrypt_failed。
 //
 // 互通性现在由版本协商负责（见 handshake.go），不再靠"两端编译期常量恰好相等"。
-func TestToolProtocolVersionIsV2(t *testing.T) {
-	if ToolProtocolVersion != "2" {
-		t.Fatalf("ToolProtocolVersion = %q，AAD/强制密文/抗重放要求版本为 2", ToolProtocolVersion)
+func TestToolProtocolVersionIsV3(t *testing.T) {
+	if ToolProtocolVersion != "3" {
+		t.Fatalf("ToolProtocolVersion = %q，期望 v3（v3 保留 v2 全部认证规则，新增数据报语义）", ToolProtocolVersion)
+	}
+	// v3 继承 v2 的全部认证强制项：AAD、强制封响应、终止帧、抗重放。
+	v3 := Session{Key: [32]byte{1}, Version: ToolProtocolVersionV3}
+	if v3.Legacy() || !v3.RequireSealedResp() || !v3.RequireStreamTerminator() || !v3.AntiReplay() {
+		t.Fatal("v3 会话必须保留 v2 的全部认证强制项")
+	}
+	if v3.ReqAAD(1, "exec", 0) == nil || v3.StreamAAD(1, 0, "stdout", false, 0, nil, nil) == nil {
+		t.Fatal("v3 会话必须产出 AAD")
 	}
 }
 

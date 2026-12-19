@@ -205,6 +205,15 @@ func TestFixedSentinelStrings(t *testing.T) {
 	if CapDeskCursorCache != "desk_cursor_cache" {
 		t.Errorf("CapDeskCursorCache = %q", CapDeskCursorCache)
 	}
+	if CapDeskDatagram != "desk_datagram" {
+		t.Errorf("CapDeskDatagram = %q", CapDeskDatagram)
+	}
+	if CapQuicDatagram != "quic_datagram" {
+		t.Errorf("CapQuicDatagram = %q", CapQuicDatagram)
+	}
+	if RelayCapDgramFwd != "dgram_fwd" {
+		t.Errorf("RelayCapDgramFwd = %q", RelayCapDgramFwd)
+	}
 }
 
 // TestToolCapabilitiesSet 钉死能力集的内容与条数。多一条会让老对端多看到一个不认识
@@ -218,6 +227,7 @@ func TestToolCapabilitiesSet(t *testing.T) {
 		"process_list", "process_kill", "tail_log", "screen_capture", "input",
 		"list_windows", "focus_window",
 		"pty_open", "pty_write", "pty_resize", "pty_close", "stream_lanes",
+		"desk_datagram",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("能力集条数 %d，期望 %d: %v", len(got), len(want), got)

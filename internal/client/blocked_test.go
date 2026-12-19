@@ -152,33 +152,46 @@ func quicCloserWith(t *testing.T, addr, cert, key, reason string, cfg *quic.Conf
 	return ln.Addr().String(), &n
 }
 
-// 被封 IP 走 TCP：relay 回 access_denied，客户端必须识别为封禁，并且不再回落 QUIC——
-// 封禁与传输无关，回落只会多一次被拒，还会先打出一行误导的「TCP 不可达」。
+// 被封 IP 走 TCP：relay 回 access_denied，客户端必须识别为封禁。auto 现在同时也会拨 QUIC，
+// 但封禁与传输无关：结果必须立刻以 ErrBlocked 返回，不等另一路握手超时，也不把封禁误当
+// "TCP 不可达" 去回落（另一路由后台收尾中止）。
 func TestTCPAccessDeniedIsBlockedWithoutQUICFallback(t *testing.T) {
-	setQuicRaceDelay(t, 10*time.Second)
+	setQuicGrace(t, 10*time.Second)
 	setDialTimeout(t, 5*time.Second)
 	addr := freePort(t)
-	cert, key := newCertPair(t)
 	blockedTCP(t, addr)
-	_, quicDials := quicCloser(t, addr, cert, key, "")
+	// UDP 只收不回：同期拨出的 QUIC 会一直挂在握手上。封禁必须立刻以 ErrBlocked 返回，不等它。
+	sink, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := sink.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
 
 	c := testClient(t, addr, "")
-	err := c.Connect()
+	started := time.Now()
+	err = c.Connect()
 	if !errors.Is(err, proto.ErrBlocked) {
 		t.Fatalf("Connect() = %v（transport=%q），期望 ErrBlocked", err, c.transport)
 	}
 	if !strings.Contains(err.Error(), proto.BlockedMessage) {
 		t.Fatalf("错误文本 %q 不含 %q", err, proto.BlockedMessage)
 	}
-	time.Sleep(300 * time.Millisecond)
-	if n := quicDials.Load(); n != 0 {
-		t.Fatalf("TCP 已明确被封，QUIC 却又被拨了 %d 次", n)
+	if d := time.Since(started); d > 2*time.Second {
+		t.Fatalf("TCP 已明确被封却等了 %v（在等另一路）", d)
 	}
 }
 
 // TCP 被封的结果到达时 QUIC 已经在拨（TCP 慢于竞速延迟）：直接结束，不等 QUIC 拨到超时。
 func TestTCPAccessDeniedDoesNotWaitForInflightQUIC(t *testing.T) {
-	setQuicRaceDelay(t, 10*time.Millisecond)
+	setQuicGrace(t, 10*time.Millisecond)
 	setDialTimeout(t, 5*time.Second)
 	addr := freePort(t)
 	blockedTCPAfter(t, addr, 300*time.Millisecond)
@@ -203,7 +216,7 @@ func TestTCPAccessDeniedDoesNotWaitForInflightQUIC(t *testing.T) {
 // relay 给被封连接回提示的名额占满时，TCP 被直接关掉（不是 access_denied），客户端照常
 // 回落 QUIC，再在 join 时收到封禁。这时不能说「TCP 不可达」——TCP 是通的，只是被关了。
 func TestQUICFallbackAfterTCPClosedNotCalledUnreachable(t *testing.T) {
-	setQuicRaceDelay(t, 10*time.Second)
+	setQuicGrace(t, 10*time.Second)
 	setDialTimeout(t, 5*time.Second)
 	addr := freePort(t)
 	cert, key := newCertPair(t)

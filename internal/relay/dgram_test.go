@@ -1,0 +1,240 @@
+package relay
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/quictransport"
+)
+
+// dialQUICDgram 与 dialQUIC 相同，但同时返回底层 quictransport.DatagramConn 供数据报收发。
+func dialQUICDgram(t *testing.T, addr string) (*lineConn, quictransport.DatagramConn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	qc, err := quic.DialAddr(ctx, addr, quictransport.TLSConfig(&tls.Config{InsecureSkipVerify: true}), quictransport.ClientConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := qc.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := quictransport.NewClientConn(qc, st)
+	t.Cleanup(func() { c.Close() })
+	dc, ok := any(c).(quictransport.DatagramConn)
+	if !ok || !dc.SupportsDatagram() {
+		t.Fatal("QUIC 连接应支持数据报")
+	}
+	return &lineConn{Conn: c, r: bufio.NewReader(c)}, dc
+}
+
+// dialTCPRelay 走 TCP+TLS 连 relay（不支持数据报），用于验证 TCP 会话不会拿到 Datagram=true。
+func dialTCPRelay(t *testing.T, addr string) *lineConn {
+	t.Helper()
+	c, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return &lineConn{Conn: c, r: bufio.NewReader(c)}
+}
+
+func recvDatagram(t *testing.T, dc quictransport.DatagramConn, wait time.Duration) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	return dc.ReceiveDatagram(ctx)
+}
+
+// QUIC 两端都声明 quic_datagram 时：relay 在 JoinResponse/SessionReady 里通告
+// Datagram=true 并真的把数据报从一端转发到另一端（双向）。
+func TestRelayForwardsQUICDatagramBetweenPeers(t *testing.T) {
+	_, addr := startQUICRelay(t, nil)
+	caps := []string{proto.CapQuicDatagram}
+
+	share, shareDC := dialQUICDgram(t, addr)
+	share.send(t, proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v2.0.0-test", Caps: caps})
+	var reg proto.RegisterResponse
+	share.recv(t, proto.MsgRegisterResponse, &reg)
+	if reg.Code == "" {
+		t.Fatal("注册未拿到协助码")
+	}
+	if !containsCap(reg.Caps, proto.RelayCapDgramFwd) {
+		t.Fatalf("RegisterResponse.Caps 缺 %q: %v", proto.RelayCapDgramFwd, reg.Caps)
+	}
+	if reg.Datagram {
+		t.Fatal("首次注册（还没有 help）不应通告 Datagram=true")
+	}
+
+	help, helpDC := dialQUICDgram(t, addr)
+	help.send(t, proto.MsgJoinRequest, &proto.JoinRequest{Code: reg.Code, Version: "v2.0.0-test", Caps: caps})
+	var join proto.JoinResponse
+	help.recv(t, proto.MsgJoinResponse, &join)
+	if !join.Success {
+		t.Fatalf("加入失败: %+v", join)
+	}
+	if !join.Datagram || !containsCap(join.Caps, proto.RelayCapDgramFwd) {
+		t.Fatalf("JoinResponse 应通告 Datagram=true 与 relay caps: %+v", join)
+	}
+	var ready proto.SessionReady
+	share.recv(t, proto.MsgSessionReady, &ready)
+	if !ready.Datagram || !containsCap(ready.Caps, proto.RelayCapDgramFwd) {
+		t.Fatalf("SessionReady 应通告 Datagram=true 与 relay caps: %+v", ready)
+	}
+
+	// share → help
+	msg := []byte("video-shard-from-share")
+	if err := shareDC.SendDatagram(msg); err != nil {
+		t.Fatalf("share SendDatagram: %v", err)
+	}
+	got, err := recvDatagram(t, helpDC, 3*time.Second)
+	if err != nil {
+		t.Fatalf("help 未收到数据报: %v", err)
+	}
+	if string(got) != string(msg) {
+		t.Fatalf("help 收到 %q，期望 %q", got, msg)
+	}
+	// help → share（反方向同样转发，后续反馈若走数据报也能用）
+	back := []byte("report-from-help")
+	if err := helpDC.SendDatagram(back); err != nil {
+		t.Fatalf("help SendDatagram: %v", err)
+	}
+	got, err = recvDatagram(t, shareDC, 3*time.Second)
+	if err != nil {
+		t.Fatalf("share 未收到反向数据报: %v", err)
+	}
+	if string(got) != string(back) {
+		t.Fatalf("share 收到 %q，期望 %q", got, back)
+	}
+}
+
+// 任一端未声明 quic_datagram：Datagram=false，且 relay 不转发（另一端收不到）。
+func TestRelayDropsDatagramWhenPeerDidNotDeclare(t *testing.T) {
+	_, addr := startQUICRelay(t, nil)
+
+	share, shareDC := dialQUICDgram(t, addr)
+	share.send(t, proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v2.0.0-test", Caps: []string{proto.CapQuicDatagram}})
+	var reg proto.RegisterResponse
+	share.recv(t, proto.MsgRegisterResponse, &reg)
+
+	// help 不声明 caps（模拟旧客户端）。
+	help, helpDC := dialQUICDgram(t, addr)
+	help.send(t, proto.MsgJoinRequest, &proto.JoinRequest{Code: reg.Code, Version: "v1.9.0"})
+	var join proto.JoinResponse
+	help.recv(t, proto.MsgJoinResponse, &join)
+	if join.Datagram {
+		t.Fatal("help 未声明 quic_datagram 时 JoinResponse.Datagram 必须为 false")
+	}
+	var ready proto.SessionReady
+	share.recv(t, proto.MsgSessionReady, &ready)
+	if ready.Datagram {
+		t.Fatal("help 未声明 quic_datagram 时 SessionReady.Datagram 必须为 false")
+	}
+	// share 硬发一条：relay 应丢弃（收不到，不报错不断连）。
+	if err := shareDC.SendDatagram([]byte("should-be-dropped")); err != nil {
+		t.Fatalf("share SendDatagram: %v", err)
+	}
+	if got, err := recvDatagram(t, helpDC, 400*time.Millisecond); err == nil {
+		t.Fatalf("未声明数据报的对端不应收到转发，却收到 %q", got)
+	}
+	// 连接本身仍健康：help 再发一条心跳能收到回包（丢弃不等于断连）。
+	help.send(t, proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: time.Now().Unix()})
+	help.recv(t, proto.MsgHeartbeat, &proto.Heartbeat{})
+}
+
+// 一端走 TCP（无数据报能力）时，即使声明了 quic_datagram，会话也不满足数据报条件。
+func TestRelayDatagramRequiresBothQUIC(t *testing.T) {
+	srv, qaddr := startQUICRelay(t, nil)
+	taddr := srv.Addr().String()
+
+	share, _ := dialQUICDgram(t, qaddr)
+	share.send(t, proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v2.0.0-test", Caps: []string{proto.CapQuicDatagram}})
+	var reg proto.RegisterResponse
+	share.recv(t, proto.MsgRegisterResponse, &reg)
+
+	help := dialTCPRelay(t, taddr)
+	help.send(t, proto.MsgJoinRequest, &proto.JoinRequest{Code: reg.Code, Version: "v2.0.0-test", Caps: []string{proto.CapQuicDatagram}})
+	var join proto.JoinResponse
+	help.recv(t, proto.MsgJoinResponse, &join)
+	if !join.Success {
+		t.Fatalf("加入失败: %+v", join)
+	}
+	if join.Datagram {
+		t.Fatal("TCP 的 help 连接不能用数据报，JoinResponse.Datagram 应为 false")
+	}
+	var ready proto.SessionReady
+	share.recv(t, proto.MsgSessionReady, &ready)
+	if ready.Datagram {
+		t.Fatal("TCP 的 help 连接不能用数据报，SessionReady.Datagram 应为 false")
+	}
+}
+
+// 令牌桶单元测试：超速时丢弃、不报错；令牌随经过时间恢复。
+func TestDgramLimiterShape(t *testing.T) {
+	t0 := time.Unix(100, 0)
+	l := newDgramLimiter(t0)
+	// 突发额度内 1200B 的包能过。
+	ok := 0
+	for i := 0; i < dgramBurstPPS; i++ {
+		if l.allow(100, t0) {
+			ok++
+		}
+	}
+	if ok != dgramBurstPPS {
+		t.Fatalf("突发期应放行 %d 包，实际 %d", dgramBurstPPS, ok)
+	}
+	if l.allow(100, t0) {
+		t.Fatal("突发额度耗尽后同一时刻应丢弃")
+	}
+	// 1 秒后恢复 ratePPS 的额度（用包数判定，字节额度也恢复）。
+	later := t0.Add(time.Second)
+	ok = 0
+	for i := 0; i < dgramRatePPS+10; i++ {
+		if l.allow(100, later) {
+			ok++
+		}
+	}
+	if ok < dgramRatePPS-1 || ok > dgramRatePPS+1 {
+		t.Fatalf("1 秒后应恢复约 %d 包额度，实际 %d", dgramRatePPS, ok)
+	}
+	// 超大字节请求即使包额度够也拒（字节桶）。
+	l2 := newDgramLimiter(t0)
+	if l2.allow(dgramBurstBytes+1, t0) {
+		t.Fatal("超过字节桶容量的包必须拒绝")
+	}
+}
+
+func containsCap(caps []string, want string) bool {
+	for _, c := range caps {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+// 防御：客户端声明的 caps 是任意 JSON，超长数组不能无界扫描；未知串忽略。
+func TestClientDeclaresDgramBounds(t *testing.T) {
+	var many []string
+	for i := 0; i < 100; i++ {
+		many = append(many, "unknown")
+	}
+	if clientDeclaresDgram(many) {
+		t.Fatal("未知能力串不应被 recognise 为 quic_datagram")
+	}
+	// 声明在扫描上限之外（>32 条之后）也不认：防止用超长数组拖 CPU/骗过判据。
+	late := append(append([]string{}, many...), proto.CapQuicDatagram)
+	if clientDeclaresDgram(late) {
+		t.Fatal("超过上限位置的能力声明不应生效")
+	}
+}
+
+var _ = json.Marshal
