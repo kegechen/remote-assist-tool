@@ -125,6 +125,16 @@ func (m *helpDatagramMux) p2pLoop(pc *P2PConn, stop <-chan struct{}) {
 		if err != nil {
 			return // 隧道关闭/被切换：relayLoop 兜底，新隧道到来时 SetP2P 会再起
 		}
-		m.push(b)
+		// 与 SetP2P 串行：detach 关闭 stop 之后，已读出但尚未投递的旧隧道数据报必须丢弃，
+		// 不能在 SetP2P(nil) 返回后还从 mux 里冒出来（receive 与 push 之间存在竞态窗口）。
+		m.mu.Lock()
+		select {
+		case <-stop:
+			m.mu.Unlock()
+			return
+		default:
+			m.push(b)
+			m.mu.Unlock()
+		}
 	}
 }
