@@ -36,8 +36,9 @@ func TestHelpDatagramMuxP2PSourceAndSwitch(t *testing.T) {
 	relay := NewClient(&Config{ServerAddr: "127.0.0.1:1"})
 	mux := newHelpDatagramMux(relay)
 	defer mux.Close()
-	mux.SetP2P(NewP2PConn(tunLocal))
-	mux.SetP2P(NewP2PConn(tunLocal)) // 重复设置同一条应幂等
+	pc := NewP2PConn(tunLocal)
+	mux.SetP2P(pc)
+	mux.SetP2P(pc) // 重复设置同一条应幂等
 
 	if err := tunPeer.SendDatagram([]byte("via-p2p")); err != nil {
 		t.Fatal(err)
