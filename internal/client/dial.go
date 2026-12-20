@@ -26,10 +26,11 @@ const (
 // quicGrace auto 模式下 TCP 先完成时额外等 QUIC 的宽限。
 //
 // auto 现在同时拨 TCP 与 QUIC（见 dialRelayAddr）：QUIC 是工具协议 v3 桌面流数据报通道
-// （RFC 9221）的唯一载体，UDP 可用时优先选它；TCP 先完成就再给 QUIC 这点宽限，完成则改用
-// QUIC，否则用 TCP 并中止 QUIC。UDP 被墙时最多多等这么久（约一个 QUIC 握手），此前是
-// "TCP 正常永不拨 QUIC"。var 仅为测试可调。
-var quicGrace = 150 * time.Millisecond
+// （RFC 9221）的唯一载体，UDP 可用时优先选它。跨公网 QUIC/TLS1.3 握手通常 1~2 RTT，
+// 海外节点实测 150~500ms，原来 150ms 宽限会让 TCP 屡屡抢先、把 QUIC 中止掉，数据报
+// 永远协商不到；放宽到 800ms 覆盖公网握手，UDP 不通时最多多等这么久即回落 TCP。
+// var 仅为测试可调。
+var quicGrace = 800 * time.Millisecond
 
 // loserSettle 是决定采用一路之后、给另一路一个很短的最后收尾窗口（收集它的失败原因/证书
 // 告警，例如另一路出示了列表之外的证书），到点还没结果就取消并后台收尸。

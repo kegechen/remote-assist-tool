@@ -3061,26 +3061,23 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   desk.drawnWin=0; // 帧率窗口计数（与候选档位判定配套）
   function deskTargetProfile(){
     const v=+$('#deskW').value;
+    // 手动选了分辨率就必须严格按所选执行：自动档只能调整「自动」分辨率 +「自动」画质，
+    // 不能把用户明确选择的「原画/高清」悄悄降成 1280x720 或改掉档位预设画质。
+    if(v===1280)return{w:1280,q:55};
+    if(v===1920)return{w:1920,q:78};
+    if(v===2560)return{w:2560,q:85};
+    if(v>=3840)return{w:3840,q:90};
     const qAuto=!+$('#deskQ').value;
     const lv=qAuto?Math.min(level,2):0; // 手动选了画质就不自动调档
-    let w,q;
-    if(v===1280){w=1280;q=55}
-    else if(v===1920){w=1920;q=78}
-    else if(v===2560){w=2560;q=85}
-    else if(v>=3840){w=3840;q=90}
-    else{
-      const dpr=Math.max(1,window.devicePixelRatio||1);
-      const view=$('#desk-view');
-      const cssW=document.fullscreenElement?(window.screen&&window.screen.width||window.innerWidth||1920):Math.max(view&&view.clientWidth||0,1280);
-      const phys=Math.round(cssW*dpr);
-      w=Math.min(3840,Math.max(1280,Math.ceil(phys/16)*16));
-      q=[85,55,35][lv];
-    }
-    // 自动降档同样约束手动选的分辨率：慢链路（帧率持续跑不满）先把像素量降下来，
-    // 否则选了「高清/原画」以后自动降档重连还是同一个请求，白重启流。
+    const dpr=Math.max(1,window.devicePixelRatio||1);
+    const view=$('#desk-view');
+    const cssW=document.fullscreenElement?(window.screen&&window.screen.width||window.innerWidth||1920):Math.max(view&&view.clientWidth||0,1280);
+    const phys=Math.round(cssW*dpr);
+    let w=Math.min(3840,Math.max(1280,Math.ceil(phys/16)*16));
+    let q=[85,55,35][lv];
     if(lv>=1)w=Math.min(w,1920);
     if(lv>=2)w=Math.min(w,1280);
-    if(qAuto)q=[85,55,35][lv];
+    if(!qAuto)q=85; // 手动画质由调用方 qSel 覆盖；这里只占位
     return{w:w,q:q};
   }
   // 「自动」帧率取显示器刷新率（上限 60，与后端 desktopStreamMaxFPS 对齐）：用 rAF 间隔中位数
@@ -3122,7 +3119,10 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
       // 新一次开流改用新档位，帧率窗口重新起算（重启本身不算一次「仍然差/仍然好」）
       // lastFrameAt 置 0：等新流真的画出第一帧才开始计帧率（否则重连的编码协商期会被算成「慢」）。
       statT0=performance.now();desk.drawnWin=0;upStreak=0;downStreak=0;lastFrameAt=0;
-      const prof=deskTargetProfile(),wSel=prof.w,qSel=+$('#deskQ').value||prof.q,fpsSel=+$('#deskFps').value||await deskRefreshHz();
+      const prof=deskTargetProfile(),wSel=prof.w,qSel=+$('#deskQ').value||prof.q;
+      // 自动帧率在无数据报时取保守 30fps（deskRefreshHz 已按 protoDatagram 限制）；
+      // 用户显式选 60 就按 60 请求，不再静默改成 30。
+      const fpsSel=+$('#deskFps').value||await deskRefreshHz();
       const codecs=await deskDetectVideoCodecs(badCodecs,wSel);
       if(ac.signal.aborted||my!==desk.loopId)break;
       restart=false;
@@ -3316,7 +3316,11 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
               // 静止期间窗口原地挂起（重置起点但不计数），等到重新出画面才起算，
               // 避免恢复后拿一个只有几百毫秒的窗口算出虚高帧率。
               const qAuto=!+$('#deskQ').value;
-              if(!qAuto){upStreak=0;downStreak=0;statT0=now;desk.drawnWin=0;lastFrameAt=now}
+              // 只有分辨率与画质都是「自动」时才按帧率自动降/升档；用户手动选了分辨率或
+              // 画质后不再自动改档重开流（否则选原画 60fps 会因 30fps 上限被误判慢而一路
+              // 降到 1280x720，还会周期性重连黑屏闪烁）。
+              const autoLevel=qAuto&&!+$('#deskW').value;
+              if(!autoLevel){upStreak=0;downStreak=0;statT0=now;desk.drawnWin=0;lastFrameAt=now}
               else{
                 // 文件上传期间带宽被临时占用，暂停自动降档窗口，避免反复中止重开桌面流导致卡顿。
                 const active=now-lastFrameAt<1500&&!(desk.uploading>0);
@@ -3324,7 +3328,8 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 else{
                   const winSec=(now-statT0)/1000;
                   if(winSec>=3){
-                    const target=Math.min(30,+$('#deskFps').value||30),fpsNow=desk.drawnWin/winSec,prev=level;
+                    const cap=protoDatagram?60:30;
+                    const target=Math.min(60,+$('#deskFps').value||cap),fpsNow=desk.drawnWin/winSec,prev=level;
                     const st=deskLevelNext(level,fpsNow,target,downStreak,upStreak);
                     level=st.level;downStreak=st.downStreak;upStreak=st.upStreak;
                     statT0=now;desk.drawnWin=0;

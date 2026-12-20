@@ -1528,6 +1528,8 @@ func (s *ShareMode) handleToolOverP2P(tunnel *p2p.UDPTunnel, epoch uint64) {
 	}()
 
 	swapped := false
+	udpRelayNoteLogged := false
+	directP2P := tunnel.Path() == proto.P2PPathDirect
 	// 多 lane：P2P 工具隧道已经就绪，且会话协商过 StreamLanes，就把 relay 连接作为
 	// 第二通道挂上。主出口此刻仍可能是 relay（还没收到走 P2P 的真实请求），但两条
 	// 路都已可用，桌面帧可以开始交替分发——接收到哪条都不影响（lane 独立排序）。
@@ -1586,7 +1588,11 @@ func (s *ShareMode) handleToolOverP2P(tunnel *p2p.UDPTunnel, epoch uint64) {
 			if ack.Accept {
 				logNegotiatedVersion(sess)
 				s.ensureDaemon(sess) // 已在锁内把 daemonSess 设为 sess
-				if s.swapDaemonTo(pc, epoch) {
+				// 只有直连 P2P 才把响应/桌面流主出口切到隧道：UDP 中继模式（经 relay:3478）
+				// 的可靠隧道受发送窗口/重传限制，大流量视频吞吐明显低于 relay 主连接；让
+				// 请求仍走低延迟的 P2P UDP 中继、响应/桌面流走 relay 连接（help 两条读循环
+				// 都在收），避免视频全挤在慢隧道上掉到个位数帧率。
+				if directP2P && s.swapDaemonTo(pc, epoch) {
 					swapped = true
 				}
 			}
@@ -1596,10 +1602,13 @@ func (s *ShareMode) handleToolOverP2P(tunnel *p2p.UDPTunnel, epoch uint64) {
 			// 到这一步再把 daemon 的响应出口切到隧道，保证响应与请求同路。
 			// 沿用 relay 握手已协商的会话密钥，key 不变 → SwapConn 不会轮换 key，
 			// 也就不会取消正在跑的工具调用。
-			if !swapped && s.swapDaemonTo(pc, epoch) {
+			if directP2P && !swapped && s.swapDaemonTo(pc, epoch) {
 				swapped = true
 				log.Printf("P2P confirmed by inbound tool request, response path switched to P2P")
 				s.println("已切换到 " + tunnel.Describe())
+			} else if !directP2P && !udpRelayNoteLogged {
+				udpRelayNoteLogged = true
+				log.Printf("P2P UDP 中继（%s）只承载工具请求，响应与桌面流仍走 relay 连接以保证视频吞吐", tunnel.Describe())
 			}
 			if d := s.currentDaemon(); d != nil {
 				d.Inject(msg)

@@ -612,12 +612,7 @@ func (d *Daemon) sendResp(sess proto.Session, resp proto.ToolResp) error {
 type chunkSink struct {
 	daemon   *Daemon
 	id       uint64
-	seq      uint32
-	laneSeq  [2]uint32 // 各 lane 独立的帧序号；Seq 在 lane 内必须连续，跨 lane 不计
-	laneNext uint8     // 下一帧走哪条 lane（0/1 交替），仅多 lane 会话使用
-	// sawLane1 记录本次调用是否真的往 lane 1 发过帧。只有这时 Fin 才需要声明各 lane
-	// 的终值——从没走过第二通道的流，老语义（单 Fin）已经够用，也不该平白改变 AAD。
-	sawLane1 bool
+	seq      uint32 // 单路可靠流全局帧序号；Fin 也占用下一个号
 	active   bool
 	finished bool
 	mu       sync.Mutex
@@ -773,15 +768,6 @@ func requestDisablesDatagram(raw json.RawMessage) bool {
 	return !*a.Datagram
 }
 
-// useLanes 报告本次流是否启用多 lane：会话协商过，且 daemon 确实挂着第二条通道。
-// 两条都要满足——只协商到却还没建好 P2P，帧必须继续走单路，不能凭空标 lane 1。
-func (s *chunkSink) useLanes(sess proto.Session) bool {
-	if !sess.StreamLanes {
-		return false
-	}
-	return s.daemon.hasLane1()
-}
-
 // isDesktopHeartbeat 判断是否是 36B 无载荷保活心跳（RATF 头 + Unchanged 标志位 1<<2，
 // 与 tools.DesktopFlagUnchanged 一致）。心跳与画面解码顺序无关，固定走可靠流。
 func isDesktopHeartbeat(data []byte) bool {
@@ -817,37 +803,15 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 			}
 		}
 	}
-	// 只有桌面推流这种高吞吐流吃多 lane；exec/tail_log 这类输出小而突发，分流反而
-	// 增加乱序重排成本，也让排障更难看清帧到底走的哪条路。
-	var lane uint8
-	multi := s.useLanes(sess) && stream == "desktop"
-	// RATC 光标帧固定走 lane 0，不参与双 lane 轮流分流：开启 CapDeskCursorCache 后，
-	// 完整形状帧（HAS_SHAPE）与后续紧凑帧（KEEP_SHAPE）存在先后依赖，若跨两条速度不同
-	// 的通道乱序到达，先到的 KEEP_SHAPE 会推进前端 curSeq 并把后到的 HAS_SHAPE 当旧帧丢弃，
-	// 导致新光标形状永久丢失。RATC 体积很小，固定单 lane 天然有序且零额外延迟。
-	if multi && !isCursor {
-		lane = s.laneNext
-		s.laneNext ^= 1
-		if lane == 1 {
-			s.sawLane1 = true
-		}
-	}
-	var seq uint32
-	if multi {
-		seq = s.laneSeq[lane]
-		s.laneSeq[lane]++
-		// lane 0 的序号与 s.seq 共用（见 Finish）：两边取大，避免 fin 与后续帧撞号。
-		if lane == 0 && s.laneSeq[0] > s.seq {
-			s.seq = s.laneSeq[0]
-		}
-	} else {
-		seq = s.seq
-		s.seq++
-		s.laneSeq[0] = s.seq
-	}
+	// 可靠流统一走 lane 0 单路有序：不再按帧跨 P2P/relay 双 lane 分流。两条路径带宽/
+	// 延迟差异大，相邻 P 帧经不同路径到达时 GUI 重排超时只能跳帧，浏览器参考链一断就是
+	// 整屏马赛克；单路可靠流本身按序无损，光标/心跳/小突发流也都固定 lane 0。多 lane
+	// 接收端仍保留以兼容旧版 share 发来的 lane 1 流。
+	seq := s.seq
+	s.seq++
 	// 先把帧整体建好，AAD 直接取自它的字段——以后给 StreamChunk 添了新的明文字段
 	// （或真的用起 Fin），漏进 AAD 的话是编译期看得见的改动。
-	c := proto.StreamChunk{ID: s.id, Seq: seq, Lane: lane, Stream: stream, Data: data}
+	c := proto.StreamChunk{ID: s.id, Seq: seq, Lane: 0, Stream: stream, Data: data}
 	// 会话取当前值而非请求开始时的快照：接收侧（mcp.Bridge.HandleInbound）同样按
 	// 当前 key 解流帧，两边必须对称。换 key 会取消在途请求，所以这个窗口本就极短，
 	// 真撞上时接收侧记一个空洞并把整次调用判为 stream_incomplete。
@@ -861,7 +825,7 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 		}
 		c.Data = ct
 	}
-	return s.daemon.sendLane(lane, proto.MsgToolStream, &c)
+	return s.daemon.sendLane(0, proto.MsgToolStream, &c)
 }
 
 // sendDesktopDatagram 把一帧桌面视频帧（36B 帧头 + 编码 payload）封成整帧密文、切成
@@ -1012,18 +976,10 @@ func (s *chunkSink) Finish() error {
 	s.finished = true
 	s.stopDatagramPacerLocked()
 	sess := s.daemon.currentSession()
-	// 终止帧固定走 lane 0，并占用 lane 0 序列的下一个号：接收侧按 lane 独立查空洞，
-	// lane 0 必须保持连续。多 lane 会话里 fin 是整次调用级信号，只发一条。
+	// 终止帧固定走 lane 0、沿用单路顺序号的下一个号；未使用 lane 1 时保持旧形态
+	// （不声明 Lanes/LaneEnds），AAD 与老版本逐字节一致。
 	c := proto.StreamChunk{ID: s.id, Seq: s.seq, Fin: true}
 	s.seq++
-	s.laneSeq[0] = s.seq
-	if sess.StreamLanes && s.sawLane1 {
-		// 声明每条用过的 lane 的终值（下一号）。接收端逐 lane 比对：一条 lane 的
-		// **后缀**丢多少帧都形不成空洞，只有说出来才能检出。
-		// lane 0 的终值取 fin 自己之后的号（fin 占掉了 s.seq-1），lane 1 取它已发到的号。
-		c.Lanes = []uint8{0, 1}
-		c.LaneEnds = []uint32{s.seq, s.laneSeq[1]}
-	}
 	if sess.Active() {
 		ct, err := proto.AEADSeal(&sess.Key, nil, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane, c.Lanes, c.LaneEnds))
 		if err != nil {

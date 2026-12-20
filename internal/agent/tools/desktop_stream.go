@@ -482,20 +482,16 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	if a.Delta != nil {
 		allowDelta = *a.Delta
 	}
-	// 会话是否协商了桌面流数据报（v3 + 双方能力位 + relay 数据报可用）。没有数据报通道
-	//（relay 没开 QUIC / 走了 TCP 回退）时，自动帧率按可靠流保守上限 30：1080p60 的
-	// H.264 走 JSON+base64 单条可靠流会把慢上行打满，背压把实际帧率拖到个位数。
+	// 会话是否协商了桌面流数据报（v3 + 双方能力位 + relay 数据报可用），以及本次请求
+	// 是否显式关闭数据报（datagram:false）。没有数据报时前端「自动帧率」按 30fps 保守
+	// 上限；用户显式选 60 仍照 60 推（按源分辨率压码率 + ABR 控带宽，不静默改成 30）。
 	sessionDatagram := false
 	if sess, ok := proto.SessionContext(ctx); ok {
 		sessionDatagram = sess.DeskDatagram
 	}
-	// 请求显式 datagram:false 时即使会话协商过数据报也按可靠流跑，同样套 30fps 上限。
 	effectiveDatagram := sessionDatagram
 	if a.Datagram != nil && !*a.Datagram {
 		effectiveDatagram = false
-	}
-	if !effectiveDatagram && a.MaxFPS > 30 {
-		a.MaxFPS = 30
 	}
 
 	streamCtx, cancelStream := context.WithCancel(ctx)
@@ -632,6 +628,8 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		// forceReconfig 数据报发送队列丢过帧：下一帧强制重建编码器立刻出关键帧，
 		// 让接收端（缺帧后等待关键帧）尽快恢复干净画面。
 		forceReconfig bool
+		// ladderFitted 首帧抓到源分辨率后按有效宽度重定码率档位上限（只做一次）。
+		ladderFitted bool
 	)
 	// 独立光标帧：只在对端（help）通告了 CapDeskCursor、且本平台有 Cursor 采样时才发。
 	// 旧前端遇到不认识的 RATC 会直接终止整条流，所以"没通告就完全不发"是硬约束。
@@ -891,12 +889,21 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			hdr  DesktopFrameHeader
 			data []byte
 		)
-		// 有效缩放宽度：取用户请求的 a.MaxWidth 与 ABR 当前档位宽度中更小的那个。
+		// 缩放宽度固定按用户请求的 a.MaxWidth；ABR 只调码率/帧率，绝不在同一路流里改
+		// 编码尺寸（浏览器 VideoDecoder 对中途 coded size 变化并不可靠，且会让「原画」
+		// 被悄悄降成 720p/480p）。分辨率变化只由前端自动档重开新流完成。
 		mw := a.MaxWidth
-		if tw := ladder.current().MaxWidth; tw < mw {
-			mw = tw
-		}
 		sw, sh := img.Bounds().Dx(), img.Bounds().Dy()
+		if !ladderFitted && sw > 0 {
+			ladderFitted = true
+			effW := sw
+			if a.MaxWidth < effW {
+				effW = a.MaxWidth
+			}
+			ladder.fitToWidth(effW)
+			log.Printf("desktop_stream: 有效画面宽度 %d（源 %d，请求 %d），档位起始 → %s @%dkbps",
+				effW, sw, a.MaxWidth, ladder.current().Name, ladder.current().BitrateBps/1000)
+		}
 		dw, dh := sw, sh
 		if sw > mw {
 			dw = mw

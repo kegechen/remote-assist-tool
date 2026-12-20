@@ -39,10 +39,10 @@ func drainChunks(t *testing.T, c *fakeConn) []proto.StreamChunk {
 	}
 }
 
-// TestChunkSinkSplitsDesktopAcrossLanes 桌面帧要在两条通道间交替，且每条 lane 的 Seq
-// 各自从 0 连续递增——接收侧是按 lane 独立查空洞的，一条 lane 上混进另一条路的序号
-// 会被误判成丢帧。终止帧固定走 lane 0，并接着 lane 0 的序列，保证它自己的丢失也可检出。
-func TestChunkSinkSplitsDesktopAcrossLanes(t *testing.T) {
+// TestChunkSinkDesktopStaysSingleLane 可靠流桌面视频不再跨 P2P/relay 双 lane 分流：
+// 相邻 P 帧若经两条带宽/延迟不同的路径到达，GUI 重排超时跳帧会让浏览器参考链断裂花屏。
+// 全部帧（含终止帧）必须走 lane 0 连续序号，lane 1 不出现，不留不必要终值声明。
+func TestChunkSinkDesktopStaysSingleLane(t *testing.T) {
 	d, relay, p2p := newLaneTestDaemon(t, proto.Session{StreamLanes: true})
 	d.SetLane1(p2p)
 	s := &chunkSink{daemon: d, id: 7}
@@ -58,34 +58,20 @@ func TestChunkSinkSplitsDesktopAcrossLanes(t *testing.T) {
 
 	got0 := drainChunks(t, relay)
 	got1 := drainChunks(t, p2p)
-
-	if len(got0) != 3 { // 帧0、帧2、fin
-		t.Fatalf("lane0 应收到 3 帧，实际 %d: %+v", len(got0), got0)
+	if len(got1) != 0 {
+		t.Fatalf("可靠流桌面帧不应分流到 lane1，实际收到 %d 帧", len(got1))
 	}
-	if len(got1) != 2 { // 帧1、帧3
-		t.Fatalf("lane1 应收到 2 帧，实际 %d: %+v", len(got1), got1)
+	if len(got0) != 5 { // 4 数据帧 + fin
+		t.Fatalf("lane0 应收到 5 帧，实际 %d: %+v", len(got0), got0)
 	}
 	for i, c := range got0 {
 		if c.Lane != 0 || c.Seq != uint32(i) {
 			t.Fatalf("lane0 第 %d 帧 = lane%d seq%d，应为 lane0 seq%d", i, c.Lane, c.Seq, i)
 		}
 	}
-	for i, c := range got1 {
-		if c.Lane != 1 || c.Seq != uint32(i) {
-			t.Fatalf("lane1 第 %d 帧 = lane%d seq%d，应为 lane1 seq%d", i, c.Lane, c.Seq, i)
-		}
-	}
-	if !got0[2].Fin || got0[2].Seq != 2 {
-		t.Fatalf("终止帧应接在 lane0 的 seq2 上，实际 %+v", got0[2])
-	}
-	// 终止帧必须声明两条 lane 的终值：一条 lane 的后缀丢帧形不成空洞，只有说出来
-	// 接收端才检得出。lane0 = 3（含 fin 自身），lane1 = 2。
-	fin := got0[2]
-	if len(fin.Lanes) != 2 || fin.Lanes[0] != 0 || fin.Lanes[1] != 1 {
-		t.Fatalf("终止帧应声明用过的 lane [0 1]，实际 %v", fin.Lanes)
-	}
-	if len(fin.LaneEnds) != 2 || fin.LaneEnds[0] != 3 || fin.LaneEnds[1] != 2 {
-		t.Fatalf("终止帧终值应为 [3 2]，实际 %v", fin.LaneEnds)
+	fin := got0[4]
+	if !fin.Fin || len(fin.Lanes) != 0 || len(fin.LaneEnds) != 0 {
+		t.Fatalf("未用 lane1 时终止帧应保持旧形态，实际 %+v", fin)
 	}
 }
 
@@ -204,24 +190,20 @@ func TestChunkSinkLane1FallsBackToMain(t *testing.T) {
 		p2p := &failingConn{in: make(chan *proto.Message, 1)}
 		d := NewDaemon(NewRegistry(), relay, proto.Session{StreamLanes: true})
 		d.SetLane1(p2p)
-		s := &chunkSink{daemon: d, id: 22}
 
-		if err := s.Send("desktop", []byte{0}); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Send("desktop", []byte{1}); err != nil { // lane1 写失败，应退回主出口
+		// 可靠桌面流现已固定单路，不再产生 lane1 帧；这里直接驱动 sendLane 验证
+		// 兼容期第二通道写失败的换路重发逻辑仍然安全。
+		c := proto.StreamChunk{ID: 22, Seq: 0, Lane: 1, Stream: "desktop", Data: []byte{1}}
+		if err := d.sendLane(1, proto.MsgToolStream, &c); err != nil {
 			t.Fatalf("第二通道失败但主出口可用时发送不应失败: %v", err)
 		}
 		got := drainChunks(t, relay)
-		// lane0 一帧 + 从第二通道回退过来的那帧。
-		if len(got) != 2 {
-			t.Fatalf("两帧都应经主出口送达，实际 %d 帧: %+v", len(got), got)
+		if len(got) != 1 {
+			t.Fatalf("回退帧应经主出口送达，实际 %d 帧: %+v", len(got), got)
 		}
-		if got[1].Lane != 1 || got[1].Seq != 0 {
-			t.Fatalf("回退帧必须保持 lane1 seq0，实际 lane%d seq%d", got[1].Lane, got[1].Seq)
+		if got[0].Lane != 1 || got[0].Seq != 0 {
+			t.Fatalf("回退帧必须保持 lane1 seq0，实际 lane%d seq%d", got[0].Lane, got[0].Seq)
 		}
-		// 必须先真的试过第二通道：若实现退化成「lane1 帧直接走主出口」，上面的断言
-		// 依然成立，测不出「第二通道本来可用」这条前提被破坏。
 		if p2p.calls != 1 {
 			t.Fatalf("第二通道应先被尝试一次，实际 %d 次", p2p.calls)
 		}
@@ -280,13 +262,12 @@ func TestSendLaneBothFailuresReturned(t *testing.T) {
 	alt := &failingConn{in: make(chan *proto.Message, 1)}
 	d := NewDaemon(NewRegistry(), main, proto.Session{StreamLanes: true})
 	d.SetLane1(alt)
-	s := &chunkSink{daemon: d, id: 31}
+	c := proto.StreamChunk{ID: 31, Seq: 0, Lane: 1, Stream: "desktop", Data: []byte{1}}
 
-	// 第 0 帧走 lane0（写失败，不换路）；第 1 帧走 lane1（写失败后回退主出口也失败）。
-	if err := s.Send("desktop", []byte{0}); err == nil {
+	if err := d.sendLane(0, proto.MsgToolStream, &c); err == nil {
 		t.Fatal("lane0 写失败必须返回错误")
 	}
-	err := s.Send("desktop", []byte{1})
+	err := d.sendLane(1, proto.MsgToolStream, &c)
 	if err == nil {
 		t.Fatal("两条出口都写失败时必须返回错误")
 	}

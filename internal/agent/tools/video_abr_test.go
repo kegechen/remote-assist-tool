@@ -88,6 +88,8 @@ type abrFakeEnc struct {
 	reconfigs atomic.Int32
 	lastBps   atomic.Int64
 	lastFPS   atomic.Int64
+	lastW     atomic.Int64
+	lastH     atomic.Int64
 	encodes   atomic.Int32
 }
 
@@ -96,10 +98,12 @@ func (f *abrFakeEnc) Encode(*image.RGBA, bool) ([]byte, bool, error) {
 	f.encodes.Add(1)
 	return []byte{0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x65, 0x88}, true, nil
 }
-func (f *abrFakeEnc) Reconfigure(_, _, bitrateBps, fps int) error {
+func (f *abrFakeEnc) Reconfigure(w, h, bitrateBps, fps int) error {
 	f.reconfigs.Add(1)
 	f.lastBps.Store(int64(bitrateBps))
 	f.lastFPS.Store(int64(fps))
+	f.lastW.Store(int64(w))
+	f.lastH.Store(int64(h))
 	return nil
 }
 func (f *abrFakeEnc) Close() {}
@@ -160,9 +164,13 @@ func TestDesktopStreamABRStepsDownOnSlowSink(t *testing.T) {
 		<-done
 		t.Fatalf("发送侧持续阻塞 4s 仍未降档（Reconfigure 未调用）")
 	}
-	// 降档后码率必须是阶梯里更低的一档（1280 顶档 4M → 1.5M）。
+	// 降档后码率必须是阶梯里更低的一档（1280 顶档 4M → 1.5M），且编码尺寸不变：
+	// 浏览器 VideoDecoder 不保证支持同一路流中途改 coded size，分辨率只由前端换档重开流。
 	if got := enc.lastBps.Load(); got != int64(defaultVideoTiers[4].BitrateBps) {
 		t.Fatalf("降档后码率=%d 期望 %d", got, defaultVideoTiers[4].BitrateBps)
+	}
+	if enc.lastW.Load() != 1280 || enc.lastH.Load() != 720 {
+		t.Fatalf("ABR 降档不应改编码尺寸，实际 %dx%d", enc.lastW.Load(), enc.lastH.Load())
 	}
 	// 流没有断：降档后仍继续编码与发送。
 	before := sink.frames.Load()
@@ -210,7 +218,7 @@ func TestDesktopStreamABRDropsFPSAtBottomTier(t *testing.T) {
 		},
 	}
 	sink := &slowSink{delay: 140 * time.Millisecond}
-	// 需要会话协商了数据报，初始 60fps 才不会被可靠流上限压到 30（否则不会走降帧率分支）。
+	// 初始 60fps，阶梯到底后 ABR 才能走降帧率分支到 30。
 	baseCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ctx := proto.WithSession(baseCtx, proto.Session{Version: proto.ToolProtocolVersionV3, DeskDatagram: true})
@@ -267,9 +275,9 @@ func TestVideoABRObserveLoss(t *testing.T) {
 	}
 }
 
-// 没有数据报（session.DeskDatagram=false，即 relay 没开 QUIC / TCP 回退）时，自动帧率
-// 上限压到 30：这是可靠流（JSON+base64 单流）下的合理参数。
-func TestDesktopStreamClampsFPSWithoutDatagram(t *testing.T) {
+// 没有数据报（session.DeskDatagram=false）时用户显式请求的 60fps 仍按 60 启动：
+// 自动帧率由前端在无数据报时取 30（deskRefreshHz），后端不再静默把显式 60 改成 30。
+func TestDesktopStreamHonorsExplicitFPSWithoutDatagram(t *testing.T) {
 	var seq atomic.Int32
 	ops := &DesktopOps{
 		Displays: func() (int, error) { return 1, nil },
@@ -306,8 +314,8 @@ func TestDesktopStreamClampsFPSWithoutDatagram(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	cancel()
-	if got := createdFPS.Load(); got == 0 || got > 30 {
-		t.Fatalf("无数据报时编码器初始帧率=%d，应被压到 ≤30", got)
+	if got := createdFPS.Load(); got != 60 {
+		t.Fatalf("无数据报显式 max_fps=60 时编码器初始帧率=%d，应保持 60", got)
 	}
 }
 
@@ -374,8 +382,9 @@ func TestDesktopStreamDatagramFallbackCapsFPS(t *testing.T) {
 	}
 }
 
-// 显式 datagram:false（即使会话协商过数据报）也应走可靠流保守上限 30fps。
-func TestDesktopStreamClampsFPSWhenDatagramDisabledByRequest(t *testing.T) {
+// 显式 datagram:false（即使会话协商过数据报）时，用户显式选 60 仍按 60 启动，
+// 自动档才由前端在可靠流下取 30。
+func TestDesktopStreamHonorsFPSWhenDatagramDisabledByRequest(t *testing.T) {
 	var seq atomic.Int32
 	ops := &DesktopOps{
 		Displays: func() (int, error) { return 1, nil },
@@ -414,8 +423,8 @@ func TestDesktopStreamClampsFPSWhenDatagramDisabledByRequest(t *testing.T) {
 	}
 	cancel()
 	<-done
-	if got := createdFPS.Load(); got == 0 || got > 30 {
-		t.Fatalf("datagram:false 时初始帧率=%d，应 ≤30", got)
+	if got := createdFPS.Load(); got != 60 {
+		t.Fatalf("datagram:false 显式 max_fps=60 时初始帧率=%d，应保持 60", got)
 	}
 }
 
@@ -533,4 +542,86 @@ type reconfigFailEnc struct{ *abrFakeEnc }
 func (f *reconfigFailEnc) Reconfigure(_, _, _, _ int) error {
 	f.reconfigs.Add(1)
 	return errors.New("reconfig boom")
+}
+
+// fitToWidth 按实际有效画面宽度限制起始码率档位，且只降不升：
+// 1080p 源选 3840 请求时起始档为 1080p/8M，而不是 4K/24M；1280 请求不被 1920 源抬高。
+func TestVideoLadderFitToSourceWidth(t *testing.T) {
+	l := newVideoLadder(3840)
+	if l.current().Name != "4K" {
+		t.Fatalf("请求 3840 初始应 4K，实际 %s", l.current().Name)
+	}
+	l.fitToWidth(1920)
+	if l.current().Name != "1080p" || l.current().BitrateBps != 8_000_000 {
+		t.Fatalf("1920 有效宽度应降到 1080p/8M，实际 %s/%d", l.current().Name, l.current().BitrateBps)
+	}
+	if l.stepUp() {
+		t.Fatal("按源宽度收窄后不应再升回 4K 档")
+	}
+	l2 := newVideoLadder(1280)
+	l2.fitToWidth(1920)
+	if l2.current().Name != "720p" || l2.current().BitrateBps != 4_000_000 {
+		t.Fatalf("请求 1280 不应被源 1920 抬高，实际 %s/%d", l2.current().Name, l2.current().BitrateBps)
+	}
+	l3 := newVideoLadder(3840)
+	l3.fitToWidth(0) // 无效值不动
+	if l3.current().Name != "4K" {
+		t.Fatalf("fitToWidth(0) 不应改档位，实际 %s", l3.current().Name)
+	}
+}
+
+// 1080p 屏幕请求「原画」(max_width=3840) 时，后端按源分辨率选 1080p 档码率，
+// 不会按 4K 24Mbps 起（H.264 8M）；编码尺寸仍是源 1920x1080。
+func TestDesktopStreamCapsStartBitrateBySourceWidth(t *testing.T) {
+	var seq atomic.Int32
+	ops := &DesktopOps{
+		Displays: func() (int, error) { return 1, nil },
+		Bounds:   func(int) (image.Rectangle, error) { return image.Rect(0, 0, 1920, 1080), nil },
+		Capture: func(int) (*image.RGBA, image.Rectangle, error) {
+			img := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+			v := uint8(seq.Add(1))
+			for i := 0; i < len(img.Pix); i += 4 {
+				img.Pix[i], img.Pix[i+3] = v, 255
+			}
+			return img, image.Rect(0, 0, 1920, 1080), nil
+		},
+	}
+	type created struct{ w, h, bps, fps int }
+	ch := make(chan created, 1)
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     ops,
+		encoderFactory: func(w, h, bps, fps int) (VideoEncoder, error) {
+			select {
+			case ch <- created{w, h, bps, fps}:
+			default:
+			}
+			return &abrFakeEnc{}, nil
+		},
+	}
+	sink := newMemStreamSink()
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := proto.WithSession(baseCtx, proto.Session{Version: proto.ToolProtocolVersionV3, DeskDatagram: true})
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Run(ctx, json.RawMessage(`{"max_fps":30,"max_width":3840,"codecs":["h264"]}`), sink)
+		done <- err
+	}()
+	var got created
+	select {
+	case got = <-ch:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("编码器未创建")
+	}
+	cancel()
+	<-done
+	if got.w != 1920 || got.h != 1080 {
+		t.Fatalf("编码尺寸应保持源 1920x1080，实际 %dx%d", got.w, got.h)
+	}
+	if got.bps != 8_000_000 {
+		t.Fatalf("1080p 源选原画起始码率应 1080p 档 8M，实际 %d", got.bps)
+	}
 }

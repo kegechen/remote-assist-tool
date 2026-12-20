@@ -384,6 +384,27 @@ func (l *videoResolutionLadder) current() videoTier {
 	return l.tiers[l.curIdx]
 }
 
+// fitToWidth 按实际有效画面宽度（源分辨率与请求 MaxWidth 的较小者）压低起始档位，
+// 只影响 BitrateBps 选择，不改缩放尺寸（缩放仍按用户请求 MaxWidth）。例如 1080p 屏幕
+// 选「原画」时请求 MaxWidth=3840，仍按 1080p 档 8Mbps（H.265 5.2Mbps）起，而不是拿
+// 4K 档 24Mbps 把可靠流上行塞满。只降不升：请求本身更窄时保持请求对应的更窄档。
+func (l *videoResolutionLadder) fitToWidth(effWidth int) {
+	if effWidth <= 0 {
+		return
+	}
+	idx := len(l.tiers) - 1
+	for i, t := range l.tiers {
+		if t.MaxWidth <= effWidth {
+			idx = i
+			break
+		}
+	}
+	if idx > l.topIdx {
+		l.topIdx = idx
+		l.curIdx = idx
+	}
+}
+
 func (l *videoResolutionLadder) stepDown() bool {
 	if l.curIdx+1 < len(l.tiers) {
 		l.curIdx++
