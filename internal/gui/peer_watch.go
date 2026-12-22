@@ -70,6 +70,11 @@ func (s *Server) watchPeer(ctx context.Context, client *MCPClient) {
 			return
 		case <-t.C:
 		}
+		// 远端升级期间可能切换过渡 share 或重启服务，暂停探活并清零连续失败计数，防止误杀升级通道。
+		if s.upgrading.Load() {
+			w.observe(nil)
+			continue
+		}
 		// 只探测当前仍在用的 client：已被替换（用户重连/改连）的旧 client 不再处理
 		s.mu.Lock()
 		current := s.client == client && s.connected

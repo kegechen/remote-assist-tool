@@ -431,8 +431,52 @@ func prepareRemoteUpgradeDir(ctx context.Context, client *MCPClient, remoteOS, d
 		_, err := execRemote(ctx, client, []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", windowsPowerShellArgScript(dir, "[IO.Directory]::CreateDirectory($value) | Out-Null")})
 		return err
 	}
-	_, err := execRemote(ctx, client, []string{"mkdir", "-p", dir})
+	// 使用 0700 创建并收紧权限，防止公共 /tmp 下的暂存目录（含活协助码与日志）被同机其他用户遍历。
+	if _, err := execRemote(ctx, client, []string{"mkdir", "-p", "-m", "0700", dir}); err != nil {
+		return err
+	}
+	_, err := execRemote(ctx, client, []string{"chmod", "0700", dir})
 	return err
+}
+
+// verifyRemoteBinarySHA256 在赋予执行权限前于远端复核落盘文件的 SHA256，防止本地缓存 TOCTOU 或远端落盘损坏。
+func verifyRemoteBinarySHA256(ctx context.Context, client *MCPClient, remoteOS, remotePath, wantSHA string) error {
+	want := strings.ToLower(strings.TrimSpace(wantSHA))
+	if want == "" {
+		return nil
+	}
+	var candidates [][]string
+	if remoteOS == "windows" {
+		script := windowsPowerShellArgScript(remotePath, "$sha=[Security.Cryptography.SHA256]::Create();$fs=[IO.File]::OpenRead($value);try{([BitConverter]::ToString($sha.ComputeHash($fs))-replace'-','').ToLowerInvariant()}finally{$fs.Dispose();$sha.Dispose()}")
+		candidates = [][]string{{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script}}
+	} else {
+		// 优先 sha256sum，兼容无 coreutils 的精简 Linux/macOS 环境回退 shasum / openssl。
+		candidates = [][]string{
+			{"sha256sum", "--", remotePath},
+			{"shasum", "-a", "256", "--", remotePath},
+			{"openssl", "dgst", "-sha256", "-r", "--", remotePath},
+		}
+	}
+	var lastErr error
+	for _, argv := range candidates {
+		res, err := execRemote(ctx, client, argv)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		fields := strings.Fields(strings.TrimSpace(res.Stdout))
+		if len(fields) == 0 {
+			lastErr = errors.New("远端 SHA256 输出为空")
+			continue
+		}
+		// GNU sha256sum 在文件名含特殊字符/反斜杠时会在哈希前输出前导 `\`，先去除。
+		got := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(fields[0]), "\\"))
+		if got != want {
+			return fmt.Errorf("远端二进制 SHA256 不一致（期望 %s，实际 %s）", want, got)
+		}
+		return nil
+	}
+	return fmt.Errorf("远端计算 SHA256 失败: %w", lastErr)
 }
 
 // removeRemoteUpgradeDir 递归删除远端升级暂存目录。仅在升级未 commit 时调用。
@@ -970,6 +1014,12 @@ func (s *Server) executeProbedUpgrade(ctx context.Context, w http.ResponseWriter
 	}
 	s.AppendLog("upgrade", fmt.Sprintf("上传完成 %s（%d 字节）", filename, transfer.Bytes))
 	s.upgradeMeter("stage", 100, localSize, localSize, "上传完成，正在校验远端二进制")
+	if verifiedSHA != "" {
+		if err := verifyRemoteBinarySHA256(ctx, client, probe.OS, remoteBinary, verifiedSHA); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "远端升级包完整性校验失败，old 通道仍保留: " + err.Error()})
+			return
+		}
+	}
 	if probe.OS == "linux" {
 		if _, err := execRemote(ctx, client, []string{"chmod", "0755", remoteBinary}); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "设置升级包执行权限失败: " + err.Error()})

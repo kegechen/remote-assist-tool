@@ -199,6 +199,9 @@ func (s *Server) Routes() http.Handler {
 // 首页 HTML 本身不含任何机密，被人拿到也无所谓。
 func (s *Server) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if !loopbackHost(r.Host) {
 			http.Error(w, "forbidden: 只接受本机访问（防 DNS rebinding）。远程访问请用 ssh -L 端口转发。", http.StatusForbidden)
 			return
@@ -215,11 +218,20 @@ func (s *Server) guard(next http.Handler) http.Handler {
 	})
 }
 
-// tokenOK 校验令牌。优先自定义头；EventSource 与下载用的 <a> 标签设不了自定义头，
-// 只能退而求其次认 query 参数（令牌本身就是凭据，跨站方拿不到，故同样安全）。
+// allowsQueryToken 仅对浏览器无法附带自定义请求头的只读端点（EventSource 与 <a>/<img>）放行
+// ?token= 查询参数；所有写/执行 API 一律强制要求 X-Auth-Token 自定义头。
+func allowsQueryToken(path string) bool {
+	switch path {
+	case "/api/events", "/api/download", "/api/preview":
+		return true
+	}
+	return false
+}
+
+// tokenOK 校验令牌。优先自定义头；仅对允许 query 的只读端点退而求其次认 query 参数。
 func (s *Server) tokenOK(r *http.Request) bool {
 	got := r.Header.Get("X-Auth-Token")
-	if got == "" {
+	if got == "" && allowsQueryToken(r.URL.Path) {
 		got = r.URL.Query().Get("token")
 	}
 	// 定长比较，避免按字节提前返回泄漏令牌前缀
@@ -842,6 +854,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
 	if s.rejectWhileUpgrading(w) {
 		return
 	}

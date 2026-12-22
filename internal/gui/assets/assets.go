@@ -546,7 +546,22 @@ const $=s=>document.querySelector(s),status=$('#status');
 // 用自定义头是刻意的：自定义头必然触发 CORS 预检，跨站页面连预检都过不去，
 // 从根上挡掉「任意网页偷偷调本地 GUI 去操控远端机器」。EventSource 和下载用的 <a>
 // 设不了头，只能退回 query 参数（令牌本身即凭据，跨站方拿不到，同样安全）。
-const TOKEN=new URLSearchParams(location.search).get('token')||'';
+const _urlToken=new URLSearchParams(location.search).get('token')||'';
+let _storedToken='';
+try{if(typeof sessionStorage!=='undefined'&&sessionStorage)_storedToken=sessionStorage.getItem('rat_auth_token')||''}catch{}
+const TOKEN=_urlToken||_storedToken;
+// 读取令牌后存入 sessionStorage（保障按 F5 刷新后仍可鉴权）并暂存给随后加载的 pty_term.js
+// （其读完即删除），再立即从地址栏/历史中擦除 ?token=，避免令牌长期暴露在地址栏与截图中。
+if(TOKEN){
+  try{if(_urlToken&&typeof sessionStorage!=='undefined'&&sessionStorage)sessionStorage.setItem('rat_auth_token',TOKEN)}catch{}
+  try{window.__RAT_AUTH_TOKEN__=TOKEN}catch{}
+  try{
+    if(typeof history!=='undefined'&&history&&history.replaceState){
+      const sp=new URLSearchParams(location.search);
+      if(sp.has('token')){sp.delete('token');const qs=sp.toString();history.replaceState(null,'',(location.pathname||'/')+(qs?'?'+qs:'')+(location.hash||''))}
+    }
+  }catch{}
+}
 function withToken(path){return path+(path.includes('?')?'&':'?')+'token='+encodeURIComponent(TOKEN)}
 let connecting=null,protoLegacy=false,protoDatagram=false;
 let connected=false,cmdHistory=[],histIdx=-1,currentFilePath='',peerVersion='',helpVersion='',peerHost='',webuiVersion='',cliVersion='',defaultServerFromBackend='';

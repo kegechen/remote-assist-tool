@@ -13,7 +13,19 @@
   var mode = '';            // '' 未尝试 | 'pty' | 'exec'（已回退）
   var state = 'idle';       // idle | opening | live | ended
   var sessionId = '', abortCtl = null, gotOutput = false, gen = 0;
-  var token = new URLSearchParams(location.search).get('token') || '';
+  var token = '';
+  try {
+    if (typeof window !== 'undefined' && window.__RAT_AUTH_TOKEN__) {
+      token = window.__RAT_AUTH_TOKEN__;
+      try { delete window.__RAT_AUTH_TOKEN__; } catch (e) { window.__RAT_AUTH_TOKEN__ = ''; }
+    }
+  } catch (e) {}
+  if (!token) {
+    try { if (typeof sessionStorage !== 'undefined' && sessionStorage) token = sessionStorage.getItem('rat_auth_token') || ''; } catch (e) {}
+  }
+  if (!token) {
+    token = new URLSearchParams(location.search).get('token') || '';
+  }
   var sendQ = [], flushing = false, flushTimer = 0, sessionWaiters = [];
   var resizeTimer = 0, lastSize = '';
   var FLUSH_MS = 6;         // 键入合并窗口（5~10ms）

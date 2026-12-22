@@ -80,9 +80,15 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 	controllerAttempted := false // 已发出启动命令（子进程可能已经起来了）
 	controllerPIDValue := 0
 	controllerDone := false // 已主动结束，defer 不再处理
+	connectedToController := false
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		// 若当前通道仍连在过渡 share（controller）上，必须先删暂存目录再杀 controller：
+		// 否则先杀 controller 会自断控制通道，导致 removeRemoteUpgradeDir 必然失败并留下完整二进制与活协助码。
+		if connectedToController && !controllerDone {
+			_ = removeRemoteUpgradeDir(cleanCtx, client, probe.OS, upgradeDir)
+		}
 		if !controllerDone {
 			pid := controllerPIDValue
 			if pid <= 1 && controllerAttempted {
@@ -98,7 +104,9 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 				_ = killRemotePID(cleanCtx, client, probe.OS, pid)
 			}
 		}
-		_ = removeRemoteUpgradeDir(cleanCtx, client, probe.OS, upgradeDir)
+		if !connectedToController || controllerDone {
+			_ = removeRemoteUpgradeDir(cleanCtx, client, probe.OS, upgradeDir)
+		}
 	}()
 
 	var localSize int64
@@ -119,6 +127,12 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 	}
 	s.AppendLog("upgrade", fmt.Sprintf("上传完成 %s（%d 字节）", filename, transfer.Bytes))
 	s.upgradeMeter("stage", 100, localSize, localSize, "上传完成，正在校验远端二进制")
+	if verifiedSHA != "" {
+		if err := verifyRemoteBinarySHA256(ctx, client, probe.OS, candidate, verifiedSHA); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "远端升级包完整性校验失败，服务未改动: " + err.Error()})
+			return
+		}
+	}
 	if probe.OS == "linux" {
 		if _, err := execRemote(ctx, client, []string{"chmod", "0755", candidate}); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "设置升级包执行权限失败: " + err.Error()})
@@ -171,6 +185,7 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 		return
 	}
 	// 通道已迁到过渡 share：此后即使本流程中途失败，自动重连也应以它为准。
+	connectedToController = true
 	s.setLiveTarget(controllerInfo.Code, controllerServer, controllerMeta)
 	// 过渡 share 的版本即候选版本：它已是新版，后续步骤用它自带的 upgrade-finalize
 	// 做清理/回滚也一致（服务装上的就是同一个二进制）。
@@ -187,7 +202,11 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 	s.upgradeProgress("正在安装新版本")
 	if err := replaceServiceExecutable(ctx, client, svc, plan); err != nil {
 		msg := "安装新版本失败，服务未改动: " + err.Error()
-		msg += s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		note, reconnectedOld := s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		if reconnectedOld {
+			connectedToController = false
+		}
+		msg += note
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg})
 		return
 	}
@@ -204,7 +223,11 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 	s.upgradeProgress("正在重启服务 " + svc.Name)
 	if err := restartServiceChild(ctx, client, svc, oldServicePID); err != nil {
 		msg := "重启服务失败: " + err.Error()
-		msg += s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		note, reconnectedOld := s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		if reconnectedOld {
+			connectedToController = false
+		}
+		msg += note
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg})
 		return
 	}
@@ -214,7 +237,11 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 	serviceCode, err := waitServiceCode(ctx, client, svc, codeMTime, serviceCodeTimeout)
 	if err != nil {
 		msg := "服务已重启，但没有读到新协助码: " + err.Error()
-		msg += s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		note, reconnectedOld := s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+		if reconnectedOld {
+			connectedToController = false
+		}
+		msg += note
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg})
 		return
 	}
@@ -237,13 +264,28 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 		return
 	}
 	if svcMeta.PeerVersion != "" && extractVersion(svcMeta.PeerVersion) != candidateVersion {
-		// 通道本身是通的（连上的就是服务 share），只是版本不符。不要把界面标成已断开：
-		// 记下新目标，由用户决定是否继续使用该通道。
-		s.setReconnectTarget(serviceCode.Code, svcServer)
+		// 此时通道已切到服务 share：绝不可经服务 share 自身执行回滚（会停掉自己导致服务停死失联）。
+		// 先尝试切回过渡 share（controller），切回成功后再回滚；若切回失败则保留当前服务通道交由用户处理。
 		msg := fmt.Sprintf("升级后服务 share 版本不符：期望 %s，实际 %s", candidateVersion, svcMeta.PeerVersion)
+		rebackCtx, rebackCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_, rebackErr := reconnectPeer(rebackCtx, client, controllerInfo.Code, controllerServer, oldNoAuth, oldMinProto)
+		rebackCancel()
+		if rebackErr == nil {
+			connectedToController = true
+			note, reconnectedOld := s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
+			if reconnectedOld {
+				connectedToController = false
+			}
+			msg += note
+		} else {
+			connectedToController = false
+			s.setReconnectTarget(serviceCode.Code, svcServer)
+			msg += "；切回过渡通道失败，未执行自动回滚，已保留当前连接"
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": msg, "new_code": serviceCode.Code})
 		return
 	}
+	connectedToController = false
 
 	// 5) 收尾：结束过渡 share，清理旧 exe 备份。Windows 上服务监管进程还映射着旧映像时
 	//    备份删不掉，登记为重启后删除。
@@ -509,11 +551,12 @@ func restoreServiceFile(ctx context.Context, client *MCPClient, svc *serviceIden
 }
 
 // rollbackServiceUpgrade 回滚：换回旧可执行文件、重新拉起服务，并用原协助码重新连上。
-// 控制通道此时在过渡 share，不受服务重启影响。返回给用户看的说明。
-func (s *Server) rollbackServiceUpgrade(client *MCPClient, svc *serviceIdentity, plan serviceUpgradePlan, oldCode, oldServer string, oldNoAuth bool, oldMinProto, defaultServer string) string {
+// 控制通道此时在过渡 share，不受服务重启影响。返回给用户看的说明以及是否已成功连回旧服务 share。
+func (s *Server) rollbackServiceUpgrade(client *MCPClient, svc *serviceIdentity, plan serviceUpgradePlan, oldCode, oldServer string, oldNoAuth bool, oldMinProto, defaultServer string) (string, bool) {
 	rbCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	var errs []string
+	reconnectedOld := false
 	if svc.OS == "windows" {
 		// Windows 必须先停服务：运行中的 exe 能改名，但"换回旧文件"必须先让监管停下，
 		// 否则 SCM 会在文件还没放回时重新拉起。
@@ -562,13 +605,14 @@ func (s *Server) rollbackServiceUpgrade(client *MCPClient, svc *serviceIdentity,
 			errs = append(errs, "用原协助码回连失败: "+err.Error())
 		} else {
 			// 通道已回到旧 share：自动重连目标也要跟着回去，否则下次断线会连过渡 share。
+			reconnectedOld = true
 			s.setLiveTarget(oldCode, oldServer, meta)
 		}
 	}
 	if len(errs) == 0 {
-		return "；已恢复旧版本并重新连上"
+		return "；已恢复旧版本并重新连上", reconnectedOld
 	}
-	return "；回滚也失败: " + strings.Join(errs, "；") + "。请手动检查服务状态与可执行文件"
+	return "；回滚也失败: " + strings.Join(errs, "；") + "。请手动检查服务状态与可执行文件", reconnectedOld
 }
 
 // removeWithRetryRemote 删除远端文件，Windows 用 PowerShell 重试（文件可能被扫描占用）。

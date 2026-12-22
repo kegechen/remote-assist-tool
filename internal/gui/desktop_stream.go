@@ -20,6 +20,9 @@ func (s *Server) handleDesktopStream(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
+	if s.rejectWhileUpgrading(w) {
+		return
+	}
 	c, ok := s.currentClient()
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未连接对端"})

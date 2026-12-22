@@ -186,6 +186,10 @@ func TestHandleUpgradeAutoFlowAndSHA256(t *testing.T) {
 		old := upgradeRemote("linux", "v1.9.0", nil)
 		remote.serveCalls(srv, func(c fakeToolCall) (string, string) {
 			switch c.Name {
+			case "exec":
+				if len(c.Argv) >= 2 && c.Argv[0] == "sha256sum" {
+					return string(mustJSON(map[string]any{"exit_code": 0, "stdout": goodSHA + "  " + c.Argv[len(c.Argv)-1] + "\n"})), ""
+				}
 			case "read_file":
 				path, _ := c.Args["path"].(string)
 				switch {

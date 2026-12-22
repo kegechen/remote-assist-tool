@@ -168,4 +168,43 @@ func TestUpgradeBlocksConcurrentToolCalls(t *testing.T) {
 	if w.Code != http.StatusConflict {
 		t.Fatalf("升级中的工具调用应返回 409，实际 %d: %s", w.Code, w.Body.String())
 	}
+	// handleDesktopStream 在升级期间也必须返回 409 拒绝并发推流。
+	req2 := httptest.NewRequest(http.MethodPost, "/api/desktop/stream", strings.NewReader(`{}`))
+	req2.Host = "127.0.0.1:8731"
+	req2.Header.Set("X-Auth-Token", s.Token())
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("升级中的桌面流接口应返回 409，实际 %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+// TestGuardRestrictsQueryTokenAndEnforcesSecurityHeaders 回归：
+// 1) 高危写接口（/api/call、/api/disconnect、/api/upgrade）拒绝 query ?token=；
+// 2) /api/disconnect 拒绝 GET；
+// 3) 响应必须携带 Referrer-Policy / X-Frame-Options / X-Content-Type-Options。
+func TestGuardRestrictsQueryTokenAndEnforcesSecurityHeaders(t *testing.T) {
+	s, h := testServer(t)
+	for _, path := range []string{"/api/call", "/api/disconnect", "/api/upgrade", "/api/upgrade/auto"} {
+		req := httptest.NewRequest(http.MethodPost, path+"?token="+s.Token(), strings.NewReader(`{}`))
+		req.Host = "127.0.0.1:8731"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("%s 不应接受 query token，期望 403，实际 %d", path, w.Code)
+		}
+		if w.Header().Get("Referrer-Policy") != "no-referrer" ||
+			w.Header().Get("X-Frame-Options") != "DENY" ||
+			w.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s 缺少安全响应头: %v", path, w.Header())
+		}
+	}
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/disconnect", nil)
+	reqGet.Host = "127.0.0.1:8731"
+	reqGet.Header.Set("X-Auth-Token", s.Token())
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, reqGet)
+	if wGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/disconnect 应返回 405，实际 %d", wGet.Code)
+	}
 }
