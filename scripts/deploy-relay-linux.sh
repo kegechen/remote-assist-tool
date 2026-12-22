@@ -649,11 +649,22 @@ if [ "$SKIP_TAILSCALE" -eq 0 ]; then
             # shellcheck disable=SC1091
             . /etc/os-release
             case "${ID:-}" in
-                ubuntu|debian) _ts_os="$ID" ;;
+                ubuntu|debian)
+                    _ts_os="$ID"
+                    if [ -n "${VERSION_CODENAME:-}" ]; then
+                        _ts_codename="$VERSION_CODENAME"
+                    fi
+                    ;;
+                *)
+                    if [ -n "${UBUNTU_CODENAME:-}" ]; then
+                        _ts_os="ubuntu"
+                        _ts_codename="$UBUNTU_CODENAME"
+                    elif [ -n "${DEBIAN_CODENAME:-}" ]; then
+                        _ts_os="debian"
+                        _ts_codename="$DEBIAN_CODENAME"
+                    fi
+                    ;;
             esac
-            if [ -n "${VERSION_CODENAME:-}" ]; then
-                _ts_codename="$VERSION_CODENAME"
-            fi
         fi
         curl -fsSL "https://pkgs.tailscale.com/stable/${_ts_os}/${_ts_codename}.noarmor.gpg" \
             -o /usr/share/keyrings/tailscale-archive-keyring.gpg
