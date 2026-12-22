@@ -91,9 +91,15 @@ func decompressData(data []byte) ([]byte, error) {
 	if data[0] == compressFlag {
 		r := flate.NewReader(bytes.NewReader(data[1:]))
 		defer r.Close()
+		const maxPlainPayload = maxPacketSize - 6
 		var buf bytes.Buffer
-		if _, err := io.Copy(&buf, r); err != nil {
+		// 限制解压上限防 DEFLATE 压缩炸弹 OOM：正常发送方单包明文不超过 maxPacketSize-6。
+		n, err := io.Copy(&buf, io.LimitReader(r, maxPlainPayload+1))
+		if err != nil {
 			return nil, fmt.Errorf("decompress: %w", err)
+		}
+		if n > maxPlainPayload {
+			return nil, fmt.Errorf("decompress: payload exceeds max size (%d)", maxPlainPayload)
 		}
 		return buf.Bytes(), nil
 	}
@@ -240,11 +246,18 @@ func (t *UDPTunnel) Read(b []byte) (int, error) {
 		}
 		n := copy(b, data)
 		if n < len(data) {
-			// Buffer remainder for next Read call
-			if t.partialData == nil {
-				t.partialData = make([]byte, 64*1024)
+			// Buffer remainder for next Read call without truncating oversized payloads.
+			rem := data[n:]
+			if cap(t.partialData) < len(rem) {
+				sz := 64 * 1024
+				if len(rem) > sz {
+					sz = len(rem)
+				}
+				t.partialData = make([]byte, sz)
+			} else {
+				t.partialData = t.partialData[:cap(t.partialData)]
 			}
-			t.partialOff = copy(t.partialData, data[n:])
+			t.partialOff = copy(t.partialData, rem)
 		}
 		return n, nil
 	}
@@ -366,7 +379,7 @@ func (t *UDPTunnel) SendDatagram(p []byte) error {
 	if len(p) == 0 {
 		return errors.New("p2p: empty datagram")
 	}
-	if 1+len(p) > maxPacketSize {
+	if len(t.relayHeader)+1+len(p) > maxPacketSize {
 		return fmt.Errorf("p2p: datagram too large: %d", len(p))
 	}
 	t.closeMutex.Lock()

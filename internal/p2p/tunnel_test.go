@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"bytes"
+	"compress/flate"
 	"crypto/rand"
 	"encoding/binary"
 	"net"
@@ -484,5 +485,50 @@ func TestTunnelSendSpanBlocksBeforeOverflow(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("放行 seq=0 的 ACK 后 Write 未恢复")
+	}
+}
+
+// TestDecompressRejectsBomb 回归：高压缩比 DEFLATE 炸弹必须被上限拦截，防止单包解压 OOM。
+func TestDecompressRejectsBomb(t *testing.T) {
+	var raw bytes.Buffer
+	w, err := flate.NewWriter(&raw, flate.BestCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 写入 256 KiB 全零：压缩后仅数百字节，远超单包明文上限 maxPacketSize-6 (1394B)。
+	if _, err := w.Write(make([]byte, 256*1024)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pkt := append([]byte{compressFlag}, raw.Bytes()...)
+	if len(pkt) >= maxPacketSize {
+		t.Fatalf("预期高压缩包远小于 MTU，实际 %d", len(pkt))
+	}
+	if out, err := decompressData(pkt); err == nil {
+		t.Fatalf("应拒绝超过单包明文上限的压缩炸弹，却解压出 %d 字节", len(out))
+	}
+}
+
+// TestTunnelReadDoesNotTruncateOversizedBuffer 回归：Read 遇到大于 64KiB 的单块数据时不得截断。
+func TestTunnelReadDoesNotTruncateOversizedBuffer(t *testing.T) {
+	t1, t2 := createTunnelPair(t)
+	defer t1.Close()
+	defer t2.Close()
+
+	big := bytes.Repeat([]byte("Z"), 80*1024)
+	t2.recvCh <- big
+	got := make([]byte, 0, len(big))
+	buf := make([]byte, 4096)
+	for len(got) < len(big) {
+		n, err := t2.Read(buf)
+		if err != nil {
+			t.Fatalf("Read failed at %d: %v", len(got), err)
+		}
+		got = append(got, buf[:n]...)
+	}
+	if !bytes.Equal(got, big) {
+		t.Fatalf("Read 截断或损坏数据: got=%d want=%d", len(got), len(big))
 	}
 }
