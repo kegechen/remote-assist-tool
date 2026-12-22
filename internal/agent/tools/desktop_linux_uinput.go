@@ -166,6 +166,16 @@ func (u *linuxUinput) mouse(kind string, x, y int, virtBounds image.Rectangle, b
 	if err := u.ensureOpen(); err != nil {
 		return err
 	}
+	// 先校验 kind 与 wheel delta，避免非法事件或 delta==0 在内核队列残留未提交的 ABS_X/ABS_Y。
+	switch kind {
+	case "move", "down", "up":
+	case "wheel":
+		if uinputWheelSteps(delta) == 0 {
+			return nil
+		}
+	default:
+		return fmt.Errorf("unknown mouse kind %q", kind)
+	}
 	ax := uinputAbsCoord(x, virtBounds.Min.X, virtBounds.Dx())
 	ay := uinputAbsCoord(y, virtBounds.Min.Y, virtBounds.Dy())
 	if err := u.emit(evAbs, absX, ax); err != nil {
@@ -194,18 +204,13 @@ func (u *linuxUinput) mouse(kind string, x, y int, virtBounds image.Rectangle, b
 		}
 		return u.syn()
 	case "wheel":
-		// 约定 delta > 0 向下滚，evdev REL_WHEEL 负值向下；delta == 0 不发送多余事件。
 		v := uinputWheelSteps(delta)
-		if v == 0 {
-			return nil
-		}
 		if err := u.emit(evRel, relWheel, v); err != nil {
 			return err
 		}
 		return u.syn()
-	default:
-		return fmt.Errorf("unknown mouse kind %q", kind)
 	}
+	return nil
 }
 
 func (u *linuxUinput) key(name string, up bool) error {
@@ -255,10 +260,23 @@ func (u *linuxUinput) typeASCIIRune(r rune) error {
 }
 
 func (u *linuxUinput) tapKey(kc uint16, withShift bool) error {
+	shiftDown := false
+	keyDown := false
+	defer func() {
+		if keyDown {
+			_ = u.emit(evKey, kc, 0)
+			_ = u.syn()
+		}
+		if shiftDown {
+			_ = u.emit(evKey, 42 /*KEY_LEFTSHIFT*/, 0)
+			_ = u.syn()
+		}
+	}()
 	if withShift {
 		if err := u.emit(evKey, 42 /*KEY_LEFTSHIFT*/, 1); err != nil {
 			return err
 		}
+		shiftDown = true
 		if err := u.syn(); err != nil {
 			return err
 		}
@@ -266,12 +284,14 @@ func (u *linuxUinput) tapKey(kc uint16, withShift bool) error {
 	if err := u.emit(evKey, kc, 1); err != nil {
 		return err
 	}
+	keyDown = true
 	if err := u.syn(); err != nil {
 		return err
 	}
 	if err := u.emit(evKey, kc, 0); err != nil {
 		return err
 	}
+	keyDown = false
 	if err := u.syn(); err != nil {
 		return err
 	}
@@ -279,6 +299,7 @@ func (u *linuxUinput) tapKey(kc uint16, withShift bool) error {
 		if err := u.emit(evKey, 42, 0); err != nil {
 			return err
 		}
+		shiftDown = false
 		if err := u.syn(); err != nil {
 			return err
 		}
@@ -290,27 +311,43 @@ func (u *linuxUinput) pasteCtrlV() error {
 	if err := u.ensureOpen(); err != nil {
 		return err
 	}
+	ctrlDown := false
+	vDown := false
+	defer func() {
+		if vDown {
+			_ = u.emit(evKey, 47 /*KEY_V*/, 0)
+			_ = u.syn()
+		}
+		if ctrlDown {
+			_ = u.emit(evKey, 29 /*KEY_LEFTCTRL*/, 0)
+			_ = u.syn()
+		}
+	}()
 	if err := u.emit(evKey, 29 /*KEY_LEFTCTRL*/, 1); err != nil {
 		return err
 	}
+	ctrlDown = true
 	if err := u.syn(); err != nil {
 		return err
 	}
 	if err := u.emit(evKey, 47 /*KEY_V*/, 1); err != nil {
 		return err
 	}
+	vDown = true
 	if err := u.syn(); err != nil {
 		return err
 	}
 	if err := u.emit(evKey, 47, 0); err != nil {
 		return err
 	}
+	vDown = false
 	if err := u.syn(); err != nil {
 		return err
 	}
 	if err := u.emit(evKey, 29, 0); err != nil {
 		return err
 	}
+	ctrlDown = false
 	return u.syn()
 }
 

@@ -206,16 +206,25 @@ var evdevKeyTable = map[string]uint16{
 	"Home": 102, "ArrowUp": 103, "PageUp": 104, "ArrowLeft": 105, "ArrowRight": 106,
 	"End": 107, "ArrowDown": 108, "PageDown": 109, "Insert": 110, "Delete": 111,
 	"Meta": 125, "MetaLeft": 125, "MetaRight": 126, "ContextMenu": 127,
+	"Esc": 1, "Spacebar": 57, "Ctrl": 29, "CtrlRight": 97, "Option": 56, "OptionRight": 100,
+	"Command": 125, "CommandRight": 126, "OS": 125, "Super": 125, "SuperLeft": 125, "SuperRight": 126,
+	"WinLeft": 125, "WinRight": 126,
 }
+
+var evdevKeyTableLower = func() map[string]uint16 {
+	m := make(map[string]uint16, len(evdevKeyTable))
+	for k, v := range evdevKeyTable {
+		m[strings.ToLower(k)] = v
+	}
+	return m
+}()
 
 func evdevKeycodeForKey(name string) (uint16, bool) {
 	if kc, ok := evdevKeyTable[name]; ok {
 		return kc, true
 	}
-	if len(name) == 1 {
-		if kc, ok := evdevKeyTable[strings.ToLower(name)]; ok {
-			return kc, true
-		}
+	if kc, ok := evdevKeyTableLower[strings.ToLower(name)]; ok {
+		return kc, true
 	}
 	return 0, false
 }

@@ -117,6 +117,11 @@ func canonKey(key string) string {
 	if isModifierKey(key) {
 		return canonicalModifier(lower)
 	}
+	// ASCII 单字母统一折叠小写：防止按住 Shift 期间按下 'a'、松开 Shift 前后抬起 'A'
+	// 造成账本里残留幻影键 'a'。
+	if len(key) == 1 && key[0] >= 'A' && key[0] <= 'Z' {
+		return lower
+	}
 	return key
 }
 
@@ -214,8 +219,19 @@ func ReleaseAllInputs() int {
 // （例如进程退出路径在 Windows CTRL_CLOSE_EVENT 5s 宽限内应使用更短预算，避免被强杀）。
 func ReleaseAllInputsWithTimeout(timeout time.Duration) int {
 	if HeldInputCount() == 0 {
-		clearPlatformInputState()
-		return 0
+		// 空账本绝不阻塞等注入锁：若锁恰好空闲，则持锁安全清理平台内存态（如 macOS 修饰位）
+		// 避免与并发 InputTool.Run 竞态；若锁正被在途注入占用，则立刻返回，由在途注入自行收尾。
+		select {
+		case inputSem <- struct{}{}:
+			defer unlockInput()
+			if HeldInputCount() == 0 {
+				clearPlatformInputState()
+				return 0
+			}
+			return releaseTrackedInputs()
+		default:
+			return 0
+		}
 	}
 	if err := lockInputFor(timeout); err != nil {
 		// 拿不到锁说明有注入卡着，它自己的收尾会抬起本批记下的键；
@@ -223,6 +239,10 @@ func ReleaseAllInputsWithTimeout(timeout time.Duration) int {
 		return 0
 	}
 	defer unlockInput()
+	if HeldInputCount() == 0 {
+		clearPlatformInputState()
+		return 0
+	}
 	return releaseTrackedInputs()
 }
 

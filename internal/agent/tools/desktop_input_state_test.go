@@ -240,3 +240,23 @@ func TestReleaseAllInputsNoDeadlock(t *testing.T) {
 		t.Fatalf("released=%d, want 1", n)
 	}
 }
+
+// Shift+a 按下 "a"、抬起时因 Shift 状态差异变成 "A"：大小写折叠必须配对消除，不能卡键。
+func TestCanonKeyCaseFoldPairsUp(t *testing.T) {
+	f := &stateFake{}
+	installStateFake(t, f)
+	ops := f.ops()
+
+	if err := injectKey(ops, "a", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := injectKey(ops, "A", true); err != nil {
+		t.Fatal(err)
+	}
+	inputState.mu.Lock()
+	n := len(inputState.keys)
+	inputState.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("keys=%d, want 0 after case-folded up", n)
+	}
+}

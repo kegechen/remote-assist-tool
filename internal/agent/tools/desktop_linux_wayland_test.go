@@ -79,13 +79,22 @@ func TestEvdevKeycodeAndUinputAbs(t *testing.T) {
 		want uint16
 	}{
 		{"Enter", 28},
+		{"enter", 28},
 		{"Escape", 1},
+		{"escape", 1},
+		{"Space", 57},
+		{"space", 57},
 		{"Tab", 15},
 		{"Meta", 125},
+		{"Super", 125},
+		{"os", 125},
+		{"WinRight", 126},
 		{"a", 30},
 		{"A", 30},
 		{"ArrowLeft", 105},
+		{"arrowleft", 105},
 		{"F5", 63},
+		{"f5", 63},
 	}
 	for _, tc := range cases {
 		got, ok := evdevKeycodeForKey(tc.key)

@@ -10,6 +10,7 @@ package tools
 // 本实现不使用任何 purego 回调。
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/draw"
@@ -263,7 +264,9 @@ func macCaptureFallbackCLI(display int) (*image.RGBA, error) {
 	path := tmp.Name()
 	_ = tmp.Close()
 	defer os.Remove(path)
-	cmd := exec.Command("/usr/sbin/screencapture", "-x", "-C", "-D", strconv.Itoa(display+1), "-t", "png", path)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/screencapture", "-x", "-C", "-D", strconv.Itoa(display+1), "-t", "png", path)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("screencapture fallback failed: %w (%s)", err, string(out))
 	}

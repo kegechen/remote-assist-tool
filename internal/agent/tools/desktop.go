@@ -257,7 +257,7 @@ func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agen
 		tm = newDesktopTrace()
 		began = time.Now()
 		var err error
-		if ops.CaptureScaledHint != nil {
+		if region == nil && ops.CaptureScaledHint != nil {
 			img, rect, prevImg, dirty, err = ops.CaptureScaledHint(a.Display, a.MaxWidth)
 		} else if ops.CaptureHint != nil {
 			img, rect, prevImg, dirty, err = ops.CaptureHint(a.Display)

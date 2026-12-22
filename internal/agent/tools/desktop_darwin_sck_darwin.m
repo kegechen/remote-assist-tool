@@ -253,9 +253,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (void)stopSync {
+    pthread_mutex_lock(&_lock);
     SCStream *s = RAT_RETAIN(self.stream);
     self.stream = nil;
+    pthread_mutex_unlock(&_lock);
     if (s != nil) {
+        [s removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
         RATSCKWaitState *ws = [[RATSCKWaitState alloc] init];
         [s stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {
             (void)err;
@@ -299,8 +302,22 @@ static RATSCKSession *rat_sck_create_session(CGDirectDisplayID displayID) {
     }
 
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-    cfg.width = (size_t)target.width;
-    cfg.height = (size_t)target.height;
+    // SCDisplay.width/height 是逻辑点，SCStreamConfiguration 需要物理像素，
+    // 在 2x Retina 屏上直接传逻辑点会把清晰度降到 1/4。优先用 CGDisplayMode 的物理像素尺寸。
+    size_t pixW = (size_t)target.width;
+    size_t pixH = (size_t)target.height;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+    if (mode != NULL) {
+        size_t mw = CGDisplayModeGetPixelWidth(mode);
+        size_t mh = CGDisplayModeGetPixelHeight(mode);
+        if (mw > 0 && mh > 0) {
+            pixW = mw;
+            pixH = mh;
+        }
+        CGDisplayModeRelease(mode);
+    }
+    cfg.width = pixW;
+    cfg.height = pixH;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.showsCursor = YES;
     cfg.minimumFrameInterval = CMTimeMake(1, 30);
@@ -374,9 +391,16 @@ int rat_sck_grab(uint32_t displayID, int *outW, int *outH, int *outStride, void 
                     [created stopSync];
                     RAT_RELEASE(created);
                 } else {
+                    // 并发重建期间字典中若已存在刚变为 broken 的旧会话，必须显式 stopSync 破除
+                    // sess <-> SCStream 强引用循环，避免直接覆盖字典导致原生缓冲永久泄漏。
+                    RATSCKSession *replaced = (existing != nil) ? RAT_RETAIN(existing) : nil;
                     g_sck_sessions[key] = created;
                     sess = created; // 接管 +1 所有权
                     pthread_mutex_unlock(&g_sck_mu);
+                    if (replaced != nil) {
+                        [replaced stopSync];
+                        RAT_RELEASE(replaced);
+                    }
                 }
             }
             int ok = [sess copyLatestFrameW:outW H:outH stride:outStride buf:outBuf];

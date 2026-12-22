@@ -43,3 +43,29 @@ func TestMacFrameTrackerDirtyAndStatic(t *testing.T) {
 		t.Fatal("releaseAll 后 prev 应为 nil")
 	}
 }
+
+func TestMacKeyCodeCaseInsensitiveAndAliases(t *testing.T) {
+	cases := []struct {
+		key       string
+		wantCode  uint16
+		wantShift bool
+	}{
+		{"Escape", 53, false},
+		{"escape", 53, false},
+		{"ESCAPE", 53, false},
+		{"Space", 49, false},
+		{"space", 49, false},
+		{"enter", macKeyReturn, false},
+		{"Super", 55, false},
+		{"os", 55, false},
+		{"winright", 54, false},
+		{"A", 0, true},
+		{"a", 0, false},
+	}
+	for _, tc := range cases {
+		code, shift, ok := macKeyCode(tc.key)
+		if !ok || code != tc.wantCode || shift != tc.wantShift {
+			t.Fatalf("macKeyCode(%q)=(%d,%v,%v), want (%d,%v,true)", tc.key, code, shift, ok, tc.wantCode, tc.wantShift)
+		}
+	}
+}

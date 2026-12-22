@@ -230,25 +230,33 @@ var macKeyCodes = map[string]uint16{
 	"l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
 	"n": 45, "m": 46, ".": 47, "`": 50,
 
-	"Enter": macKeyReturn, "Tab": macKeyTab, " ": 49, "Spacebar": 49,
+	"Enter": macKeyReturn, "Tab": macKeyTab, " ": 49, "Space": 49, "Spacebar": 49,
 	"Backspace": 51, "Escape": 53, "Esc": 53,
 	"Delete": 117, // 浏览器 Delete = 向前删除 = kVK_ForwardDelete
 	"Home":   115, "End": 119, "PageUp": 116, "PageDown": 121,
 	"ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
 	"Left": 123, "Right": 124, "Down": 125, "Up": 126,
 
-	"Meta": 55, "Command": 55, "OS": 55, "Super": 55,
+	"Meta": 55, "Command": 55, "OS": 55, "Super": 55, "SuperLeft": 55, "WinLeft": 55,
 	"Shift": 56, "CapsLock": 57, "Alt": 58, "Option": 58, "Control": 59, "Ctrl": 59,
 	"Fn":          63,
 	"ControlLeft": 59, "ControlRight": 62, "CtrlRight": 62,
 	"ShiftLeft": 56, "ShiftRight": 60,
 	"AltLeft": 58, "AltRight": 61, "OptionRight": 61,
-	"MetaLeft": 55, "MetaRight": 54, "CommandRight": 54,
+	"MetaLeft": 55, "MetaRight": 54, "CommandRight": 54, "SuperRight": 54, "WinRight": 54,
 	"PrintScreen": 105, "ScrollLock": 107, "Pause": 113,
 
 	"F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97, "F7": 98, "F8": 100,
 	"F9": 101, "F10": 109, "F11": 103, "F12": 111,
 }
+
+var macKeyCodesLower = func() map[string]uint16 {
+	m := make(map[string]uint16, len(macKeyCodes))
+	for k, v := range macKeyCodes {
+		m[strings.ToLower(k)] = v
+	}
+	return m
+}()
 
 // macShiftedKeys 需按住 Shift 才能打出的符号 → 底层键对应的无 Shift 字符。
 var macShiftedKeys = map[string]string{
@@ -268,6 +276,9 @@ func macKeyCode(key string) (code uint16, needShift bool, ok bool) {
 	}
 	if len(key) == 1 && key[0] >= 'A' && key[0] <= 'Z' {
 		return macKeyCodes[strings.ToLower(key)], true, true
+	}
+	if c, found := macKeyCodesLower[strings.ToLower(key)]; found {
+		return c, false, true
 	}
 	return 0, false, false
 }
