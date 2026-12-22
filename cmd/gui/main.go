@@ -360,13 +360,13 @@ func findRemoteBin() (string, error) {
 
 func openBrowser(url string) error {
 	var cmd *exec.Cmd
-	switch {
-	case os.Getenv("windir") != "" || os.Getenv("SystemRoot") != "":
+	switch runtime.GOOS {
+	case "windows":
 		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
-	case os.Getenv("DISPLAY") != "":
-		cmd = exec.Command("xdg-open", url)
-	default:
+	case "darwin":
 		cmd = exec.Command("open", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
 	}
 	return cmd.Start()
 }
