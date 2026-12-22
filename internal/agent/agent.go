@@ -668,17 +668,17 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 	if !s.dgramAllowed {
 		return
 	}
-	if body.Stalled {
-		s.dgramOff.Store(true)
-	}
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
-	s.repSeen = true
 	// 报告经可靠连接到达但可能跨通道（P2P/relay 切换）迟到：累计计数比已看到的还小就是旧报告，
-	// 忽略它，避免把"上一份"差值再算一遍导致坏帧率虚高或回落。
+	// 忽略它（含其中的 Stalled），避免乱序/重放旧报告误关数据报或把差值重算一遍。
 	if body.FramesOK < s.repLastOK || body.FramesBad < s.repLastBad {
 		return
 	}
+	if body.Stalled {
+		s.dgramOff.Store(true)
+	}
+	s.repSeen = true
 	dOK := body.FramesOK - s.repLastOK
 	dBad := body.FramesBad - s.repLastBad
 	s.repLastOK, s.repLastBad = body.FramesOK, body.FramesBad
@@ -751,10 +751,10 @@ const (
 	dgramEnqueueWait  = 600 * time.Millisecond // 队列满时最多等 pacer 腾位这么久（关键帧突发靠背压，不中途丢 P 帧）
 	dgramDrainTimeout = 500 * time.Millisecond
 	dgramBatchGap     = time.Millisecond
-	// dgramBatchShards 每批最多几片：QUIC datagram 发送队列很浅（约 32 条），一帧上百片
-	// 一次塞进去会溢出丢片（尤其关键帧突发）；按每毫秒 ≤8 片摊开（≈8000pps 短突发，
-	// 远低于 relay 的 12000 突发/6000 持续 pps 限额，且每批远小于发送队列），把突发摊平。
+	// dgramBatchShards 每批期望片数；dgramMaxBatches 封顶最大批数（至多 8 批、批间隔 1ms、
+	// 总摊开 ≤7ms < 60fps 的 16.7ms 帧间隔），大关键帧宁可增大每批片数也不无界拉长发送耗时。
 	dgramBatchShards = 8
+	dgramMaxBatches  = 8
 )
 
 // requestDisablesDatagram 报告本次调用是否显式关闭数据报（desktop_stream 的 datagram:false）。
@@ -788,6 +788,10 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	// 36B 无载荷保活心跳同样走可靠流：它不参与解码顺序，走数据报既白占 FEC 份额，
 	// 丢一个还会让数据报 frameSeq 出现「缺帧」假象、逼接收端无谓等下一个关键帧。
 	isHeartbeat := isDesktopHeartbeat(data)
+	// 无论视频帧走数据报还是可靠流，只要向远端发送了桌面画面，都要在本机记录屏幕查看提示。
+	if sess.Active() && stream == "desktop" {
+		s.daemon.noteDesktopUse(sess, "screen_capture")
+	}
 	if stream == "desktop" && !isCursor && !isHeartbeat && s.dgramAllowed && sess.DeskDatagram && sess.Active() && !s.dgramOff.Load() {
 		if s.dgramErr.Load() {
 			if !s.dgramOff.Swap(true) {
@@ -816,9 +820,6 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 	// 当前 key 解流帧，两边必须对称。换 key 会取消在途请求，所以这个窗口本就极短，
 	// 真撞上时接收侧记一个空洞并把整次调用判为 stream_incomplete。
 	if sess.Active() {
-		if stream == "desktop" {
-			s.daemon.noteDesktopUse(sess, "screen_capture")
-		}
 		ct, err := proto.AEADSeal(&sess.Key, data, sess.StreamAAD(c.ID, c.Seq, c.Stream, c.Fin, c.Lane, nil, nil))
 		if err != nil {
 			return err
@@ -924,6 +925,9 @@ func (s *chunkSink) TakeDatagramDrop() bool { return s.dgramDropped.Swap(false) 
 func (s *chunkSink) dgramPacer(ch <-chan [][]byte, done chan<- struct{}, sender DatagramSender) {
 	defer close(done)
 	for frame := range ch {
+		if s.dgramOff.Load() {
+			continue
+		}
 		n := len(frame)
 		if n == 0 {
 			continue
@@ -931,9 +935,17 @@ func (s *chunkSink) dgramPacer(ch <-chan [][]byte, done chan<- struct{}, sender 
 		batches := 1
 		if n > dgramBatchShards {
 			batches = (n + dgramBatchShards - 1) / dgramBatchShards
+			if batches > dgramMaxBatches {
+				batches = dgramMaxBatches
+			}
 		}
+		maxSpread := time.Duration(batches-1) * dgramBatchGap
+		start := time.Now()
 		failed := false
 		for b := 0; b < batches && !failed; b++ {
+			if s.dgramOff.Load() {
+				break
+			}
 			lo := b * n / batches
 			hi := (b + 1) * n / batches
 			for _, dg := range frame[lo:hi] {
@@ -944,8 +956,11 @@ func (s *chunkSink) dgramPacer(ch <-chan [][]byte, done chan<- struct{}, sender 
 					break
 				}
 			}
-			if b+1 < batches && !failed {
-				time.Sleep(dgramBatchGap)
+			if b+1 < batches && !failed && !s.dgramOff.Load() {
+				// 粗粒度时钟（如 Windows 默认 15.6ms timer）下若总摊开已超预算，直接发完剩余批次不再空睡。
+				if time.Since(start) < maxSpread {
+					time.Sleep(dgramBatchGap)
+				}
 			}
 		}
 	}

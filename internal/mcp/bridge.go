@@ -276,8 +276,6 @@ func (dc *dgramCall) acceptFrameLocked(seq uint32, plain []byte, key bool, now t
 		// 连续的后继帧（它们依赖的这个关键帧已经交付）。
 		for s := range dc.pending {
 			if s <= seq {
-				dc.dec.Reject(s)
-				dc.framesBad++
 				delete(dc.pending, s)
 			}
 		}
@@ -310,14 +308,14 @@ func (dc *dgramCall) acceptFrameLocked(seq uint32, plain []byte, key bool, now t
 		return dc.drainPendingLocked([]dgramDeliver{*f}, now)
 	}
 	if dc.synced && seq < dc.nextSeq {
-		dc.dec.Reject(seq)
-		dc.framesBad++
+		dc.dec.Commit(seq)
 		return nil
 	}
 	if dc.waitKey {
-		// 已判定缺帧/乱序超时：只等关键帧，期间到达的 P 帧直接丢弃不交付。
-		dc.dec.Reject(seq)
-		dc.framesBad++
+		// 已判定缺帧/乱序超时：只等关键帧，期间到达的 P 帧传输本身是完好的，
+		// 仅做解码层跳过并用 Release 释放重组态（不推进 highWater，避免先凑齐的小 P 帧
+		// 杀死仍在收片中的大关键帧），且绝不计入 framesBad。
+		dc.dec.Release(seq)
 		return nil
 	}
 	// 乱序晚到的 P 帧（缺帧或还没基准）：先缓存，超过容忍窗口/缓存上限就判丢帧、
@@ -328,10 +326,12 @@ func (dc *dgramCall) acceptFrameLocked(seq uint32, plain []byte, key bool, now t
 	if len(dc.pending) >= dgramMaxPending || now.Sub(dc.gapSince) >= dgramReorderWait {
 		dc.waitKey = true
 		dc.dropPendingLocked()
-		dc.dec.Reject(seq)
-		dc.framesBad++
+		dc.dec.Release(seq)
 		return nil
 	}
+	// 已验真并暂存到 pending：立即从重组器释放密文与在途槽位（不推进 highWater），
+	// 避免占满 Decoder.maxInFlight 驱逐正在等待分片的缺口帧。
+	dc.dec.Release(seq)
 	dc.pending[seq] = f
 	return nil
 }
@@ -360,10 +360,13 @@ func (dc *dgramCall) drainPendingLocked(out []dgramDeliver, now time.Time) []dgr
 }
 
 // dropPendingLocked 丢弃全部缓存的乱序帧：它们都依赖已经缺失的参考帧，送进解码器只会
-// 花屏。调用方须持有 dc.mu。
+// 花屏。pending 中的帧在入队时均已 Release，这里仅淘汰确认超时的缺口帧 nextSeq（不推到
+// maxSeq，避免误杀仍在重组中的大关键帧），且仅记 1 次坏帧。调用方须持有 dc.mu。
 func (dc *dgramCall) dropPendingLocked() {
-	for seq := range dc.pending {
-		dc.dec.Reject(seq)
+	if len(dc.pending) > 0 {
+		if dc.synced && dc.nextSeq > 0 {
+			dc.dec.Commit(dc.nextSeq)
+		}
 		dc.framesBad++
 	}
 	dc.pending = nil
@@ -393,7 +396,9 @@ func (b *Bridge) sendDeskReport(id uint64, dc *dgramCall, now time.Time) {
 		dc.dropPendingLocked()
 	}
 	alive := dc.lastComplete
-	if dc.lastAlive.After(alive) {
+	// 仅在至少收到过一帧完整数据报后，可靠流保活心跳才算数据报通道仍活着（静止画面）；
+	// 若从未收到过完整数据报（UDP 被封且桌面静止），心跳不得掩盖停摆，按启动宽限触发回退。
+	if !dc.lastComplete.IsZero() && dc.lastAlive.After(alive) {
 		alive = dc.lastAlive
 	}
 	body := proto.DeskReportBody{

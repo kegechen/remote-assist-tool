@@ -512,3 +512,150 @@ func TestBridgeHeartbeatKeepsDatagramAlive(t *testing.T) {
 		t.Fatal("调用未返回")
 	}
 }
+
+// TestBridgeWaitKeySkippedPFramesDoNotInflateFramesBad 回归：单帧丢包进入 waitKey 后，
+// 期间到达的完好 P 帧跳过交付，但不得累加 framesBad（避免 1 帧丢包放大成 100% 假坏帧率）。
+func TestBridgeWaitKeySkippedPFramesDoNotInflateFramesBad(t *testing.T) {
+	dc := &dgramCall{
+		dec:     deskfec.NewDecoder(),
+		started: time.Now(),
+	}
+	now := time.Now()
+	// 帧 1 关键帧同步
+	dc.acceptFrameLocked(1, makeDesktopFrameFlags("k1", 100, 1<<1), true, now)
+	// 缺帧 2，帧 3 乱序入 pending
+	dc.acceptFrameLocked(3, makeDesktopFrameFlags("p3", 100, 0), false, now)
+	// 超时后帧 4 触发 waitKey
+	dc.acceptFrameLocked(4, makeDesktopFrameFlags("p4", 100, 0), false, now.Add(2*dgramReorderWait))
+	if !dc.waitKey {
+		t.Fatal("超重排窗后应进入 waitKey")
+	}
+	badBefore := dc.framesBad
+	// waitKey 期间连续到达 20 个完好 P 帧
+	for seq := uint32(5); seq < 25; seq++ {
+		if out := dc.acceptFrameLocked(seq, makeDesktopFrameFlags("px", 100, 0), false, now.Add(3*dgramReorderWait)); len(out) != 0 {
+			t.Fatalf("waitKey 期间不应交付 P 帧 seq=%d", seq)
+		}
+	}
+	if dc.framesBad != badBefore {
+		t.Fatalf("waitKey 跳过的完好 P 帧不应增加 framesBad: before=%d after=%d", badBefore, dc.framesBad)
+	}
+}
+
+// TestBridgeWaitKeySmallPFrameDoesNotKillInFlightKeyframe 回归：waitKey 期间，若大关键帧 K
+// 仍在收片重组，后续小 P 帧 K+1 先到达并跳过，不得推进 highWater 把 K 的剩余分片当迟到丢弃。
+func TestBridgeWaitKeySmallPFrameDoesNotKillInFlightKeyframe(t *testing.T) {
+	key := streamKey
+	sess := proto.Session{Key: key, Version: proto.ToolProtocolVersionV3, DeskDatagram: true}
+	conn := &stubConn{sent: make(chan *proto.Message, 8)}
+	br := NewBridge(conn, sess)
+	delivered := make(chan string, 8)
+
+	go func() {
+		var r proto.ToolReq
+		proto.DecodePayload(<-conn.sent, &r)
+		id := r.ID
+		sendAll := func(seq uint32, f []byte) {
+			for _, dg := range sealDesktopDatagramFrame(t, &key, id, seq, f) {
+				br.HandleDatagram(dg)
+			}
+		}
+		// 帧 1 关键帧同步；缺帧 2；帧 3 进 pending 后超时转入 waitKey。
+		sendAll(1, makeDesktopFrameFlags("k1", 1000, 1<<1))
+		sendAll(3, makeDesktopFrameFlags("p3", 1000, 0))
+		if v, ok := br.dgramCalls.Load(id); ok {
+			dc := v.(*dgramCall)
+			dc.mu.Lock()
+			dc.gapSince = time.Now().Add(-2 * dgramReorderWait)
+			dc.mu.Unlock()
+		}
+		sendAll(4, makeDesktopFrameFlags("p4", 1000, 0))
+
+		// 大关键帧 seq=5 先到一半片（尚未凑齐），紧随的小 P 帧 seq=6 先凑齐到达。
+		kf5 := sealDesktopDatagramFrame(t, &key, id, 5, makeDesktopFrameFlags("k5", 6000, 1<<1))
+		for _, dg := range kf5[:4] {
+			br.HandleDatagram(dg)
+		}
+		sendAll(6, makeDesktopFrameFlags("p6", 500, 0))
+		// 再送关键帧 seq=5 剩余分片：必须顺利重组并交付 k5。
+		for _, dg := range kf5[4:] {
+			br.HandleDatagram(dg)
+		}
+		br.HandleInbound(sealFin(t, id, 0))
+		br.HandleInbound(sealResp(t, id, `{"ok":1}`))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := br.CallToolStream(ctx, "desktop_stream", json.RawMessage(`{"max_fps":60}`), func(stream string, data []byte) {
+		if stream == "desktop" && len(data) >= 38 {
+			delivered <- string(data[36:38])
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(delivered)
+	var got []string
+	for s := range delivered {
+		got = append(got, s)
+	}
+	if len(got) != 2 || got[0] != "k1" || got[1] != "k5" {
+		t.Fatalf("waitKey 期间小 P 帧不应杀死在途关键帧 k5，实际交付=%v", got)
+	}
+}
+
+// TestBridgeHeartbeatDoesNotMaskInitialDatagramBlackhole 回归：从未收到过任何完整数据报帧时
+// （UDP 数据报被防火墙丢弃且桌面静止），可靠流保活心跳不得刷新 alive 掩盖停摆，必须按启动宽限触发 Stalled。
+func TestBridgeHeartbeatDoesNotMaskInitialDatagramBlackhole(t *testing.T) {
+	key := streamKey
+	sess := proto.Session{Key: key, Version: proto.ToolProtocolVersionV3, DeskDatagram: true}
+	conn := &stubConn{sent: make(chan *proto.Message, 128)}
+	br := NewBridge(conn, sess)
+	oldInt, oldStartup := dgramReportInterval, dgramStartupStallAfter
+	dgramReportInterval, dgramStartupStallAfter = 25*time.Millisecond, 100*time.Millisecond
+	defer func() { dgramReportInterval, dgramStartupStallAfter = oldInt, oldStartup }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := br.CallToolStream(context.Background(), "desktop_stream", json.RawMessage(`{"max_fps":30}`), func(string, []byte) {})
+		done <- err
+	}()
+	var req proto.ToolReq
+	proto.DecodePayload(<-conn.sent, &req)
+
+	// 不发任何数据报帧，只持续发可靠流保活心跳。
+	hb := make([]byte, 36)
+	copy(hb, "RATF")
+	hb[6] = 1 << 2
+	sawStalled := false
+	for i := 0; i < 10 && !sawStalled; i++ {
+		time.Sleep(25 * time.Millisecond)
+		br.HandleInbound(sealChunk(t, req.ID, uint32(i), "desktop", string(hb)))
+		drain := true
+		for drain {
+			select {
+			case msg := <-conn.sent:
+				if msg.Type != proto.MsgDeskReport {
+					continue
+				}
+				var r proto.DeskReport
+				if proto.DecodePayload(msg, &r) == nil {
+					if plain, err := proto.AEADOpen(&key, r.Body, proto.DeskReportAAD(r.ID)); err == nil {
+						var body proto.DeskReportBody
+						if json.Unmarshal(plain, &body) == nil && body.Stalled {
+							sawStalled = true
+						}
+					}
+				}
+			default:
+				drain = false
+			}
+		}
+	}
+	br.HandleInbound(sealFin(t, req.ID, 10))
+	br.HandleInbound(sealResp(t, req.ID, `{"ok":1}`))
+	<-done
+	if !sawStalled {
+		t.Fatal("从未收到完整数据报帧时，可靠流心跳不得掩盖停摆，必须报告 Stalled")
+	}
+}

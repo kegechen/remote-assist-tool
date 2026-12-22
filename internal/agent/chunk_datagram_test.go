@@ -563,3 +563,66 @@ func TestChunkSinkFallbackStatsBeforeFirstSendAndWhenDisallowed(t *testing.T) {
 		t.Fatal("datagram:false 调用不应被反馈标成回退")
 	}
 }
+
+// TestChunkSinkStaleReportStalledIgnored 回归：迟到/乱序的旧报告（FramesOK/FramesBad 倒退）
+// 即使携带 Stalled=true 也不得关闭数据报通路。
+func TestChunkSinkStaleReportStalledIgnored(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, _, _ := newLaneTestDaemon(t, sess)
+	s := &chunkSink{daemon: d, id: 44, dgramAllowed: true}
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 10, FramesBad: 1, Stalled: false})
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 5, FramesBad: 0, Stalled: true})
+	if s.dgramOff.Load() {
+		t.Fatal("迟到的旧报告（计数倒退）不应因 Stalled=true 关闭数据报")
+	}
+}
+
+// TestChunkSinkDatagramMarksDesktopUse 回归：数据报路径发送桌面视频帧同样必须记录桌面使用
+// （noteDesktopUse），不能提前 return 漏打本机屏幕查看提示。
+func TestChunkSinkDatagramMarksDesktopUse(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, _, _ := newLaneTestDaemon(t, sess)
+	sender := &fakeDgramSender{}
+	d.SetDatagram(sender)
+	s := &chunkSink{daemon: d, id: 45, dgramAllowed: true}
+	frame := append([]byte("RATF"), make([]byte, 1500)...)
+	if err := s.Send("desktop", frame); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	d.deskMu.Lock()
+	used := d.deskSeen["screen_capture"]
+	d.deskMu.Unlock()
+	if !used {
+		t.Fatal("数据报发送桌面视频帧后应记录 screen_capture 桌面使用提示")
+	}
+}
+
+// TestDgramPacerCapsBatchesForLargeKeyframe 回归：4K 大关键帧（300+ 片）必须受最大批数与
+// 摊开预算限制，不能按每批 8 片无界拆成数十批导致发送耗时长达数百毫秒。
+func TestDgramPacerCapsBatchesForLargeKeyframe(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, _, _ := newLaneTestDaemon(t, sess)
+	sender := &fakeDgramSender{}
+	s := &chunkSink{daemon: d, id: 46, dgramAllowed: true}
+	ch := make(chan [][]byte, 1)
+	done := make(chan struct{})
+	big := make([][]byte, 320)
+	for i := range big {
+		big[i] = []byte("x")
+	}
+	t0 := time.Now()
+	ch <- big
+	close(ch)
+	s.dgramPacer(ch, done, sender)
+	elapsed := time.Since(t0)
+	if len(sender.snapshot()) != 320 {
+		t.Fatalf("应发出全部 320 片，实际 %d", len(sender.snapshot()))
+	}
+	// 批数封顶 8 批且带总预算检查：即使 Windows 15.6ms 粗时钟下也应远低于 200ms（旧实现 40 批会超 600ms）。
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("大关键帧 pacing 耗时过长: %v", elapsed)
+	}
+}
