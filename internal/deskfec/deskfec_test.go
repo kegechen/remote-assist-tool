@@ -395,3 +395,168 @@ func TestDecoderCommitAndReject(t *testing.T) {
 		}
 	}
 }
+
+// TestDecoderTotalBytesNoUnderflowAfterRS 回归：多次 RS 纠错恢复后 totalBytes 必须严格归零
+// （不因校验片重复扣账下溢成负数），内存上限检查持续生效。
+func TestDecoderTotalBytesNoUnderflowAfterRS(t *testing.T) {
+	d := NewDecoder()
+	d.SetLimits(16, time.Second, 200*1024)
+	now := time.Unix(200, 0)
+	sealed := bytes.Repeat([]byte("A"), 8000)
+
+	for seq := uint32(1); seq <= 20; seq++ {
+		dgs, err := Encode(1, seq, sealed, 8, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 故意丢掉前 4 个数据片，强制用 4 个校验片触发 RS 恢复。
+		var comp *Completed
+		for _, dg := range dgs[4:] {
+			c, err := d.Feed(dg, now)
+			if err != nil {
+				t.Fatalf("seq=%d Feed err: %v", seq, err)
+			}
+			if c != nil {
+				comp = c
+			}
+		}
+		if comp == nil {
+			t.Fatalf("seq=%d 未能 RS 恢复", seq)
+		}
+		d.Commit(seq)
+		if d.totalBytes != 0 {
+			t.Fatalf("seq=%d Commit 后 totalBytes 应归零，实际 %d", seq, d.totalBytes)
+		}
+	}
+
+	// 确认 maxBytes 上限依然有效（未被下溢击穿）。
+	d.SetLimits(16, time.Second, 4096)
+	dgs, err := Encode(1, 100, bytes.Repeat([]byte("B"), 8000), 8, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitLimit := false
+	for _, dg := range dgs {
+		if _, err := d.Feed(dg, now); err != nil {
+			hitLimit = true
+			break
+		}
+	}
+	if !hitLimit {
+		t.Fatal("超过 maxBytes 上限时应返回内存超限错误")
+	}
+}
+
+// TestDecoderReleaseFreesInFlightAndEvictionCountsExpired 回归：Release 立即释放重组槽位且
+// 不推进 highWater（允许更早缺口帧继续到达），同时去重迟到校验片；maxInFlight 驱逐未完成帧
+// 时必须计入 ExpiredFrames。
+func TestDecoderReleaseFreesInFlightAndEvictionCountsExpired(t *testing.T) {
+	d := NewDecoder()
+	d.SetLimits(2, time.Second, 16<<20)
+	now := time.Unix(300, 0)
+	sealed := bytes.Repeat([]byte("X"), 3000)
+
+	dg1, _ := Encode(1, 1, sealed, 3, 2)
+	dg2, _ := Encode(1, 2, sealed, 3, 2)
+	dg3, _ := Encode(1, 3, sealed, 3, 2)
+
+	// seq=1 先到 1 片（缺口在途）。
+	if _, err := d.Feed(dg1[0], now); err != nil {
+		t.Fatal(err)
+	}
+	// seq=2 凑齐并 Release：不占 InFlight，不推进 highWater。
+	var comp2 *Completed
+	for _, b := range dg2[:3] {
+		c, err := d.Feed(b, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c != nil {
+			comp2 = c
+		}
+	}
+	if comp2 == nil {
+		t.Fatal("seq=2 应凑齐")
+	}
+	d.Release(2)
+	if d.InFlight() != 1 || d.HighWater() != 0 {
+		t.Fatalf("Release 后应仅剩 seq=1 在途且 highWater=0，实际 inFlight=%d hw=%d", d.InFlight(), d.HighWater())
+	}
+	// seq=2 迟到的校验片应被 retired 去重，不再建槽。
+	if c, err := d.Feed(dg2[3], now); err != nil || c != nil || d.InFlight() != 1 {
+		t.Fatalf("seq=2 迟到校验片应忽略: c=%v err=%v inFlight=%d", c, err, d.InFlight())
+	}
+	// seq=1 剩余分片到达仍可正常重组。
+	var comp1 *Completed
+	for _, b := range dg1[1:3] {
+		c, err := d.Feed(b, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c != nil {
+			comp1 = c
+		}
+	}
+	if comp1 == nil {
+		t.Fatal("Release seq=2 后 seq=1 应仍可重组")
+	}
+	d.Commit(1)
+	d.Commit(2)
+
+	// maxInFlight=2：连喂 3 个未完成帧的首片，最老未完成帧被驱逐且计入 ExpiredFrames。
+	dg4, _ := Encode(1, 4, sealed, 3, 2)
+	dg5, _ := Encode(1, 5, sealed, 3, 2)
+	_, _ = d.Feed(dg3[0], now)
+	_, _ = d.Feed(dg4[0], now.Add(time.Millisecond))
+	_, _ = d.Feed(dg5[0], now.Add(2*time.Millisecond))
+	if d.ExpiredFrames() != 1 {
+		t.Fatalf("槽位驱逐未完成帧应计入 ExpiredFrames=1，实际 %d", d.ExpiredFrames())
+	}
+}
+
+// TestParseHeaderRejectsReservedAndExcessBlocks 校验保留字节与超大块数限制。
+func TestParseHeaderRejectsReservedAndExcessBlocks(t *testing.T) {
+	buf := make([]byte, HeaderSize+ShardPayloadSize)
+	h := Header{CallID: 1, FrameSeq: 1, BlockIdx: 0, BlockCount: 1, DataShards: 1, ParityShards: 0, ShardIdx: 0, CipherLen: 100}
+	h.MarshalTo(buf[:HeaderSize])
+	buf[23] = 1
+	if _, ok := ParseHeader(buf); ok {
+		t.Fatal("非零保留字节 b[23] 应被拒绝")
+	}
+
+	// DataShards=1 + CipherLen=4MiB -> BlockCount=4195 > MaxBlocks，应被拒绝。
+	buf2 := make([]byte, HeaderSize+ShardPayloadSize)
+	h2 := Header{CallID: 1, FrameSeq: 1, BlockIdx: 0, BlockCount: uint16(BlocksFor(MaxCipherLen, 1)), DataShards: 1, ParityShards: 0, ShardIdx: 0, CipherLen: MaxCipherLen}
+	h2.MarshalTo(buf2[:HeaderSize])
+	if _, ok := ParseHeader(buf2); ok {
+		t.Fatal("超出 MaxBlocks 的分片头应被拒绝")
+	}
+}
+
+// TestDecoderCommitCleansStaleIncompleteAssemblies 回归：Commit(seq) 推进 highWater 时
+// 必须立即清理 <= highWater 的旧未完成帧，避免残留内存并在超时后产生幽灵 expired 坏帧。
+func TestDecoderCommitCleansStaleIncompleteAssemblies(t *testing.T) {
+	d := NewDecoder()
+	now := time.Unix(400, 0)
+	sealed := bytes.Repeat([]byte("M"), 3000)
+
+	dg1, _ := Encode(1, 1, sealed, 3, 1)
+	dg2, _ := Encode(1, 2, sealed, 3, 1)
+	// seq=1 只收到 1 片未完成。
+	if _, err := d.Feed(dg1[0], now); err != nil {
+		t.Fatal(err)
+	}
+	// seq=2 完成并 Commit(2)。
+	for _, b := range dg2[:3] {
+		if _, err := d.Feed(b, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.Commit(2)
+	if d.InFlight() != 0 || d.totalBytes != 0 {
+		t.Fatalf("Commit(2) 应同步清理旧未完成帧 seq=1: inFlight=%d totalBytes=%d", d.InFlight(), d.totalBytes)
+	}
+	if n := d.Expire(now.Add(5 * time.Second)); n != 0 || d.ExpiredFrames() != 0 {
+		t.Fatalf("已清理的旧帧不应触发后续 ExpiredFrames: n=%d expired=%d", n, d.ExpiredFrames())
+	}
+}

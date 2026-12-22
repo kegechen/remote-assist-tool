@@ -32,11 +32,16 @@ const (
 	MaxParityShards = 64
 	// MaxCipherLen 单帧密文上限。
 	MaxCipherLen = 4 << 20
+	// MaxBlocks 单帧最大块数上限：256 块在 DataShards>=16 时即可覆盖完整的 4MiB 帧，
+	// 防止恶意构造 DataShards=1 + CipherLen=4MiB 导致单帧分配 4195 个 blockAsm 指针数组。
+	MaxBlocks = 256
 	// DefaultDataShards / DefaultParityShards 初始参数（32+8=40 片/块，25% 冗余）。
 	DefaultDataShards   = 32
 	DefaultParityShards = 8
 
 	maxShardsTotal = 255 // GF(256) 上限
+	// maxRetiredSeqs 已释放（Release）但尚未推进 highWater 的去重表上限。
+	maxRetiredSeqs = 64
 )
 
 var (
@@ -101,6 +106,9 @@ func ParseHeader(b []byte) (Header, bool) {
 	h.DataShards = int(b[20])
 	h.ParityShards = int(b[21])
 	h.ShardIdx = int(b[22])
+	if b[23] != 0 {
+		return h, false
+	}
 	h.CipherLen = int(binary.LittleEndian.Uint32(b[24:28]))
 	if h.Flags != 0 || h.FrameSeq == 0 {
 		return Header{}, false
@@ -111,7 +119,7 @@ func ParseHeader(b []byte) (Header, bool) {
 	if h.CipherLen <= 0 || h.CipherLen > MaxCipherLen {
 		return Header{}, false
 	}
-	if h.BlockCount == 0 || int(h.BlockIdx) >= int(h.BlockCount) || h.BlockCount > 0x7FFF {
+	if h.BlockCount == 0 || int(h.BlockIdx) >= int(h.BlockCount) || int(h.BlockCount) > MaxBlocks {
 		return Header{}, false
 	}
 	if want := BlocksFor(h.CipherLen, h.DataShards); int(h.BlockCount) != want {
@@ -140,7 +148,7 @@ func Encode(callID uint64, frameSeq uint32, sealed []byte, dataShards, paritySha
 	}
 	perBlock := dataShards * ShardPayloadSize
 	blockCount := BlocksFor(len(sealed), dataShards)
-	if blockCount > 0x7FFF {
+	if blockCount > MaxBlocks {
 		return nil, ErrBadLength
 	}
 	// 分片直接落在最终数据报缓冲（[HeaderSize 头][ShardPayloadSize 载荷]）里：RS 的输入/输出
@@ -212,7 +220,7 @@ type frameAsm struct {
 	created time.Time
 	hdr     Header
 	blocks  []*blockAsm
-	// done 表示所有块已恢复并拼出 sealed；在 Commit 之前暂留（重复分片不再触发重组，
+	// done 表示所有块已恢复并拼出 sealed；在 Commit/Release 之前暂留（重复分片不再触发重组，
 	// Reject 后删除以允许重建）。
 	done   bool
 	sealed []byte
@@ -227,16 +235,20 @@ type Decoder struct {
 	maxBytes    int
 	totalBytes  int
 	assemblies  map[uint32]*frameAsm
-	expired     atomic.Uint64 // 超时被丢弃的未完成帧累计（反馈报告里算坏帧）
+	// retired 记录已通过上层 AEAD 验真并释放重组缓冲（Release）、但因乱序尚不能推进
+	// highWater 的帧号，避免迟到校验片重复建槽重组。
+	retired map[uint32]struct{}
+	expired atomic.Uint64 // 超时或槽位驱逐丢弃的未完成帧累计（反馈报告里算坏帧）
 }
 
-// NewDecoder 默认参数：至多 4 帧在途、1s 超时、总内存上限 16MiB。
+// NewDecoder 默认参数：至多 16 帧在途（覆盖 60fps 100ms 重排窗+余量）、1s 超时、总内存上限 16MiB。
 func NewDecoder() *Decoder {
 	return &Decoder{
-		maxInFlight: 4,
+		maxInFlight: 16,
 		ttl:         time.Second,
 		maxBytes:    16 << 20,
 		assemblies:  make(map[uint32]*frameAsm),
+		retired:     make(map[uint32]struct{}),
 	}
 }
 
@@ -259,22 +271,26 @@ func (d *Decoder) HighWater() uint32 { return d.highWater }
 func (d *Decoder) dropAssembly(seq uint32, a *frameAsm) {
 	if a.sealed != nil {
 		d.totalBytes -= len(a.sealed)
-		delete(d.assemblies, seq)
-		return
-	}
-	for _, b := range a.blocks {
-		if b == nil {
-			continue
-		}
-		if b.done != nil {
-			d.totalBytes -= len(b.done)
-			continue
-		}
-		for _, s := range b.shards {
-			if s != nil {
-				d.totalBytes -= len(s)
+		a.sealed = nil
+	} else {
+		for _, b := range a.blocks {
+			if b == nil {
+				continue
+			}
+			if b.done != nil {
+				d.totalBytes -= len(b.done)
+				b.done = nil
+				continue
+			}
+			for _, s := range b.shards {
+				if s != nil {
+					d.totalBytes -= len(s)
+				}
 			}
 		}
+	}
+	if d.totalBytes < 0 {
+		d.totalBytes = 0
 	}
 	delete(d.assemblies, seq)
 }
@@ -317,6 +333,9 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 	if h.FrameSeq <= d.highWater {
 		return nil, nil // 迟到/重放帧：静默丢弃
 	}
+	if _, ok := d.retired[h.FrameSeq]; ok {
+		return nil, nil // 已验真释放的乱序帧：迟到校验片直接忽略
+	}
 	d.Expire(now)
 	asm := d.assemblies[h.FrameSeq]
 	if asm == nil {
@@ -332,7 +351,11 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 			if oldest == nil {
 				break
 			}
+			wasIncomplete := !oldest.done
 			d.dropAssembly(oldestSeq, oldest)
+			if wasIncomplete {
+				d.expired.Add(1)
+			}
 		}
 		asm = &frameAsm{
 			created: now,
@@ -342,7 +365,7 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 		d.assemblies[h.FrameSeq] = asm
 	} else {
 		if asm.done {
-			// 本帧已恢复出密文、等待上层 AEAD 验证（Commit/Reject）：重复分片忽略。
+			// 本帧已恢复出密文、等待上层 AEAD 验证（Commit/Release/Reject）：重复分片忽略。
 			return nil, nil
 		}
 		// 同一帧的分片头必须一致，否则说明混入了别帧/被篡改的分片。
@@ -369,18 +392,16 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 			d.totalBytes += ShardPayloadSize
 		}
 		if blk.count >= h.DataShards {
+			// rsReconstruct 会在原地补齐 shards[0..k-1] 且保留原校验片 shards[k..k+m-1]，
+			// 因此必须在调用前按当前实际已收片数扣账，避免把恢复出的新片也计成已扣项造成 totalBytes 下溢。
+			prevShardBytes := blk.count * ShardPayloadSize
 			if rsReconstruct(blk.shards, h.DataShards, h.ParityShards) {
 				done := make([]byte, 0, h.DataShards*ShardPayloadSize)
 				for i := 0; i < h.DataShards; i++ {
 					done = append(done, blk.shards[i]...)
 				}
-				// 丢掉校验片与不再需要的引用，只保留解出的整块。
-				for i := 0; i < len(blk.shards); i++ {
-					if blk.shards[i] != nil {
-						d.totalBytes -= len(blk.shards[i])
-						blk.shards[i] = nil
-					}
-				}
+				d.totalBytes -= prevShardBytes
+				blk.shards = nil
 				blk.done = done
 				d.totalBytes += len(done)
 				blk.count = 0
@@ -412,7 +433,7 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 		d.dropAssembly(h.FrameSeq, asm)
 		return nil, ErrMalformed
 	}
-	// 释放分块缓冲，只保留拼好的密文，等上层 AEAD 验证后 Commit。
+	// 释放分块缓冲，只保留拼好的密文，等上层 AEAD 验证后 Commit/Release。
 	for _, b := range asm.blocks {
 		d.totalBytes -= len(b.done)
 	}
@@ -423,12 +444,53 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 	return &Completed{FrameSeq: h.FrameSeq, Header: asm.hdr, Sealed: sealed}, nil
 }
 
+// Release 在上层 AEAD 验证通过但因乱序暂缓交付时调用：立即释放重组缓冲与在途名额，
+// 不推进 high-water（保留更早缺口帧的接收能力），并把 seq 记入 retired 集合防止迟到校验片重复重组。
+func (d *Decoder) Release(seq uint32) {
+	if a, ok := d.assemblies[seq]; ok {
+		d.dropAssembly(seq, a)
+	}
+	if seq <= d.highWater {
+		return
+	}
+	if d.retired == nil {
+		d.retired = make(map[uint32]struct{})
+	}
+	if _, exists := d.retired[seq]; exists {
+		return
+	}
+	// 有界清理：极端乱序时淘汰最小帧号避免集合无限增长。
+	if len(d.retired) >= maxRetiredSeqs {
+		var oldest uint32
+		first := true
+		for s := range d.retired {
+			if first || s < oldest {
+				oldest, first = s, false
+			}
+		}
+		if !first {
+			delete(d.retired, oldest)
+		}
+	}
+	d.retired[seq] = struct{}{}
+}
+
 // Commit 在上层 AEAD 验证通过后调用：推进 high-water（更旧的帧按迟到/重放丢弃）并释放
-// 重组状态。未验证的帧（Commit 之前）不会推进 high-water，避免伪造的完整分片帧把合法
-// 的同号帧挤成"迟到"。
+// 本帧及所有已过时（<= high-water）的未完成重组状态，避免旧残帧占槽并在 1s 后触发重复 expired 计数。
 func (d *Decoder) Commit(seq uint32) {
 	if seq > d.highWater {
 		d.highWater = seq
+		for s := range d.retired {
+			if s <= d.highWater {
+				delete(d.retired, s)
+			}
+		}
+		for s, a := range d.assemblies {
+			if s <= d.highWater {
+				d.dropAssembly(s, a)
+			}
+		}
+		return
 	}
 	if a, ok := d.assemblies[seq]; ok {
 		d.dropAssembly(seq, a)
