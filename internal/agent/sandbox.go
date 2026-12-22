@@ -45,7 +45,10 @@ func (s *Sandbox) TempDir() string {
 	if s != nil && s.restricted && s.root != "" {
 		d := filepath.Join(s.root, ".remote-assist-tmp")
 		if err := os.MkdirAll(d, 0o700); err == nil {
-			return d
+			// 防止 .remote-assist-tmp 是指向 --root 外部的符号链接导致静默越界写入。
+			if resolved, rerr := s.ResolvePath(d); rerr == nil {
+				return resolved
+			}
 		}
 	}
 	return os.TempDir()
@@ -70,16 +73,11 @@ func (s *Sandbox) ResolvePath(p string) (string, error) {
 		return "", err
 	}
 	cleaned := filepath.Clean(abs)
-	// 对已存在路径走 EvalSymlinks；不存在的（write_file 创建）对父目录 EvalSymlinks 再拼文件名
-	resolved := cleaned
-	if eval, err := filepath.EvalSymlinks(cleaned); err == nil {
-		resolved = eval
-	} else {
-		// 路径不存在时，对父目录解析符号链接（处理 Windows 短路径等问题）
-		parent := filepath.Dir(cleaned)
-		if evalParent, err := filepath.EvalSymlinks(parent); err == nil {
-			resolved = filepath.Join(evalParent, filepath.Base(cleaned))
-		}
+	// 逐级向上回溯首个已存在祖先做 EvalSymlinks 再拼回未创建的后缀，同时展开指向
+	// 尚未创建目标的悬空符号链接（dangling symlink），防止 write_file 沿悬空链接穿透 --root。
+	resolved, err := evalDeepestExistingSymlink(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("path_outside_root: %s (%w)", p, err)
 	}
 	rel, err := filepath.Rel(s.root, resolved)
 	// 只有 ".." 本身和 "../" 开头才是越界。裸用 HasPrefix(rel, "..") 会把 root 内以两点
@@ -89,6 +87,56 @@ func (s *Sandbox) ResolvePath(p string) (string, error) {
 		return "", fmt.Errorf("path_outside_root: %s", p)
 	}
 	return resolved, nil
+}
+
+const maxSymlinkHops = 40
+
+func evalDeepestExistingSymlink(cleaned string) (string, error) {
+	path := cleaned
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		cur := path
+		var tail []string
+		expanded := false
+		for {
+			if eval, err := filepath.EvalSymlinks(cur); err == nil {
+				parts := make([]string, 0, 1+len(tail))
+				parts = append(parts, eval)
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				return filepath.Join(parts...), nil
+			}
+			// 识别悬空符号链接（目标尚不存在导致 EvalSymlinks 报 ENOENT，但 Lstat 自身存在且为 Symlink）：
+			// 读出其目标拼回 tail 后继续展开，确保写入操作不会沿悬空链接逃出 --root。
+			if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				target, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", rerr
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				parts := make([]string, 0, 1+len(tail))
+				parts = append(parts, target)
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				path = filepath.Clean(filepath.Join(parts...))
+				expanded = true
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return path, nil
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+		}
+		if !expanded {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("too many symlink hops")
 }
 
 // execName 归一化 argv[0] 与配置项，用于名单比较：取 basename，Windows 上再转小写并剥掉

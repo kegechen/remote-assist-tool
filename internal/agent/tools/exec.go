@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"time"
 
@@ -195,21 +196,25 @@ func (e *ExecTool) runDetached(a ExecArgs) (json.RawMessage, error) {
 	}
 	// stdin 写成临时文件再用 *os.File 交给子进程：os/exec 对非 *os.File 的 Stdin 会起一个
 	// 拷贝 goroutine，而 detached 进程不 Wait，那个 goroutine 会一直挂到子进程退出。
+	// 文件建在沙箱 TempDir 下，并在后台 cmd.Wait() 结束后删除（Windows 上 Start 后立刻
+	// Remove 会因无 FILE_SHARE_DELETE 必败导致含敏感内容的 stdin 文件永久滞留 %TEMP%）。
 	var stdinFile *os.File
+	var stdinPath string
 	if len(a.StdinBytes) > 0 {
-		f, ferr := os.CreateTemp("", "remote-assist-exec-stdin-*.bin")
+		f, ferr := os.CreateTemp(e.sb.TempDir(), "remote-assist-exec-stdin-*.bin")
 		if ferr != nil {
 			_ = logFile.Close()
 			_ = os.Remove(logPath)
 			return nil, fmt.Errorf("create stdin file: %w", ferr)
 		}
+		stdinPath = f.Name()
 		_, werr := f.Write(a.StdinBytes)
 		if werr == nil {
 			_, werr = f.Seek(0, 0)
 		}
 		if werr != nil {
 			_ = f.Close()
-			_ = os.Remove(f.Name())
+			_ = os.Remove(stdinPath)
 			_ = logFile.Close()
 			_ = os.Remove(logPath)
 			return nil, fmt.Errorf("write stdin file: %w", werr)
@@ -221,20 +226,30 @@ func (e *ExecTool) runDetached(a ExecArgs) (json.RawMessage, error) {
 	cmd.Stderr = logFile
 	startErr := cmd.Start()
 	if stdinFile != nil {
-		// 父进程侧句柄用完即关（字节已落盘，子进程已继承），顺手删掉临时文件。
+		// 父进程侧句柄用完即关；Unix 上已可提前 unlink，Windows 需等子进程退出后清理。
 		_ = stdinFile.Close()
-		_ = os.Remove(stdinFile.Name())
+		if runtime.GOOS != "windows" {
+			_ = os.Remove(stdinPath)
+			stdinPath = ""
+		}
 	}
 	if startErr != nil {
+		if stdinPath != "" {
+			_ = os.Remove(stdinPath)
+		}
 		_ = logFile.Close()
 		_ = os.Remove(logPath)
 		return nil, fmt.Errorf("start detached: %w", startErr)
 	}
 	pid := cmd.Process.Pid
 	_ = logFile.Close()
-	// 用后台 Wait 回收进程（不是 Release）：Release 在 Unix 上不 wait，后台进程退出后会留
-	// 僵尸直到 share 进程结束；Wait 在 goroutine 里只负责收尸，不会把进程拉回前台。
-	go func() { _ = cmd.Wait() }()
+	// 用后台 Wait 回收进程并在退出后清理 Windows stdin 临时文件。
+	go func() {
+		_ = cmd.Wait()
+		if stdinPath != "" {
+			_ = os.Remove(stdinPath)
+		}
+	}()
 	return json.Marshal(ExecResult{ExitCode: 0, Detached: true, PID: pid, LogPath: logPath})
 }
 

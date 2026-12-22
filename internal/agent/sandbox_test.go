@@ -170,3 +170,43 @@ func TestSandboxAllowsDotDotPrefixedNameInsideRoot(t *testing.T) {
 		t.Fatalf("..data 在 root 内，应放行，got %v", err)
 	}
 }
+
+// 多级不存在子路径的祖先若为指向 root 外的 symlink，ResolvePath 必须逐级回溯拦截。
+func TestSandboxRejectsNestedNonExistentSymlinkEscape(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "escape_dir")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("当前环境不支持创建 symlink（跳过）: %v", err)
+	}
+	sb := NewSandbox(SandboxConfig{Root: root})
+	target := filepath.Join(link, "new_sub", "deep", "payload.txt")
+	if _, err := sb.ResolvePath(target); err == nil {
+		t.Fatalf("经由 root 内 symlink 逃逸到多级不存在路径 %q 必须被拒绝", target)
+	}
+	// 悬空符号链接（目标尚不存在）：write_file 带 O_CREATE 会沿链接在 root 外创建文件，必须拦截。
+	dangling := filepath.Join(root, "dangling_out")
+	if err := os.Symlink(filepath.Join(outside, "not_created_yet.txt"), dangling); err != nil {
+		t.Skipf("创建悬空 symlink 失败: %v", err)
+	}
+	if _, err := sb.ResolvePath(dangling); err == nil {
+		t.Fatalf("指向 root 外不存在目标的悬空 symlink %q 必须被拒绝", dangling)
+	}
+	// TempDir 同样禁止 .remote-assist-tmp 经由 symlink 逃出 root（不得解析到 outside）
+	tmpLink := filepath.Join(root, ".remote-assist-tmp")
+	if err := os.Symlink(outside, tmpLink); err != nil {
+		t.Skipf("创建 .remote-assist-tmp symlink 失败: %v", err)
+	}
+	gotTmp := sb.TempDir()
+	outsideEval, _ := filepath.EvalSymlinks(outside)
+	if gotTmp == outside || (outsideEval != "" && gotTmp == outsideEval) || gotTmp == tmpLink {
+		t.Fatalf(".remote-assist-tmp 指向 root 外时 TempDir() 不应落入越界目录，实际 %q", gotTmp)
+	}
+}
