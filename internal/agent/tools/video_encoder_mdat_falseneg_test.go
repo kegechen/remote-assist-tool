@@ -65,3 +65,50 @@ func TestMdatToAnnexBDocumentsSingleByteNALAmbiguity(t *testing.T) {
 		t.Fatalf("同形输入应原样保留（%x），实际 %x", mdat, got)
 	}
 }
+
+// TestMdatToAnnexB256To511ByteAVCCNotMisclassified 回归：长度为 256..511 字节的合法 AVCC/HVCC
+// 单 NAL 帧，其 4 字节大端长度前缀形如 00 00 01 xx，绝不能被误当 3 字节 Annex-B 起始码原样透传；
+// 尤其长度 261 (0x0105) 时 0x05 不得被误判为 H.264 IDR。
+func TestMdatToAnnexB256To511ByteAVCCNotMisclassified(t *testing.T) {
+	// H.264 P 帧，长度 261 (0x00 0x00 0x01 0x05)
+	h264NAL := make([]byte, 261)
+	h264NAL[0] = 0x41 // non-IDR slice
+	for i := 1; i < len(h264NAL); i++ {
+		h264NAL[i] = byte(i*13 + 7)
+	}
+	mdat264 := append([]byte{0x00, 0x00, 0x01, 0x05}, h264NAL...)
+	got264 := mdatToAnnexB(mdat264)
+	want264 := append([]byte{0, 0, 0, 1}, h264NAL...)
+	if string(got264) != string(want264) {
+		t.Fatalf("261B H.264 AVCC 帧应展开为 Annex-B，got 前 8 字节 %x want %x", got264[:min(8, len(got264))], want264[:8])
+	}
+	if annexBHasIDR(got264) {
+		t.Fatal("261B H.264 P 帧不应因长度低字节 0x05 被误判为 IDR")
+	}
+
+	// H.265 P 帧，长度 300 (0x00 0x00 0x01 0x2C)
+	hevcNAL := make([]byte, 300)
+	hevcNAL[0] = 0x02 // TRAIL_R (nalType=1)
+	hevcNAL[1] = 0x01 // temporal_id_plus1=1
+	for i := 2; i < len(hevcNAL); i++ {
+		hevcNAL[i] = byte(i*17 + 3)
+	}
+	mdat265 := append([]byte{0x00, 0x00, 0x01, 0x2C}, hevcNAL...)
+	got265 := mdatToAnnexB(mdat265)
+	want265 := append([]byte{0, 0, 0, 1}, hevcNAL...)
+	if string(got265) != string(want265) {
+		t.Fatalf("300B H.265 HVCC 帧应展开为 Annex-B，got 前 8 字节 %x want %x", got265[:min(8, len(got265))], want265[:8])
+	}
+
+	// 验证 ffmpegVideoEncoder 锁存格式后即使首字节为特殊类型也能稳定展开 AVCC。
+	enc := &ffmpegVideoEncoder{family: "h264"}
+	if out := enc.decodeMDAT(mdat264); string(out) != string(want264) {
+		t.Fatalf("首次 decodeMDAT 失败")
+	}
+	if enc.mdatFmt != mdatFormatAVCC {
+		t.Fatalf("应锁存为 mdatFormatAVCC，实际 %v", enc.mdatFmt)
+	}
+	if _, ok := avccToAnnexBStrict(nil); ok {
+		t.Fatal("空 mdat 不应通过 avccToAnnexBStrict")
+	}
+}

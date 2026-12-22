@@ -42,6 +42,7 @@ type ffmpegVideoEncoder struct {
 	cachedVPS   []byte
 	cachedSPS   []byte
 	cachedPPS   []byte
+	mdatFmt     mdatFormat // 首帧无歧义检测后锁存的 mdat 封装格式
 	primed      bool
 	pipeDepth   int // 首帧预热后测得的管线缓冲帧数，用于静止时冲刷尾帧
 	closed      bool
@@ -507,6 +508,9 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 	frameCh := make(chan []byte, 16)
 	errCh := make(chan error, 1)
 	closeCh := make(chan struct{})
+	e.psMu.Lock()
+	e.mdatFmt = mdatFormatUnknown
+	e.psMu.Unlock()
 	e.procMu.Lock()
 	e.cmd = cmd
 	e.stdin = stdin
@@ -559,7 +563,7 @@ func (e *ffmpegVideoEncoder) readMP4Boxes(r io.Reader, frameCh chan []byte, errC
 		case "moov":
 			e.parseMoovParamSets(body)
 		case "mdat":
-			annexB := mdatToAnnexB(body)
+			annexB := e.decodeMDAT(body)
 			if len(annexB) == 0 {
 				// 两种格式都解析不出 NAL：绝不能静默丢帧继续，否则会出现「编码器看似正常、
 				// 实际每帧都被吞掉」的黑屏。令 Encode 收到错误，交给熔断器切下一个候选/回落 JPEG。
@@ -701,6 +705,50 @@ func parseHVCC(b []byte) (vps, sps, pps []byte) {
 	return vps, sps, pps
 }
 
+// mdatFormat 表示同一 FFmpeg 进程产出的 mdat 封装格式（在首帧无歧义确定后锁存）。
+type mdatFormat int
+
+const (
+	mdatFormatUnknown mdatFormat = iota
+	mdatFormatAVCC
+	mdatFormatAnnexB
+)
+
+func (e *ffmpegVideoEncoder) decodeMDAT(body []byte) []byte {
+	e.psMu.Lock()
+	fmtKind := e.mdatFmt
+	e.psMu.Unlock()
+
+	switch fmtKind {
+	case mdatFormatAnnexB:
+		if mdatStartsAnnexBAt(body) {
+			return body
+		}
+		if out, ok := avccToAnnexBStrictFor(body, e.family); ok {
+			return out
+		}
+		return nil
+	case mdatFormatAVCC:
+		if out, ok := avccToAnnexBStrict(body); ok {
+			return out
+		}
+		if mdatStartsAnnexB(body) || looksLikeAnnexBFor(body, e.family) {
+			return body
+		}
+		return nil
+	}
+
+	out, detected := mdatToAnnexBDetect(body, e.family)
+	if detected != mdatFormatUnknown {
+		e.psMu.Lock()
+		if e.mdatFmt == mdatFormatUnknown {
+			e.mdatFmt = detected
+		}
+		e.psMu.Unlock()
+	}
+	return out
+}
+
 // mdatToAnnexB 把 mdat 内容统一转成 Annex-B。
 // fMP4 的 mdat 通常是 AVCC/HVCC 长度前缀，但部分硬件编码器（远端实测 ffmpeg 4.1.9 +
 // hevc_vaapi/h264_vaapi，movflags=frag_every_frame）直接写 Annex-B 起始码。此时按长度
@@ -708,27 +756,32 @@ func parseHVCC(b []byte) (vps, sps, pps []byte) {
 // 表现为每帧 5 字节、永不关键帧、前端黑屏。
 //
 // 判定顺序：
-//  1. 以 4 字节起始码 (00 00 00 01) 开头 → 按 Annex-B 原样返回。这一条在字节层面
-//     与「首 NAL 长度恰为 1 的 AVCC」不可区分，故存在残余误判可能，见文件末尾那条
-//     用例的说明；生产编码器几乎不产出 1 字节首 NAL，风险可忽略。
-//  2. 以 3 字节起始码开头且形状像 Annex-B → 原样返回。这一条必须在 AVCC 解析**之前**：
-//     否则「00 00 01 41 + 321 字节 + 00 00 00 01 + 1 字节」这样的真 Annex-B 会被
-//     读成「首长度 0x141 恰好消费完中段、尾段长度 1」，整段按 AVCC 展开，首个 NAL 头
-//     被当成长度吃掉。长度门槛放宽到 ≥1 之后这种误判才成立，顺序必须相应对调。
-//  3. 否则按 AVCC 严格解析：必须**恰好消费完整个 mdat**。
-//  4. 都判不出返回 nil，由上层熔断回落 JPEG——宁可显式失败，也不能把一段畸形 AVCC
-//     原样透传成「合法」码流。
+//  1. 以 4 字节起始码 (00 00 00 01) 开头 → 按 Annex-B 原样返回。
+//  2. 严格按 AVCC/HVCC 长度前缀解析，且每个拆出的 NAL 首字节满足目标编码族的合法头校验
+//     → 展开返回。这样 256..511B 合法单 NAL 帧（长度前缀为 00 00 01 xx）不会被误判为
+//     3 字节 Annex-B 透传；同时「00 00 01 41 + 321×00 + 00 00 00 01 0A」这类真 Annex-B
+//     因拆出的首字节为 0x00（非合法 NAL 头）不会误命中 AVCC。
+//  3. 以 3 字节起始码开头且形状像合法 Annex-B → 原样返回。
+//  4. 最后兜底纯长度消费的 avccToAnnexBStrict（兼容少见非标准 NAL 类型），否则返回 nil。
 func mdatToAnnexB(mdat []byte) []byte {
+	out, _ := mdatToAnnexBDetect(mdat, "")
+	return out
+}
+
+func mdatToAnnexBDetect(mdat []byte, family string) ([]byte, mdatFormat) {
 	if mdatStartsAnnexB(mdat) {
-		return mdat
+		return mdat, mdatFormatAnnexB
 	}
-	if looksLikeAnnexB(mdat) {
-		return mdat
+	if out, ok := avccToAnnexBStrictFor(mdat, family); ok {
+		return out, mdatFormatAVCC
+	}
+	if looksLikeAnnexBFor(mdat, family) {
+		return mdat, mdatFormatAnnexB
 	}
 	if out, ok := avccToAnnexBStrict(mdat); ok {
-		return out
+		return out, mdatFormatAVCC
 	}
-	return nil
+	return nil, mdatFormatUnknown
 }
 
 // mdatStartsAnnexB 判断 mdat 是否以 4 字节 Annex-B 起始码开头。
@@ -736,22 +789,45 @@ func mdatStartsAnnexB(mdat []byte) bool {
 	return len(mdat) >= 4 && mdat[0] == 0 && mdat[1] == 0 && mdat[2] == 0 && mdat[3] == 1
 }
 
+// avccToAnnexBStrictFor 在严格消费整段 mdat 的基础上，要求拆出的每个 NAL 都具有合法
+// H.264/H.265 NAL 头，防止把 3 字节 Annex-B 起始码误读成长度前缀。
+func avccToAnnexBStrictFor(mdat []byte, family string) ([]byte, bool) {
+	out := make([]byte, 0, len(mdat)+16)
+	pos := 0
+	nals := 0
+	for pos+4 <= len(mdat) {
+		n := int(binary.BigEndian.Uint32(mdat[pos : pos+4]))
+		pos += 4
+		if n < 1 || n > len(mdat)-pos {
+			return nil, false
+		}
+		nal := mdat[pos : pos+n]
+		if !plausibleNALHeaderFor(nal, family) {
+			return nil, false
+		}
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, nal...)
+		pos += n
+		nals++
+	}
+	if pos != len(mdat) || nals == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
 // avccToAnnexBStrict 按 AVCC 长度前缀解析，只有整段恰好消费完、每个长度都 ≥1 字节
 // 且确实落在 mdat 内才算成功。
-//
-// 门槛不能定在「≥2 字节」：H.264 允许 1 字节 NAL（EOS/filler），若据此判失败，
-// 输入会落到下面的 Annex-B 兜底；而合法 AVCC 很容易同时满足「严格解析失败 + 形似
-// Annex-B」，被原样透传后下游按长度头切坏。
-//
-// 放宽到 ≥1 的代价：把「00 00 00 01 起头的真 Annex-B」读成长度 1 也会成功。但那种
-// 帧早已被 mdatToAnnexB 的第 1 条在进入本函数之前拦下并原样返回，不会走到这里。
 func avccToAnnexBStrict(mdat []byte) ([]byte, bool) {
+	if len(mdat) == 0 {
+		return nil, false
+	}
 	out := make([]byte, 0, len(mdat)+16)
 	pos := 0
 	for pos+4 <= len(mdat) {
 		n := int(binary.BigEndian.Uint32(mdat[pos : pos+4]))
 		pos += 4
-		if n < 1 || pos+n > len(mdat) {
+		if n < 1 || n > len(mdat)-pos {
 			return nil, false
 		}
 		out = append(out, 0, 0, 0, 1)
@@ -765,25 +841,11 @@ func avccToAnnexBStrict(mdat []byte) ([]byte, bool) {
 }
 
 // looksLikeAnnexB 判断一段 mdat 是否真是 Annex-B（用于 3 字节起始码开头的帧）。
-//
-// 两条同时成立才采纳：
-//   - 整段以起始码开头（3 或 4 字节）。Annex-B 帧按定义由起始码切分，首字节就是
-//     起始码；只在中间某处偶然出现 00 00 01 的输入（合法 AVCC 的长度前缀内部极
-//     常见）不足以说明它是 Annex-B。
-//   - 切出的每个 NAL 首字节都像合法的 H.264/H.265 头。
-//
-// 这条判据取代了旧版「mdat 里任意位置含 00 00 01 就原样返回」的兜底：后者会把合法
-// AVCC 误判成 Annex-B 原样透传，下游按长度头切分导致参数集/IDR 丢失——恰好是它
-// 想修的黑屏问题的镜像。
-//
-// 曾试图再加「NAL 覆盖到末尾」「起始码总长 ≥3」两条，但它们恒为真：splitAnnexBNALs
-// 返回的末段切片必然延伸到 len(mdat)，而 len(mdat) 减去各 NAL 长度之和恰好就是起始码
-// 总长，至少含入口那一个 3 字节码。写成判据只会让后来的维护者误以为多了一层防护。
-//
-// 残余盲区：整段以 00 00 00 01 开头时，前面的「4 字节起始码」判据已先命中，本函数
-// 不会被调用；那种输入若其实是「首 NAL 长度恰为 1」的 AVCC，会被原样按 Annex-B 处理。
-// 两者在字节上完全同形，无解。
 func looksLikeAnnexB(mdat []byte) bool {
+	return looksLikeAnnexBFor(mdat, "")
+}
+
+func looksLikeAnnexBFor(mdat []byte, family string) bool {
 	if !mdatStartsAnnexBAt(mdat) {
 		return false
 	}
@@ -792,7 +854,7 @@ func looksLikeAnnexB(mdat []byte) bool {
 		return false
 	}
 	for _, n := range nals {
-		if len(n) == 0 || !plausibleNALHeader(n) {
+		if len(n) == 0 || !plausibleNALHeaderFor(n, family) {
 			return false
 		}
 	}
@@ -807,21 +869,33 @@ func mdatStartsAnnexBAt(b []byte) bool {
 	return len(b) >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1
 }
 
-// plausibleNALHeader 粗判 NAL 首字节是否是合法的 H.264/H.265 头（两者编码不同，
-// 任一成立即可）。只用来区分「这段像不像 Annex-B」，不承担严格校验。
-//
-// H.264：首字节低 5 位是 nal_unit_type，1..12 是当前标准在用的类型（13..18 保留）。
-// H.265：首字节 bit1..6 是 nal_unit_type，合法值 0..40 且 41..47 为保留。
+// plausibleNALHeader 判断 NAL 首字节是否满足标准 H.264/H.265 语法约束：
+//   - forbidden_zero_bit（bit7）必须为 0；
+//   - H.264：nal_unit_type ∈ [1..12]；
+//   - H.265：nal_unit_type ∈ [0..40] 且第 2 字节 nuh_temporal_id_plus1 != 0（至少 2 字节）。
 func plausibleNALHeader(nal []byte) bool {
+	return plausibleNALHeaderFor(nal, "")
+}
+
+func plausibleNALHeaderFor(nal []byte, family string) bool {
 	if len(nal) == 0 {
 		return false
 	}
 	b := nal[0]
-	if t := b & 0x1f; t >= 1 && t <= 12 {
-		return true
+	if b&0x80 != 0 {
+		return false
 	}
-	if t := (b >> 1) & 0x3f; t <= 40 {
-		return true
+	if family != "h265" {
+		if t := b & 0x1f; t >= 1 && t <= 12 {
+			return true
+		}
+	}
+	if family != "h264" {
+		if len(nal) >= 2 && (nal[1]&0x07) != 0 {
+			if t := (b >> 1) & 0x3f; t <= 40 {
+				return true
+			}
+		}
 	}
 	return false
 }
