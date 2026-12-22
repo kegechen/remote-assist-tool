@@ -255,6 +255,19 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ("rat-deploy-" + [Guid]::NewGuid().
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 Info "临时目录：$work"
 
+$remoteDir = ''
+$code = 1
+try {
+if ($GhMirror -and $GhMirror -notmatch '^https://[^\s''"]+$') {
+    Die "GhMirror 必须是合法的 https:// URL：$GhMirror"
+}
+if ($RelayVersion -and $RelayVersion -ne 'latest' -and $RelayVersion -notmatch '^v\d+\.\d+\.\d+$') {
+    Die "RelayVersion 格式不合法（期望 latest 或 vX.Y.Z）：$RelayVersion"
+}
+if ($RelayRepo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+    Die "RelayRepo 格式不合法（期望 owner/repo）：$RelayRepo"
+}
+
 function Get-ReleaseTag($repo, $version) {
     if ($version -and $version -ne 'latest') { return $version }
     $res = Invoke-NativeQuiet 'gh' @('api', "repos/$repo/releases/latest", '--jq', '.tag_name')
@@ -278,7 +291,7 @@ function Get-AssetFromMirror($repo, $version, $asset, $want) {
     $path = Join-Path $work $asset
     Info "加速站下载 $asset（$GhMirror）"
     # curl.exe 不认 WinINET 设置，代理在这里显式传。
-    $curlArgs = @('--fail', '--location', '--silent', '--show-error', '--retry', '2',
+    $curlArgs = @('--fail', '--location', '--proto', '=https', '--proto-redir', '=https', '--silent', '--show-error', '--retry', '2',
         '--connect-timeout', '10', '--max-time', '900', '--output', $path)
     if ($Proxy) { $curlArgs += @('-x', $Proxy) }
     $curlArgs += $url
@@ -375,9 +388,6 @@ function Quote-Sh([string]$s) {
     return $q + $s.Replace($q, $esc) + $q
 }
 
-$remoteDir = ''
-$code = 1
-try {
     # 在远端用 mktemp -d 创建独占 0700 目录（显式模板 /tmp/rat-deploy.XXXXXX，不受 $TMPDIR 影响）。
     $mkRes = Invoke-NativeQuiet 'ssh' ($sshArgs + @('--', $sshTarget, 'umask 077 && mktemp -d /tmp/rat-deploy.XXXXXX'))
     if ($mkRes.Code -ne 0 -or -not $mkRes.Output) { Die '创建远端临时目录失败' }
@@ -404,7 +414,7 @@ try {
             $old = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
-                $tsKey | & ssh @sshArgs $sshTarget "umask 077 && install -m 0600 /dev/stdin $(Quote-Sh $remoteKey)" 2>$null | Out-Null
+                $tsKey | & ssh @sshArgs -- $sshTarget "umask 077 && install -m 0600 /dev/stdin $(Quote-Sh $remoteKey)" 2>$null | Out-Null
                 $keyCode = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $old
@@ -445,7 +455,7 @@ try {
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & ssh @sshArgs -t $sshTarget $verifyAndRun
+        & ssh @sshArgs -t -- $sshTarget $verifyAndRun
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $old
@@ -453,7 +463,7 @@ try {
 } finally {
     # 无论成功、失败还是 Ctrl+C 中断，必定清理远端临时目录（含 auth key）与本机临时目录。
     if ($remoteDir -match '^/tmp/rat-deploy\.[A-Za-z0-9]{6}$') {
-        $null = Invoke-NativeQuiet 'ssh' ($sshArgs + @($sshTarget, "rm -rf $(Quote-Sh $remoteDir)"))
+        $null = Invoke-NativeQuiet 'ssh' ($sshArgs + @('--', $sshTarget, "rm -rf $(Quote-Sh $remoteDir)"))
     }
     if (-not $KeepWorkDir -and (Test-Path -LiteralPath $work)) {
         Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

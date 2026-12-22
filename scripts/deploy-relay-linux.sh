@@ -180,22 +180,34 @@ check_exec_value() {
     esac
 }
 [ -n "$DIRECTORY_URL" ] || fail "--directory-url 不能为空"
-case "$DIRECTORY_URL" in
-    https://*|http://*) ;;
-    *) fail "--directory-url 必须是 http(s):// URL: $DIRECTORY_URL" ;;
-esac
+if ! [[ "$DIRECTORY_URL" =~ ^https://[^/[:space:]]+ ]]; then
+    fail "--directory-url 必须是包含主机名的 https:// URL: $DIRECTORY_URL"
+fi
 check_exec_value "--directory-url" "$DIRECTORY_URL"
 check_exec_value "--advertise-stun" "$ADVERTISE_STUN"
+if [ -n "$GH_MIRROR" ]; then
+    if ! [[ "$GH_MIRROR" =~ ^https://[^/[:space:]]+ ]]; then
+        fail "--gh-mirror 必须是包含主机名的 https:// URL: $GH_MIRROR"
+    fi
+    check_exec_value "--gh-mirror" "$GH_MIRROR"
+fi
+if [ -n "$RELAY_VERSION" ] && [ "$RELAY_VERSION" != "latest" ]; then
+    if ! [[ "$RELAY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        fail "--relay-version 格式不合法（期望 latest 或 vX.Y.Z）: $RELAY_VERSION"
+    fi
+fi
 
 [ -n "$NODE_NAME" ] || NODE_NAME="$(hostname | cut -d. -f1)"
 check_no_space_or_glob() {
     local name="$1" v="$2"
     case "$v" in
-        *[[:space:]]*|*'*'*|*'?'*|*'['*|*']'*)
-            fail "${name} 不能包含空白或通配符: ${v}" ;;
+        *[[:space:]]*|*'*'*|*'?'*|*'['*|*']'*|*\"*|*\'*|-*)
+            fail "${name} 不能包含空白、引号、通配符或以 - 开头: ${v}" ;;
     esac
 }
-check_no_space_or_glob "节点名/运营者/地区" "$NODE_NAME$OPERATOR$REGION"
+check_no_space_or_glob "节点名" "$NODE_NAME"
+[ -z "$OPERATOR" ] || check_no_space_or_glob "运营者" "$OPERATOR"
+[ -z "$REGION" ] || check_no_space_or_glob "地区" "$REGION"
 if [ -n "$TS_HOSTNAME" ]; then
     case "$TS_HOSTNAME" in
         *[[:space:]]*|-*) fail "--ts-hostname 不能包含空白或以 - 开头: ${TS_HOSTNAME}" ;;
@@ -474,14 +486,18 @@ if ! id -u "$RELAY_USER" >/dev/null 2>&1; then
 fi
 
 # 老节点从 User=root 降权迁移到 User=relay 时，必须先停掉旧 root 进程再 chown：
-# 否则旧进程在随后的 systemctl restart 优雅关停时，会通过新建 0600 临时文件 + rename
-# 把 blocklist.json / ext-events/meta.json 改回 root:root (0600)，新 relay 进程启动立刻权限不足。
-if systemctl is-active --quiet relay.service 2>/dev/null; then
-    _cur_relay_user="$(systemctl show -p User --value relay.service 2>/dev/null || true)"
-    if [ "$_cur_relay_user" != "$RELAY_USER" ]; then
-        info "检测到旧 relay.service 以 ${_cur_relay_user:-root} 运行，先停服再迁移目录属主至 ${RELAY_USER}"
-        systemctl stop relay.service
-    fi
+# 无论旧服务处于 active 还是 activating/reloading（如崩溃重启窗口），只要已加载且 User!=relay
+# 就无条件停稳后再 chown，防止旧 root 进程在重启瞬间把 blocklist.json/meta.json 写回 root:root (0600)。
+_load_state="$(systemctl show -p LoadState --value relay.service 2>/dev/null || true)"
+_active_state="$(systemctl show -p ActiveState --value relay.service 2>/dev/null || true)"
+_cur_relay_user="$(systemctl show -p User --value relay.service 2>/dev/null || true)"
+if [ "$_load_state" = "loaded" ] && [ "$_cur_relay_user" != "$RELAY_USER" ]; then
+    case "$_active_state" in
+        active|activating|reloading)
+            info "检测到旧 relay.service (${_active_state}) 以 ${_cur_relay_user:-root} 运行，先停服再迁移目录属主至 ${RELAY_USER}"
+            systemctl stop relay.service
+            ;;
+    esac
 fi
 
 # ---------- TLS 证书（绝不覆盖） ----------
@@ -516,6 +532,29 @@ if [ -n "$ADVERTISE_STUN" ]; then
     RELAY_ARGS="${RELAY_ARGS} --advertise-stun ${ADVERTISE_STUN}"
 fi
 
+RELAY_UNIT_CHANGED=0
+RELAY_UNIT_BACKUP="${TMP_DIR}/relay.service.prev"
+
+rollback_relay_on_failure() {
+    local reason="$1"
+    local rolled=0
+    if [ "${RELAY_BINARY_CHANGED:-0}" -eq 1 ] && [ -x "${RELAY_DIR}/relay.prev" ]; then
+        warn "${reason}；正在自动回滚二进制至 ${RELAY_DIR}/relay.prev"
+        mv -f "${RELAY_DIR}/relay.prev" "${RELAY_DIR}/relay"
+        rolled=1
+    fi
+    if [ "${RELAY_UNIT_CHANGED:-0}" -eq 1 ] && [ -f "$RELAY_UNIT_BACKUP" ]; then
+        warn "正在恢复旧 systemd unit /etc/systemd/system/relay.service"
+        install -m 0644 "$RELAY_UNIT_BACKUP" /etc/systemd/system/relay.service
+        systemctl daemon-reload || true
+        rolled=1
+    fi
+    if [ "$rolled" -eq 1 ]; then
+        systemctl restart relay.service || true
+    fi
+    fail "${reason}"
+}
+
 # 单元内容没变且服务在跑就不重启：重启会掐断正在进行的协助会话。
 # $2=1 表示二进制刚被替换过，必须重启才能跑上新程序。
 install_unit() {
@@ -523,21 +562,39 @@ install_unit() {
     tmp="$(mktemp "$TMP_DIR/unit.XXXXXX")"
     cat >"$tmp"
     if ! cmp -s "$tmp" "/etc/systemd/system/${name}" || [ "$force" -eq 1 ]; then
+        if [ "$name" = "relay.service" ] && [ -f "/etc/systemd/system/${name}" ]; then
+            cp -f "/etc/systemd/system/${name}" "$RELAY_UNIT_BACKUP"
+        fi
         if [ "$force" -eq 1 ] && cmp -s "$tmp" "/etc/systemd/system/${name}" 2>/dev/null; then
             info "${name} 二进制已更新，重启服务"
         else
             info "更新 ${name} 并重启"
+            if [ "$name" = "relay.service" ]; then
+                RELAY_UNIT_CHANGED=1
+            fi
         fi
         install -m 0644 "$tmp" "/etc/systemd/system/${name}"
         rm -f "$tmp"
         systemctl daemon-reload
         systemctl enable "$name" >/dev/null
-        systemctl restart "$name"
+        if ! systemctl restart "$name"; then
+            if [ "$name" = "relay.service" ]; then
+                rollback_relay_on_failure "systemctl restart ${name} 失败，查看 journalctl -u relay -n 100"
+            fi
+            fail "systemctl restart ${name} 失败"
+        fi
     else
         rm -f "$tmp"
         info "${name} 没有变化，保持运行"
         systemctl enable "$name" >/dev/null
-        systemctl is-active --quiet "$name" || systemctl start "$name"
+        if ! systemctl is-active --quiet "$name"; then
+            if ! systemctl start "$name"; then
+                if [ "$name" = "relay.service" ]; then
+                    rollback_relay_on_failure "systemctl start ${name} 失败，查看 journalctl -u relay -n 100"
+                fi
+                fail "systemctl start ${name} 失败"
+            fi
+        fi
     fi
 }
 
@@ -574,10 +631,10 @@ for _ in $(seq 1 30); do
     fi
     sleep 1
 done
-[ -s "${STATE_DIR}/ext-api.key" ] || fail "relay 未生成 ${STATE_DIR}/ext-api.key，查看 journalctl -u relay"
+[ -s "${STATE_DIR}/ext-api.key" ] || rollback_relay_on_failure "relay 未生成 ${STATE_DIR}/ext-api.key，查看 journalctl -u relay"
 # 升级已有节点时 ext-api.key 早已存在：再等 2 秒确认 Type=simple 进程稳定存活，不把崩溃重启循环判成功。
 sleep 2
-systemctl is-active --quiet relay.service || fail "relay 启动失败，查看 journalctl -u relay -n 100"
+systemctl is-active --quiet relay.service || rollback_relay_on_failure "relay 启动失败，查看 journalctl -u relay -n 100"
 info "relay 已运行：TCP ${RELAY_LISTEN}"
 
 # ---------- Tailscale ----------
@@ -586,9 +643,21 @@ tailscale_ip() { tailscale ip -4 2>/dev/null | head -n1 || true; }
 if [ "$SKIP_TAILSCALE" -eq 0 ]; then
     if ! command -v tailscale >/dev/null 2>&1; then
         info "安装 Tailscale"
-        curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
+        _ts_os="debian"
+        _ts_codename="bookworm"
+        if [ -r /etc/os-release ]; then
+            # shellcheck disable=SC1091
+            . /etc/os-release
+            case "${ID:-}" in
+                ubuntu|debian) _ts_os="$ID" ;;
+            esac
+            if [ -n "${VERSION_CODENAME:-}" ]; then
+                _ts_codename="$VERSION_CODENAME"
+            fi
+        fi
+        curl -fsSL "https://pkgs.tailscale.com/stable/${_ts_os}/${_ts_codename}.noarmor.gpg" \
             -o /usr/share/keyrings/tailscale-archive-keyring.gpg
-        curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.tailscale-keyring.list \
+        curl -fsSL "https://pkgs.tailscale.com/stable/${_ts_os}/${_ts_codename}.tailscale-keyring.list" \
             -o /etc/apt/sources.list.d/tailscale.list
         apt-get update -qq
         apt-get install -y -qq tailscale
