@@ -48,8 +48,11 @@ func TestEnableTcbPrivilegeNotFalsePositive(t *testing.T) {
 	if tokenOwnsPrivilege(t, "SeTcbPrivilege") {
 		t.Skip("当前进程令牌确实持有 SeTcbPrivilege（如 LocalSystem），跳过普通权限假阳性校验")
 	}
-	if enableTcbPrivilege() {
-		t.Fatal("当前进程不持有 SeTcbPrivilege，但 enableTcbPrivilege() 返回 true（假阳性）")
+	if present, enabled := tokenHasTcbPrivilege(); present || enabled {
+		t.Fatalf("当前进程不持有 SeTcbPrivilege，但 tokenHasTcbPrivilege() 返回 present=%v enabled=%v（假阳性）", present, enabled)
+	}
+	if setTcbPrivilege(true) {
+		t.Fatal("当前进程不持有 SeTcbPrivilege，但 setTcbPrivilege(true) 返回 true（假阳性）")
 	}
 }
 

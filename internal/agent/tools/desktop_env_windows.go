@@ -2,7 +2,12 @@
 
 package tools
 
-import "strings"
+import (
+	"errors"
+	"strings"
+
+	"golang.org/x/sys/windows"
+)
 
 // 图形会话环境探测：让 Agent 在锁屏/无头时立刻知道「不是自己点错了」，改走 exec。
 //   - interactive：当前输入桌面是 Default（正常可截屏/注入）；
@@ -17,14 +22,24 @@ const deskReadObjects = 0x0001
 // winDesktopEnv 返回 "interactive" | "locked" | "headless"。
 func winDesktopEnv() string {
 	// 先看进程所在窗口站：服务/会话 0 不在 WinSta0，一定没有可截的交互桌面。
+	inWinSta0 := false
 	if ws, _, _ := pGetProcessWindowSta.Call(); ws != 0 {
-		if name := desktopName(ws); name != "" && !strings.EqualFold(name, "WinSta0") {
+		name := desktopName(ws)
+		if name != "" && !strings.EqualFold(name, "WinSta0") {
 			return "headless"
 		}
+		if strings.EqualFold(name, "WinSta0") {
+			inWinSta0 = true
+		}
 	}
-	h, _, _ := pOpenInputDesktop.Call(0, 0, deskReadObjects)
+	h, _, e := pOpenInputDesktop.Call(0, 0, deskReadObjects)
 	if h == 0 {
-		// 打不开输入桌面：有前台窗口说明是安全桌面挡住了（锁屏/UAC），否则就是无头。
+		// 在 WinSta0 交互窗口站中，非 LocalSystem 进程遇锁屏/UAC 安全桌面时 OpenInputDesktop
+		// 返回 ERROR_ACCESS_DENIED 且 GetForegroundWindow() 恒为 NULL，直接判 locked。
+		if inWinSta0 && errors.Is(e, windows.ERROR_ACCESS_DENIED) {
+			return "locked"
+		}
+		// 其余错误下若有前台窗口也视为被安全桌面遮挡，否则为无头。
 		if fg, _, _ := pGetForegroundWindow.Call(); fg != 0 {
 			return "locked"
 		}

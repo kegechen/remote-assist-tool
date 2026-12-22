@@ -266,13 +266,13 @@ func winCaptureAutoHint(display int) (*image.RGBA, image.Rectangle, *image.RGBA,
 	if err != nil {
 		return nil, rect, nil, image.Rectangle{}, err
 	}
-	if img, prev, dirty, ok := dxgiCaptureHint(display, rect); ok {
-		return img, rect, prev, dirty, nil
+	if img, gotRect, prev, dirty, ok := dxgiCaptureHint(display, rect); ok {
+		return img, gotRect, prev, dirty, nil
 	}
 	dxgiStats.gdiFrames.Add(1)
 	img, r, err := winCapture(display)
 	if err == nil {
-		dxgiSeed(display, rect, img)
+		dxgiSeed(display, r, img)
 	}
 	return img, r, nil, image.Rectangle{}, err
 }
@@ -288,11 +288,11 @@ func dxgiSeed(display int, rect image.Rectangle, img *image.RGBA) {
 }
 
 func dxgiCapture(display int, rect image.Rectangle) (*image.RGBA, bool) {
-	img, _, _, ok := dxgiCaptureHint(display, rect)
+	img, _, _, _, ok := dxgiCaptureHint(display, rect)
 	return img, ok
 }
 
-func dxgiCaptureHint(display int, rect image.Rectangle) (*image.RGBA, *image.RGBA, image.Rectangle, bool) {
+func dxgiCaptureHint(display int, rect image.Rectangle) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, bool) {
 	dxgiMu.Lock()
 	defer dxgiMu.Unlock()
 	d := dxgiDisplays[display]
@@ -306,20 +306,24 @@ func dxgiCaptureHint(display int, rect image.Rectangle) (*image.RGBA, *image.RGB
 	}
 	if d.dup.nil() {
 		if time.Now().Before(d.retryAt) {
-			return nil, nil, image.Rectangle{}, false
+			return nil, rect, nil, image.Rectangle{}, false
 		}
 		if err := d.init(rect); err != nil {
 			d.fail(err)
-			return nil, nil, image.Rectangle{}, false
+			return nil, rect, nil, image.Rectangle{}, false
 		}
 	}
 	img, prev, dirty, err := d.grabHint()
 	if errors.Is(err, errDXTimeoutNoCache) {
-		return nil, nil, image.Rectangle{}, false // 首帧即超时：本次用 GDI，不算失败
+		return nil, rect, nil, image.Rectangle{}, false // 首帧即超时：本次用 GDI，不算失败
 	}
-	if errors.Is(err, errDXAccessLost) { // 分辨率切换/UAC/锁屏：立即重建一次
+	if errors.Is(err, errDXAccessLost) { // 分辨率切换/UAC/锁屏：先清过期显示器缓存再用最新矩形重建
 		d.close()
 		d.last = nil
+		invalidateMonitorCache()
+		if freshRect, rerr := monitorRect(display); rerr == nil {
+			rect = freshRect
+		}
 		if e := d.init(rect); e == nil {
 			img, prev, dirty, err = d.grabHint()
 		} else {
@@ -328,12 +332,12 @@ func dxgiCaptureHint(display int, rect image.Rectangle) (*image.RGBA, *image.RGB
 	}
 	if err != nil {
 		if errors.Is(err, errDXTimeoutNoCache) {
-			return nil, nil, image.Rectangle{}, false
+			return nil, rect, nil, image.Rectangle{}, false
 		}
 		d.fail(err)
-		return nil, nil, image.Rectangle{}, false
+		return nil, rect, nil, image.Rectangle{}, false
 	}
-	return img, prev, dirty, true
+	return img, rect, prev, dirty, true
 }
 
 // fail 释放资源并安排 dxgiRetryInterval 之后才重试。

@@ -21,12 +21,17 @@ import (
 // 与 winText 一样必须在 winInputLane 上执行（输入桌面 + 串行化键鼠）。
 
 var (
-	pOpenClipboard        = user32.NewProc("OpenClipboard")
-	pCloseClipboard       = user32.NewProc("CloseClipboard")
-	pEmptyClipboard       = user32.NewProc("EmptyClipboard")
-	pGetClipboardData     = user32.NewProc("GetClipboardData")
-	pSetClipboardData     = user32.NewProc("SetClipboardData")
-	pEnumClipboardFormats = user32.NewProc("EnumClipboardFormats")
+	pOpenClipboard              = user32.NewProc("OpenClipboard")
+	pCloseClipboard             = user32.NewProc("CloseClipboard")
+	pEmptyClipboard             = user32.NewProc("EmptyClipboard")
+	pGetClipboardData           = user32.NewProc("GetClipboardData")
+	pSetClipboardData           = user32.NewProc("SetClipboardData")
+	pEnumClipboardFormats       = user32.NewProc("EnumClipboardFormats")
+	pRegisterClipboardFormatW   = user32.NewProc("RegisterClipboardFormatW")
+	pGetClipboardSequenceNumber = user32.NewProc("GetClipboardSequenceNumber")
+
+	// errPasteModifierStuck 表示粘贴中途发生失败且修饰键未能成功抬起：禁止调用方立刻回退逐字注入。
+	errPasteModifierStuck = errors.New("paste aborted with held modifier key")
 
 	clipKernel32  = windows.NewLazySystemDLL("kernel32.dll")
 	pGlobalAlloc  = clipKernel32.NewProc("GlobalAlloc")
@@ -93,8 +98,36 @@ func readClipboardTextOpen() (string, bool) {
 	return syscall.UTF16ToString(buf), true
 }
 
-// setClipboardTextOpen 在已打开的剪贴板上清空并写入 s（CF_UNICODETEXT）。
-func setClipboardTextOpen(s string) error {
+// setClipboardDWORDFormat 写入剪贴板 4 字节 DWORD 标记格式（用于告知 Windows 剪贴板历史、
+// 云同步与第三方监听程序排除本次临时粘贴内容，避免密码/命令泄漏进 Win+V 历史）。
+func setClipboardDWORDFormat(name string, val uint32) {
+	pName, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return
+	}
+	fmtID, _, _ := pRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(pName)))
+	if fmtID == 0 {
+		return
+	}
+	h, _, _ := pGlobalAlloc.Call(gmemMoveable, 4)
+	if h == 0 {
+		return
+	}
+	p, _, _ := pGlobalLock.Call(h)
+	if p == 0 {
+		pGlobalFree.Call(h)
+		return
+	}
+	*(*uint32)(clipPtrFromUintptr(p)) = val
+	pGlobalUnlock.Call(h)
+	if r, _, _ := pSetClipboardData.Call(fmtID, h); r == 0 {
+		pGlobalFree.Call(h)
+	}
+}
+
+// setClipboardTextOpen 在已打开的剪贴板上清空并写入 s（CF_UNICODETEXT）；
+// excludeHistory 为 true 时附带 Windows 剪贴板历史与云同步排除标记。
+func setClipboardTextOpen(s string, excludeHistory bool) error {
 	u := utf16.Encode([]rune(s))
 	size := (len(u) + 1) * 2
 	h, _, e := pGlobalAlloc.Call(gmemMoveable, uintptr(size))
@@ -115,12 +148,17 @@ func setClipboardTextOpen(s string) error {
 		pGlobalFree.Call(h)
 		return fmt.Errorf("SetClipboardData: %v", e)
 	}
+	if excludeHistory {
+		setClipboardDWORDFormat("CanIncludeInClipboardHistory", 0)
+		setClipboardDWORDFormat("CanUploadToCloudClipboard", 0)
+		setClipboardDWORDFormat("ExcludeClipboardContentFromMonitorProcessing", 1)
+	}
 	// SetClipboardData 成功后内存所有权归系统，不得再 GlobalFree。
 	return nil
 }
 
 // winPasteText 写入剪贴板 → 发 Ctrl+V → 恢复原剪贴板文本。
-// 返回 nil 表示粘贴键已成功发出；返回错误时剪贴板保持原样，调用方退回逐字注入。
+// 返回 nil 表示粘贴键已成功发出；返回错误时剪贴板尽量保持原样，调用方按需退回逐字注入。
 func winPasteText(s string) error {
 	if err := openClipboardRetry(); err != nil {
 		return err
@@ -151,40 +189,70 @@ func winPasteText(s string) error {
 			return errors.New("cannot read existing clipboard text")
 		}
 	}
-	err := setClipboardTextOpen(s)
-	pCloseClipboard.Call()
+	err := setClipboardTextOpen(s, true)
 	if err != nil {
+		// setClipboardTextOpen 在 SetClipboardData 之前已调 EmptyClipboard，失败时立即尝试恢复原文本。
+		if hadText {
+			_ = setClipboardTextOpen(prev, false)
+		}
+		pCloseClipboard.Call()
 		return err
 	}
+	writtenSeq, _, _ := pGetClipboardSequenceNumber.Call()
+	pCloseClipboard.Call()
+
+	// 记录已按下的键栈：任一步失败时逆序释放所有仍按住的键（修复此前 step.up==false 时漏抬 Control 的缺陷）。
+	var held []string
 	var sendErr error
+	stuckMod := false
 	for _, step := range []struct {
 		key string
 		up  bool
 	}{{"control", false}, {"v", false}, {"v", true}, {"control", true}} {
 		if err := winKey(step.key, step.up); err != nil {
-			if step.up {
-				// 抬起失败也要尽量把 Control 松开，避免修饰键卡住；错误带出去让上层回退逐字
-				// 注入前至少键位状态干净。
-				_ = winKey("control", true)
-			}
 			sendErr = err
 			break
 		}
+		if !step.up {
+			held = append(held, step.key)
+		} else if len(held) > 0 && held[len(held)-1] == step.key {
+			held = held[:len(held)-1]
+		}
+	}
+	for i := len(held) - 1; i >= 0; i-- {
+		k := held[i]
+		if relErr := winKey(k, true); relErr != nil {
+			// 补抬仍失败：登记进全局防卡键账本，由会话/退出兜底释放，并禁止回退 winText 在按住修饰键下乱发字符。
+			noteKeyDown(k)
+			if isModifierKey(k) {
+				stuckMod = true
+			}
+		}
 	}
 	restore := func() {
+		// 仅当剪贴板序号未变化时才恢复，避免在 120ms 窗口内覆盖用户新复制的内容。
+		curSeq, _, _ := pGetClipboardSequenceNumber.Call()
+		if writtenSeq != 0 && curSeq != writtenSeq {
+			return
+		}
 		if oerr := openClipboardRetry(); oerr != nil {
 			return
 		}
-		if hadText {
-			_ = setClipboardTextOpen(prev)
-		} else {
-			pEmptyClipboard.Call()
+		curSeq, _, _ = pGetClipboardSequenceNumber.Call()
+		if writtenSeq == 0 || curSeq == writtenSeq {
+			if hadText {
+				_ = setClipboardTextOpen(prev, false)
+			} else {
+				pEmptyClipboard.Call()
+			}
 		}
 		pCloseClipboard.Call()
 	}
 	if sendErr != nil {
-		// 粘贴没发出去（或发了一半）：立刻恢复原剪贴板，再上报错误让上层逐字注入。
 		restore()
+		if stuckMod {
+			return fmt.Errorf("%w: %v", errPasteModifierStuck, sendErr)
+		}
 		return sendErr
 	}
 	time.Sleep(clipboardPasteSettle)

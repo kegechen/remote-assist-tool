@@ -101,10 +101,11 @@ func resolveSASCall(policy uint64, policyErr error, hasTcb, hasUIAccess bool) (u
 }
 
 // winSendSAS 请求 winlogon 合成一次 Ctrl+Alt+Del。
+// 遵循最小特权原则：先只读检查是否持有 SeTcbPrivilege 与策略位掩码，仅在真正调用 SendSAS
+// 的瞬间临时启用，调用结束立即在 defer 中关闭，避免进程及派生子进程永久携带最高特权。
 func winSendSAS() error {
 	policy, policyErr := softwareSASGeneration()
-	// 先尝试启用 SeTcbPrivilege（LocalSystem 令牌默认持有但处于 Disabled 状态），再结合策略位掩码校验。
-	hasTcb := enableTcbPrivilege()
+	hasTcb, wasEnabled := tokenHasTcbPrivilege()
 	hasUI := false
 	if !hasTcb {
 		hasUI = tokenHasUIAccess()
@@ -124,9 +125,85 @@ func winSendSAS() error {
 	if sasShouldThrottle(time.Now()) {
 		return nil
 	}
+	if asUser == 0 && !wasEnabled {
+		if !setTcbPrivilege(true) {
+			return errors.New("启用 SeTcbPrivilege 失败")
+		}
+		defer setTcbPrivilege(false)
+	}
 	// Win32 原型为 VOID WINAPI SendSAS(BOOL AsUser)，无返回值；不得拿 RAX 残留值判成败。
 	_, _, _ = proc.Call(asUser)
 	return nil
+}
+
+// tokenHasTcbPrivilege 只读查询当前进程令牌是否持有 SeTcbPrivilege（以及它是否本来就已启用）。
+func tokenHasTcbPrivilege() (present, enabled bool) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return false, false
+	}
+	defer tok.Close()
+	luid, err := tokenLUID(tok, "SeTcbPrivilege")
+	if err != nil {
+		return false, false
+	}
+	var need uint32
+	_ = windows.GetTokenInformation(tok, windows.TokenPrivileges, nil, 0, &need)
+	if need == 0 {
+		return false, false
+	}
+	buf := make([]byte, need)
+	if err := windows.GetTokenInformation(tok, windows.TokenPrivileges, &buf[0], need, &need); err != nil {
+		return false, false
+	}
+	tp := (*windows.Tokenprivileges)(unsafe.Pointer(&buf[0]))
+	if tp.PrivilegeCount == 0 {
+		return false, false
+	}
+	privs := unsafe.Slice(&tp.Privileges[0], tp.PrivilegeCount)
+	for _, p := range privs {
+		if p.Luid == luid {
+			return true, p.Attributes&windows.SE_PRIVILEGE_ENABLED != 0
+		}
+	}
+	return false, false
+}
+
+// setTcbPrivilege 在当前进程令牌上启用或关闭 SeTcbPrivilege。
+func setTcbPrivilege(enable bool) bool {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(
+		windows.CurrentProcess(),
+		windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY,
+		&tok,
+	); err != nil {
+		return false
+	}
+	defer tok.Close()
+	luid, err := tokenLUID(tok, "SeTcbPrivilege")
+	if err != nil {
+		return false
+	}
+	var attrs uint32
+	if enable {
+		attrs = windows.SE_PRIVILEGE_ENABLED
+	}
+	tp := windows.Tokenprivileges{
+		PrivilegeCount: 1,
+		Privileges: [1]windows.LUIDAndAttributes{{
+			Luid:       luid,
+			Attributes: attrs,
+		}},
+	}
+	r1, _, e1 := pAdjustPrivs.Call(
+		uintptr(tok),
+		0,
+		uintptr(unsafe.Pointer(&tp)),
+		0,
+		0,
+		0,
+	)
+	return r1 != 0 && e1 == windows.ERROR_SUCCESS
 }
 
 // tokenHasUIAccess 查询当前进程令牌是否开启 TokenUIAccess（SendSAS(TRUE) 的硬门槛）。
@@ -148,41 +225,6 @@ func tokenHasUIAccess() bool {
 		return false
 	}
 	return uiAccess != 0
-}
-
-// enableTcbPrivilege 尝试在当前进程令牌上启用 SeTcbPrivilege（已是 LocalSystem 时
-// 该权限默认存在但未启用）。必须使用 TOKEN_ADJUST_PRIVILEGES 打开令牌，并严格校验
-// GetLastError() == ERROR_SUCCESS，避免把 ERROR_NOT_ALL_ASSIGNED 误判为成功。
-func enableTcbPrivilege() bool {
-	var tok windows.Token
-	if err := windows.OpenProcessToken(
-		windows.CurrentProcess(),
-		windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY,
-		&tok,
-	); err != nil {
-		return false
-	}
-	defer tok.Close()
-	luid, err := tokenLUID(tok, "SeTcbPrivilege")
-	if err != nil {
-		return false
-	}
-	tp := windows.Tokenprivileges{
-		PrivilegeCount: 1,
-		Privileges: [1]windows.LUIDAndAttributes{{
-			Luid:       luid,
-			Attributes: windows.SE_PRIVILEGE_ENABLED,
-		}},
-	}
-	r1, _, e1 := pAdjustPrivs.Call(
-		uintptr(tok),
-		0,
-		uintptr(unsafe.Pointer(&tp)),
-		0,
-		0,
-		0,
-	)
-	return r1 != 0 && e1 == windows.ERROR_SUCCESS
 }
 
 // tokenLUID 查询指定权限名对应的 LUID；未持有该权限时返回错误。

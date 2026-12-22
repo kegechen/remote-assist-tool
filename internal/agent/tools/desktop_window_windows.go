@@ -34,6 +34,7 @@ var (
 	pAttachThreadInput    = user32.NewProc("AttachThreadInput")
 	pGetWindowThreadPID   = user32.NewProc("GetWindowThreadProcessId")
 	pIsWindow             = user32.NewProc("IsWindow")
+	pIsHungAppWindow      = user32.NewProc("IsHungAppWindow")
 
 	dwmapi                 = windows.NewLazySystemDLL("dwmapi.dll")
 	pDwmGetWindowAttribute = dwmapi.NewProc("DwmGetWindowAttribute")
@@ -182,6 +183,10 @@ func winFocusWindow(id string) error {
 func attachToForeground() uintptr {
 	fg, _, _ := pGetForegroundWindow.Call()
 	if fg == 0 {
+		return 0
+	}
+	// 前台窗口已无响应时严禁 AttachThreadInput，否则会合并输入队列拖死全局唯一的 winInputLane。
+	if hung, _, _ := pIsHungAppWindow.Call(fg); hung != 0 {
 		return 0
 	}
 	// GetWindowThreadProcessId 返回线程 id（第一个返回值）。

@@ -529,8 +529,13 @@ func platformDesktopOps() *DesktopOps {
 			winInputLane.do(func() {
 				// 长文本/多行/非 ASCII 走剪贴板粘贴（粘完恢复原内容）；粘贴不可用（剪贴板被
 				// 非文本占用、打开失败、粘贴键失败）时退回逐字 SendInput，保证总能输入。
-				if shouldPasteText(s) && winPasteText(s) == nil {
-					return
+				if shouldPasteText(s) {
+					if perr := winPasteText(s); perr == nil {
+						return
+					} else if errors.Is(perr, errPasteModifierStuck) {
+						err = perr
+						return
+					}
 				}
 				err = winText(s)
 			})
