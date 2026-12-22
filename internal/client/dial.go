@@ -228,11 +228,16 @@ func dialRelayAddr(parent context.Context, addr, mode string, tlsConfig *tls.Con
 				abandonLoser()
 				return tcpConn, TransportTCP, failed[TransportQUIC], nil
 			case <-ctx.Done():
-				// 宽限期内调用方取消了：立即放弃（不等宽限到点，也不交出没人要的连接）。
 				cancel()
-				tcpConn.Close()
+				// 仅当调用方主动取消 parent 时才放弃已连通的 TCP；若只是内部 dialTimeout 到期，
+				// 则交出健康的 TCP 连接，不白白丢弃已连上的传输。
+				if parent.Err() != nil {
+					tcpConn.Close()
+					abandonLoser()
+					return nil, "", nil, parent.Err()
+				}
 				abandonLoser()
-				return nil, "", nil, ctx.Err()
+				return tcpConn, TransportTCP, failed[TransportQUIC], nil
 			}
 		} else {
 			r = <-results
@@ -264,6 +269,9 @@ func dialRelayAddr(parent context.Context, addr, mode string, tlsConfig *tls.Con
 		case TransportQUIC:
 			settleLoser()
 			if tcpConn != nil {
+				// TCP 在之前已经连通且进入宽限等待：显式标记 errTCPAlsoConnected，
+				// 避免 logTransport 见 failed[TCP]==nil 误报「TCP 不可达，已改用 QUIC」。
+				failed[TransportTCP] = errTCPAlsoConnected
 				tcpConn.Close()
 			}
 			return r.conn, TransportQUIC, failed[TransportTCP], nil
@@ -280,21 +288,6 @@ func dialRelayAddr(parent context.Context, addr, mode string, tlsConfig *tls.Con
 		}
 	}
 	return nil, "", nil, errors.Join(errs...)
-}
-
-// closeLosers 在后台收齐竞速中还没返回的 pending 路结果：它们可能稍后也握手成功，
-// 关掉，不泄漏连接。
-func closeLosers(results <-chan dialResult, pending int) {
-	if pending <= 0 {
-		return
-	}
-	go func() {
-		for i := 0; i < pending; i++ {
-			if lost := <-results; lost.conn != nil {
-				abortConn(lost.conn)
-			}
-		}
-	}()
 }
 
 // dialOneFunc 是 dialRelayAddr 拨每一路用的函数，测试替换它来观察拨了哪几路。

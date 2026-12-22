@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"math/rand/v2"
 	"net"
@@ -451,5 +452,40 @@ func TestDatagramCapabilityFollowsTransport(t *testing.T) {
 	}
 	if err := tc.SendDatagram([]byte("x")); err == nil {
 		t.Fatal("TCP 连接 SendDatagram 应返回错误")
+	}
+}
+
+// TestClientCloseCancelsInFlightConnect 回归：Connect() 阻塞拨号期间 Close() 不得卡在 c.mu
+// 20s，必须立即取消拨号并返回。
+func TestClientCloseCancelsInFlightConnect(t *testing.T) {
+	orig := dialOneFunc
+	started := make(chan struct{}, 2)
+	dialOneFunc = func(ctx context.Context, addr, transport string, tlsCfg *tls.Config) (net.Conn, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	defer func() { dialOneFunc = orig }()
+
+	c := NewClient(&Config{ServerAddr: "127.0.0.1:1", UseTLS: true, InsecureSkip: true, Transport: TransportTCP})
+	errCh := make(chan error, 1)
+	go func() { errCh <- c.Connect() }()
+
+	<-started
+	t0 := time.Now()
+	c.Close()
+	if time.Since(t0) > 500*time.Millisecond {
+		t.Fatalf("Close() 被 Connect() 持锁阻塞了 %v", time.Since(t0))
+	}
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("Close() 取消拨号后 Connect() 应返回错误")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Connect() 未随 Close() 及时退出")
 	}
 }

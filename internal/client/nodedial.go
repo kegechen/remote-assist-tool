@@ -191,6 +191,9 @@ type nodePin struct {
 func (c *Client) adoptNode(r *nodeConn) {
 	c.mu.Lock()
 	old, oldStop := c.conn, c.hbStop // Close 之后两者都是 nil
+	dialCancel := c.dialCancel
+	c.dialCancel = nil
+	c.connectGen++
 	c.closed = false
 	c.hbStop = make(chan struct{})
 	if r.Mode == TransportAuto {
@@ -208,26 +211,15 @@ func (c *Client) adoptNode(r *nodeConn) {
 	c.installConnLocked(r.Conn)
 	c.mu.Unlock()
 
+	if dialCancel != nil {
+		dialCancel()
+	}
 	if oldStop != nil {
 		close(oldStop)
 	}
 	if old != nil {
 		old.Close()
 	}
-}
-
-// connectNodeLocked 是节点模式下的 Connect：重连 adoptNode 记下的地址。调用方持有 c.mu。
-func (c *Client) connectNodeLocked() error {
-	conn, transport, otherErr, err := dialStrict(context.Background(), c.config.ServerAddr, c.node.mode, c.node.fps, c.transport)
-	if err != nil {
-		return fmt.Errorf("failed to connect: %w", err)
-	}
-	if c.node.mode == TransportAuto {
-		logTransport(c.config.ServerAddr, transport, c.transport, otherErr)
-	}
-	c.transport = transport
-	c.installConnLocked(conn)
-	return nil
 }
 
 // bindAddr 让之后的 Connect 按地址所属的节点 n（dirManager.AddrNode 的结果）校验证书，用于自动模式 MCP 进程里带 server 的

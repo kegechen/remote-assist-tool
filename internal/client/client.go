@@ -223,7 +223,9 @@ type Client struct {
 	pending []*proto.Message
 	// idle 不为零时（readIdle 里），解码器每次真去连接上读之前把读 deadline 推到这么久之后，见 idleReader。
 	idle atomic.Int64
-	mu   sync.Mutex
+	mu         sync.Mutex
+	dialCancel context.CancelFunc // 取消正在锁外执行的拨号，避免 Close() 被 20s 拨号阻塞
+	connectGen uint64             // Connect 轮次，防止过时拨号结果覆盖后续 Close/Connect
 	// stunMu/relaySTUN：relay 在注册/加入响应里下发的 STUN 服务器（每次注册/加入覆盖）。
 	// 写在注册/加入的 goroutine，读在后台启动 P2P 的 goroutine，单独加锁。
 	stunMu    sync.Mutex
@@ -290,44 +292,97 @@ func NewClient(cfg *Config) *Client {
 	}
 }
 
-// Connect 连接服务器（支持 Close 后重新连接）
+// Connect 连接服务器（支持 Close 后重新连接）。
+// 网络拨号在 c.mu 锁外执行并受 Close() 可取消的 dialCtx 保护，避免后台重连阻塞 Close/dgramMux。
 func (c *Client) Connect() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.closed = false               // 允许 Close 后重新连接
-	c.hbStop = make(chan struct{}) // 新一代连接：上一代的 hbStop 已在 Close 里关闭
-
-	if c.node != nil {
-		return c.connectNodeLocked()
+	c.closed = false
+	if c.dialCancel != nil {
+		c.dialCancel()
 	}
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	c.dialCancel = dialCancel
+	c.connectGen++
+	gen := c.connectGen
+	prevTransport := c.transport
+	cfg := *c.config
+	var nodeCopy *nodePin
+	if c.node != nil {
+		nodeCopy = &nodePin{
+			fps:  append([]string(nil), c.node.fps...),
+			mode: c.node.mode,
+		}
+	}
+	listed := append([]string(nil), c.listed...)
+	c.mu.Unlock()
 
-	var tlsConfig *tls.Config
-	if c.config.UseTLS {
-		var err error
-		tlsConfig, err = crypto.NewClientTLSConfig(crypto.ClientTLSOptions{
-			SkipVerify:   c.config.InsecureSkip,
-			CAFile:       c.config.CAFile,
-			PinAddr:      c.config.ServerAddr,
-			TrustNewCert: c.config.TrustNewCert,
-			TrustStore:   c.config.trustStore,
-			OnPin:        logPinResult(c.config.ServerAddr),
-			ListedFPs:    c.listed,
-		})
+	defer func() {
+		dialCancel()
+		c.mu.Lock()
+		if c.connectGen == gen {
+			c.dialCancel = nil
+		}
+		c.mu.Unlock()
+	}()
+
+	var (
+		conn      net.Conn
+		transport string
+		otherErr  error
+		err       error
+	)
+	if nodeCopy != nil {
+		conn, transport, otherErr, err = dialStrict(dialCtx, cfg.ServerAddr, nodeCopy.mode, nodeCopy.fps, prevTransport)
 		if err != nil {
-			return fmt.Errorf("failed to create TLS config: %w", err)
+			return fmt.Errorf("failed to connect: %w", err)
+		}
+		if nodeCopy.mode == TransportAuto {
+			logTransport(cfg.ServerAddr, transport, prevTransport, otherErr)
+		}
+	} else {
+		var tlsConfig *tls.Config
+		if cfg.UseTLS {
+			tlsConfig, err = crypto.NewClientTLSConfig(crypto.ClientTLSOptions{
+				SkipVerify:   cfg.InsecureSkip,
+				CAFile:       cfg.CAFile,
+				PinAddr:      cfg.ServerAddr,
+				TrustNewCert: cfg.TrustNewCert,
+				TrustStore:   cfg.trustStore,
+				OnPin:        logPinResult(cfg.ServerAddr),
+				ListedFPs:    listed,
+			})
+			if err != nil {
+				return fmt.Errorf("failed to create TLS config: %w", err)
+			}
+		}
+		conn, transport, otherErr, err = dialRelayAddr(dialCtx, cfg.ServerAddr, cfg.Transport, tlsConfig, prevTransport)
+		if err != nil {
+			return fmt.Errorf("failed to connect: %w", err)
+		}
+		if cfg.Transport == "" || cfg.Transport == TransportAuto {
+			logTransport(cfg.ServerAddr, transport, prevTransport, otherErr)
 		}
 	}
 
-	conn, transport, otherErr, err := c.dialRelay(tlsConfig, c.transport)
-	if err != nil {
-		return fmt.Errorf("failed to connect: %w", err)
+	c.mu.Lock()
+	if c.closed || c.connectGen != gen {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return context.Canceled
 	}
-	if c.config.Transport == "" || c.config.Transport == TransportAuto {
-		logTransport(c.config.ServerAddr, transport, c.transport, otherErr)
-	}
+	oldHB := c.hbStop
+	oldConn := c.conn
+	c.hbStop = make(chan struct{})
 	c.transport = transport
 	c.installConnLocked(conn)
+	c.mu.Unlock()
+
+	if oldHB != nil {
+		close(oldHB)
+	}
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
 	return nil
 }
 
@@ -426,11 +481,17 @@ func (r idleReader) Read(p []byte) (int, error) {
 func (c *Client) Close() {
 	c.mu.Lock()
 
+	dialCancel := c.dialCancel
+	c.dialCancel = nil
 	if c.closed {
 		c.mu.Unlock()
+		if dialCancel != nil {
+			dialCancel()
+		}
 		return
 	}
 	c.closed = true
+	c.connectGen++
 	conn := c.conn
 	hbStop := c.hbStop
 	c.conn = nil
@@ -440,6 +501,10 @@ func (c *Client) Close() {
 	c.pending = nil
 	c.hbStop = nil
 	c.mu.Unlock()
+
+	if dialCancel != nil {
+		dialCancel()
+	}
 
 	// 关掉这一代的心跳。置 nil 后本 goroutine 独占该 channel，锁外 close 是安全的；
 	// closeOnce 语义由上面的 c.closed 短路提供。
