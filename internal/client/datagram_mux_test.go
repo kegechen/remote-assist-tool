@@ -84,6 +84,11 @@ func TestShareDatagramSenderPrefersP2P(t *testing.T) {
 
 	pc := NewP2PConn(tunLocal)
 	s.p2pToolConn = pc
+	// 未收到对端 P2P 探活确认（p2pDgramReady=false）时不得切数据报到 P2P，应回落 relay 报错。
+	if err := sender.SendDatagram([]byte("not-ready-yet")); err == nil {
+		t.Fatal("p2pDgramReady=false 时不应经 P2P 发送数据报")
+	}
+	s.p2pDgramReady = true
 	if err := sender.SendDatagram([]byte("via-p2p")); err != nil {
 		t.Fatalf("P2P 可用时应经 P2P 发送: %v", err)
 	}

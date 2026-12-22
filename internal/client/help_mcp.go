@@ -268,7 +268,8 @@ func (h *HelpMode) sessionFromAck(ack proto.HelloAck, hello proto.Hello) (proto.
 		// 并不一致：光标帧是 share 发给 help 的，真正的发送门控在 share 侧读 hello.Capabilities。
 		// help 不跑 desktop_stream，本字段在本侧无人读取；填它只为两端字段语义对称、便于排障。
 		DeskCursor: proto.HasCapability(ack.Capabilities, proto.CapDeskCursor),
-		// 桌面流数据报：v3 + 对端能力位 + relay 会话数据报可用（JoinResponse.Datagram）。
-		DeskDatagram: proto.DeskDatagramNegotiated(version, ack.Capabilities, h.relayDgram.Load()),
+		// 桌面流数据报：v3 + 本端 Hello 实际声明 + 对端能力位 + relay 会话数据报可用（JoinResponse.Datagram）。
+		DeskDatagram: proto.HasCapability(hello.Capabilities, proto.CapDeskDatagram) &&
+			proto.DeskDatagramNegotiated(version, ack.Capabilities, h.relayDgram.Load()),
 	}, nil
 }
