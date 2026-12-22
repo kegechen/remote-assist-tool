@@ -67,20 +67,23 @@ func (h *HelpMode) handshakeTool() (proto.Session, error) {
 // 握手窗口里；丢了它 help 就永远拿不到对端地址，startHolePunching 因 peerInfo == nil
 // 直接返回，P2P 静默失效——只有 LAN / 全锥形 NAT 下靠 share 的单向包才碰巧能通。
 func (h *HelpMode) handshakeToolCapturing(capture func(*proto.PeerAddrReady)) (proto.Session, error) {
-	hello := proto.NewHello(h.minProto, h.frontendCaps...)
+	relayDgram := h.relayDgram.Load()
+	hello := proto.WithRelayDatagram(proto.NewHello(h.minProto, h.frontendCaps...), relayDgram)
 	ack, err := h.sendHelloAwaitAck(hello, capture)
 	if err != nil {
 		return proto.Session{}, err
 	}
-	// 被拒 + 开了兼容模式 ⟹ 对端可能是 0.0.x：它只认 Version 字段的严格相等（要求 "1"），
-	// 看不懂我们通告的 Versions。换成兼容锚点再试一轮。
-	//
-	// 两轮的顺序不能反：已发布的 1.0.0 同样只认严格相等，但要求 "2"，也没有 Versions
-	// 字段。先发 "1" 会把 1.0.0 挡在门外——那等于让一个放宽兼容的开关打断当前版本。
+	// 被不支持 Versions 的旧实现拒绝（1.0.0 仅认 "2"，0.0.x 仅认 "1"）：按降序逐级尝试
+	// 兼容锚点（如 minProto="1" 时依次试 "2" -> "1"），确保放宽下限不打断 1.0.0 share。
 	if proto.ShouldRetryWithFallbackAnchor(ack, h.minProto) {
-		hello = proto.NewFallbackHello(h.minProto, h.frontendCaps...)
-		if ack, err = h.sendHelloAwaitAck(hello, capture); err != nil {
-			return proto.Session{}, err
+		for _, anchor := range proto.FallbackAnchorVersions(h.minProto) {
+			hello = proto.WithRelayDatagram(proto.NewAnchorHello(anchor, h.minProto, h.frontendCaps...), relayDgram)
+			if ack, err = h.sendHelloAwaitAck(hello, capture); err != nil {
+				return proto.Session{}, err
+			}
+			if ack.Accept || !proto.ShouldRetryWithFallbackAnchor(ack, h.minProto) {
+				break
+			}
 		}
 	}
 	// hello 必须是**成功那一轮**的：会话密钥由双方 nonce 派生，用错轮次的 nonce

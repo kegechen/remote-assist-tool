@@ -296,6 +296,67 @@ func NewHello(minProto string, frontendCaps ...string) Hello {
 	return helloWithAnchor(ToolProtocolVersion, minProto, frontendCaps)
 }
 
+// ToolCapabilitiesFor 返回按 relayDgram 过滤后的能力集合：仅当本端确认 relay 会话支持
+// QUIC 数据报时才通告 CapDeskDatagram，防止 HelpKept 续会话切换传输后两端对 DeskDatagram
+// 认知撕裂（一端发数据报、另一端未启重组器与停摆检测导致永久黑屏）。
+func ToolCapabilitiesFor(relayDgram bool, extra ...string) []string {
+	all := ToolCapabilitiesWith(extra...)
+	if relayDgram {
+		return all
+	}
+	out := make([]string, 0, len(all))
+	for _, c := range all {
+		if c == CapDeskDatagram {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// WithRelayDatagram 根据本端 relay 数据报可用状态更新 Hello 中的 CapDeskDatagram 能力通告。
+func WithRelayDatagram(h Hello, relayDgram bool) Hello {
+	if relayDgram {
+		return h
+	}
+	out := make([]string, 0, len(h.Capabilities))
+	for _, c := range h.Capabilities {
+		if c == CapDeskDatagram {
+			continue
+		}
+		out = append(out, c)
+	}
+	h.Capabilities = out
+	return h
+}
+
+// NewAnchorHello 生成指定兼容锚点版本（如 "2" 或 "1"）的 Hello，用于被不支持 Versions 的
+// 旧实现（1.0.0 仅认 "2"，0.0.x 仅认 "1"）拒绝后的逐级回退重试。
+func NewAnchorHello(anchor, minProto string, frontendCaps ...string) Hello {
+	if minProto == "" {
+		minProto = DefaultMinProto
+	}
+	if anchor == "" {
+		anchor = minProto
+	}
+	return helloWithAnchor(anchor, minProto, frontendCaps)
+}
+
+// FallbackAnchorVersions 返回在首轮 ToolProtocolVersion 被不支持 Versions 的旧实现拒绝后，
+// 应按降序尝试的兼容锚点版本列表。例如最高 v3、minProto="1" 时依次尝试 ["2", "1"]，
+// 确保开启 --min-proto=1 仍可兼容只认 Version=="2" 的已发布 1.0.0 share，同时兼容 0.0.x。
+func FallbackAnchorVersions(minProto string) []string {
+	supported := SupportedVersionsDownTo(minProto)
+	var anchors []string
+	for _, v := range supported {
+		if v == ToolProtocolVersion {
+			continue
+		}
+		anchors = append(anchors, v)
+	}
+	return anchors
+}
+
 // NewFallbackHello 生成被拒后的兼容重试 Hello，Version 填 minProto 当锚点。
 //
 // 锚点取 minProto（默认 v2）：只认「Version 严格相等」的旧 share（0.0.x 要 "1"、1.0.0 要 "2"）
@@ -310,11 +371,10 @@ func NewFallbackHello(minProto string, frontendCaps ...string) Hello {
 
 // ShouldRetryWithFallbackAnchor 报告一次被拒的握手是否值得用兼容锚点重试。
 //
-// 重试锚点就是 minProto（不会低于默认下限 v2，所以不会把会话降级到无认证的 v1），且只重试
-// 一轮。最高版本升到 v3 之后，默认 minProto=v2 != 最高版本，因此默认就会重试一轮——这是
-// 让"只认相等"的 1.0.0 share 用 v2 锚点接上的唯一办法，不削弱"默认拒绝 v1"的底线。
+// 仅当对端拒绝且未通告 Versions 列表（说明对端是不懂 Versions、只认 Version 严格相等的
+// 旧实现 1.0.0 / 0.0.x）时才重试；新版实现明确带 Versions 拒绝（如策略不符）无需白重发。
 func ShouldRetryWithFallbackAnchor(ack HelloAck, minProto string) bool {
-	if ack.Accept {
+	if ack.Accept || len(ack.Versions) > 0 {
 		return false
 	}
 	if minProto == "" {

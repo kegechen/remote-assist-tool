@@ -907,19 +907,25 @@ func (b *HelpMCPBootstrap) downgradeToRelay(
 	default:
 	}
 
-	// 与首次握手同样走「先试最高版本、被拒再用兼容锚点重试一轮」，否则开了 --min-proto=1
-	// 的 help 在降级回中转时会拿不到与首次握手一致的结果（理由见 proto.NewHello）。
-	hello := proto.NewHello(h.minProto, h.frontendCaps...)
+	// 与首次握手同样走「先试最高版本、被旧实现拒绝再按降序逐级试兼容锚点」，并按当前
+	// relayDgram 过滤 CapDeskDatagram，确保两端对 DeskDatagram 的协商结果一致。
+	relayDgram := h.relayDgram.Load()
+	hello := proto.WithRelayDatagram(proto.NewHello(h.minProto, h.frontendCaps...), relayDgram)
 	ack, err := sendToolHelloAwait(h.client, hello, helloAckCh)
 	if err != nil {
 		teardown(fmt.Errorf("tunnel_lost: P2P 中断后切回中转失败（%w），请重新 connect", err))
 		return
 	}
 	if proto.ShouldRetryWithFallbackAnchor(ack, h.minProto) {
-		hello = proto.NewFallbackHello(h.minProto, h.frontendCaps...)
-		if ack, err = sendToolHelloAwait(h.client, hello, helloAckCh); err != nil {
-			teardown(fmt.Errorf("tunnel_lost: P2P 中断后切回中转失败（%w），请重新 connect", err))
-			return
+		for _, anchor := range proto.FallbackAnchorVersions(h.minProto) {
+			hello = proto.WithRelayDatagram(proto.NewAnchorHello(anchor, h.minProto, h.frontendCaps...), relayDgram)
+			if ack, err = sendToolHelloAwait(h.client, hello, helloAckCh); err != nil {
+				teardown(fmt.Errorf("tunnel_lost: P2P 中断后切回中转失败（%w），请重新 connect", err))
+				return
+			}
+			if ack.Accept || !proto.ShouldRetryWithFallbackAnchor(ack, h.minProto) {
+				break
+			}
 		}
 	}
 	{
@@ -949,6 +955,7 @@ func (b *HelpMCPBootstrap) downgradeToRelay(
 		}
 		b.mu.Lock()
 		if b.bridge == bridge {
+			b.activeResult.Datagram = newSess.DeskDatagram
 			b.activeResult.P2P = false
 			b.activeResult.P2PPath = ""
 		}

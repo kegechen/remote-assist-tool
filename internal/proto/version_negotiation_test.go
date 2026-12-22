@@ -450,3 +450,31 @@ func TestDeskDatagramNegotiated(t *testing.T) {
 		}
 	}
 }
+
+// TestFallbackAnchorVersionsAndCapabilities 回归：
+// 1) --min-proto=1 的回退锚点按 ["2", "1"] 降序尝试，兼容 1.0.0 (v2) 与 0.0.x (v1)；
+// 2) 带 Versions 的显式拒绝不再白重发兼容锚点；
+// 3) ToolCapabilitiesFor(false) / WithRelayDatagram(h, false) 过滤 CapDeskDatagram 防止协商撕裂。
+func TestFallbackAnchorVersionsAndCapabilities(t *testing.T) {
+	anchors1 := FallbackAnchorVersions(ToolProtocolVersionV1)
+	if len(anchors1) != 2 || anchors1[0] != ToolProtocolVersionV2 || anchors1[1] != ToolProtocolVersionV1 {
+		t.Fatalf("minProto=1 应按 [2 1] 降序回退，实际 %v", anchors1)
+	}
+	anchors2 := FallbackAnchorVersions(ToolProtocolVersionV2)
+	if len(anchors2) != 1 || anchors2[0] != ToolProtocolVersionV2 {
+		t.Fatalf("minProto=2 应仅回退 [2]，实际 %v", anchors2)
+	}
+	if ShouldRetryWithFallbackAnchor(HelloAck{Accept: false, Versions: []string{"3", "2"}}, ToolProtocolVersionV1) {
+		t.Fatal("带 Versions 的新版显式拒绝不应再重试旧版兼容锚点")
+	}
+	if !ShouldRetryWithFallbackAnchor(HelloAck{Accept: false}, ToolProtocolVersionV1) {
+		t.Fatal("不带 Versions 的旧版拒绝应允许尝试兼容锚点")
+	}
+	if HasCapability(ToolCapabilitiesFor(false), CapDeskDatagram) {
+		t.Fatal("relayDgram=false 时 ToolCapabilitiesFor 不应通告 CapDeskDatagram")
+	}
+	h := WithRelayDatagram(NewHello(DefaultMinProto), false)
+	if HasCapability(h.Capabilities, CapDeskDatagram) {
+		t.Fatal("relayDgram=false 时 WithRelayDatagram 应移除 CapDeskDatagram")
+	}
+}

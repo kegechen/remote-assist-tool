@@ -103,6 +103,9 @@ type ShareMode struct {
 	// p2pToolConn handleToolOverP2P 正在服务的工具隧道连接。续会话确认经它发回 help：
 	// P2PConn 的写有锁，relay 主循环与隧道读循环可以并发写。
 	p2pToolConn *P2PConn
+	// p2pDgramReady 仅在 handleToolOverP2P 收到对端真实消息（证实双向探活已通过、help
+	// 已安装 dgramMux.SetP2P）后才置 true，防止单向打洞期把健康 relay 数据报切进黑洞。
+	p2pDgramReady bool
 	// p2pAwaitingResume 本轮 P2P 在 relay 断开（或协助端到 relay 的连接断开）后被保留了下来，
 	// 正在等协助端带续会话证明重新加入。此时 relay 上没有属于这一轮的会话。
 	p2pAwaitingResume bool
@@ -167,6 +170,7 @@ func (s *ShareMode) beginP2PSession() (uint64, chan struct{}) {
 	s.p2pTunnel = nil
 	s.p2pPending = nil
 	s.p2pToolConn = nil
+	s.p2pDgramReady = false
 	s.p2pAwaitingResume = false
 	// 与 endP2PSession 同理：新一轮里旧看门狗即将（或已经）失效，标志必须归零，
 	// 否则本轮若再次进入保留期，startResumeInputWatchdog 会被旧标志挡住。
@@ -193,6 +197,7 @@ func (s *ShareMode) endP2PSession() {
 	s.p2pMgr, s.p2pTunnel, s.p2pDone = nil, nil, nil
 	s.p2pPending = nil
 	s.p2pToolConn = nil
+	s.p2pDgramReady = false
 	s.p2pAwaitingResume = false
 	// 换代后旧的保留期看门狗会因 epoch 不等而自行退出，但它的清标志动作也会因 epoch 不等
 	// 被跳过——这里必须主动清掉，否则下一次保留永远起不来看门狗（保护静默失效）。
@@ -423,6 +428,15 @@ func (s *ShareMode) setP2PToolConn(epoch uint64, pc *P2PConn) {
 	defer s.p2pMu.Unlock()
 	if s.p2pEpoch == epoch {
 		s.p2pToolConn = pc
+		s.p2pDgramReady = false
+	}
+}
+
+func (s *ShareMode) markP2PDgramReady(epoch uint64, pc *P2PConn) {
+	s.p2pMu.Lock()
+	defer s.p2pMu.Unlock()
+	if s.p2pEpoch == epoch && s.p2pToolConn == pc {
+		s.p2pDgramReady = true
 	}
 }
 
@@ -431,6 +445,7 @@ func (s *ShareMode) clearP2PToolConn(pc *P2PConn) {
 	defer s.p2pMu.Unlock()
 	if s.p2pToolConn == pc {
 		s.p2pToolConn = nil
+		s.p2pDgramReady = false
 	}
 }
 
@@ -523,6 +538,7 @@ func (s *ShareMode) clearP2PAttempt(epoch uint64, closeRelay bool) bool {
 	s.p2pTunnel = nil
 	s.p2pPending = nil
 	s.p2pToolConn = nil
+	s.p2pDgramReady = false
 	s.p2pAwaitingResume = false
 	closed := false
 	if closeRelay {
@@ -1594,6 +1610,7 @@ func (s *ShareMode) handleToolOverP2P(tunnel *p2p.UDPTunnel, epoch uint64) {
 				// 都在收），避免视频全挤在慢隧道上掉到个位数帧率。
 				if directP2P && s.swapDaemonTo(pc, epoch) {
 					swapped = true
+					s.markP2PDgramReady(epoch, pc)
 				}
 			}
 		case proto.MsgToolReq, proto.MsgToolCancel, proto.MsgDeskReport:
@@ -1604,6 +1621,7 @@ func (s *ShareMode) handleToolOverP2P(tunnel *p2p.UDPTunnel, epoch uint64) {
 			// 也就不会取消正在跑的工具调用。
 			if directP2P && !swapped && s.swapDaemonTo(pc, epoch) {
 				swapped = true
+				s.markP2PDgramReady(epoch, pc)
 				log.Printf("P2P confirmed by inbound tool request, response path switched to P2P")
 				s.println("已切换到 " + tunnel.Describe())
 			} else if !directP2P && !udpRelayNoteLogged {
@@ -1637,6 +1655,9 @@ func (s *ShareMode) swapDaemonTo(conn agent.MsgConn, epoch uint64) bool {
 	defer s.p2pMu.Unlock()
 	if s.daemon == nil || !s.daemonSess.Active() || s.p2pEpoch != epoch {
 		return false
+	}
+	if conn == s.client {
+		s.p2pDgramReady = false
 	}
 	s.daemon.SwapConn(conn, s.daemonSess)
 	// 多 lane：主出口换成 P2P 时，把 relay 连接作为第二通道挂上；换回 relay 时清空。
@@ -1967,8 +1988,9 @@ func (x *shareDatagramSender) SendDatagram(p []byte) error {
 func (s *ShareMode) p2pDatagramConn() *P2PConn {
 	s.p2pMu.Lock()
 	pc := s.p2pToolConn
+	ready := s.p2pDgramReady
 	s.p2pMu.Unlock()
-	if pc == nil || !pc.Alive() || pc.tunnel == nil || pc.tunnel.Path() != proto.P2PPathDirect {
+	if !ready || pc == nil || !pc.Alive() || pc.tunnel == nil || pc.tunnel.Path() != proto.P2PPathDirect {
 		return nil
 	}
 	return pc
@@ -2000,7 +2022,7 @@ func buildHelloAck(hello proto.Hello, code, minProto string, relayDgram bool) (p
 	ack := proto.HelloAck{
 		Version:      version, // 协商选定的版本，不是本端最高版本
 		Versions:     proto.SupportedVersionsDownTo(minProto),
-		Capabilities: proto.ToolCapabilities(),
+		Capabilities: proto.ToolCapabilitiesFor(relayDgram),
 		NonceB64:     proto.NewNonceB64(),
 		Accept:       true,
 	}
@@ -2100,9 +2122,13 @@ func (s *ShareMode) handleRelayToolHello(msg *proto.Message) error {
 		if sess.Legacy() {
 			s.refuseP2PForLegacyPeer()
 		}
+		s.p2pMu.Lock()
+		s.p2pDgramReady = false
+		s.p2pMu.Unlock()
 		s.ensureDaemon(sess)
 		if d := s.currentDaemon(); d != nil {
 			d.SwapConn(s.client, sess)
+			d.SetLane1(nil)
 		}
 	}
 	return nil
