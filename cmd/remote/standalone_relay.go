@@ -30,7 +30,12 @@ const (
 	standaloneWriteTimeout       = 30 * time.Second
 	standaloneTLSHandshakeWindow = 30 * time.Second
 	standaloneMaxConns           = 64
+	standaloneMaxConnsPerIP      = 8
+	standaloneMaxSessions        = 16
 	standaloneMaxJoinFailures    = 5
+	standaloneJoinRateWindow     = time.Minute
+	standaloneJoinMaxAttemptsIP  = 20
+	standaloneJoinLimitMaxHosts  = 256
 	standaloneCodeCharset        = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 	standaloneDefaultCodeLen     = 12
 	standaloneMaxPeerRunes       = 120
@@ -75,17 +80,24 @@ type standaloneSession struct {
 	shareReady bool
 }
 
+type standaloneJoinWindow struct {
+	windowStart time.Time
+	attempts    int
+}
+
 type standaloneRelay struct {
 	cfg      standaloneRelayConfig
 	listener net.Listener
 
-	mu          sync.Mutex
-	nonLoopback int // 仅统计非 loopback 连接，保证本机 share 重连永远不被外部 LAN 连接挤占名额
-	activeConns map[string]*standaloneConn
-	byCode      map[string]*standaloneSession
-	byClient    map[string]*standaloneSession
-	byConnID    map[string]*standaloneSession
-	closed      bool
+	mu           sync.Mutex
+	nonLoopback  int            // 仅统计非 loopback 连接，保证本机 share 重连永远不被外部 LAN 连接挤占名额
+	connPerIP    map[string]int // 非 loopback 单 IP 当前并发连接数
+	joinAttempts map[string]*standaloneJoinWindow
+	activeConns  map[string]*standaloneConn
+	byCode       map[string]*standaloneSession
+	byClient     map[string]*standaloneSession
+	byConnID     map[string]*standaloneSession
+	closed       bool
 }
 
 func newStandaloneRelay(cfg standaloneRelayConfig) (*standaloneRelay, error) {
@@ -108,12 +120,14 @@ func newStandaloneRelay(cfg standaloneRelayConfig) (*standaloneRelay, error) {
 		return nil, err
 	}
 	return &standaloneRelay{
-		cfg:         cfg,
-		listener:    ln,
-		activeConns: make(map[string]*standaloneConn),
-		byCode:      make(map[string]*standaloneSession),
-		byClient:    make(map[string]*standaloneSession),
-		byConnID:    make(map[string]*standaloneSession),
+		cfg:          cfg,
+		listener:     ln,
+		connPerIP:    make(map[string]int),
+		joinAttempts: make(map[string]*standaloneJoinWindow),
+		activeConns:  make(map[string]*standaloneConn),
+		byCode:       make(map[string]*standaloneSession),
+		byClient:     make(map[string]*standaloneSession),
+		byConnID:     make(map[string]*standaloneSession),
 	}, nil
 }
 
@@ -179,7 +193,13 @@ func (s *standaloneRelay) registerActiveConn(c *standaloneConn) bool {
 		if s.nonLoopback >= standaloneMaxConns {
 			return false
 		}
+		if c.remoteHost != "" && s.connPerIP[c.remoteHost] >= standaloneMaxConnsPerIP {
+			return false
+		}
 		s.nonLoopback++
+		if c.remoteHost != "" {
+			s.connPerIP[c.remoteHost]++
+		}
 	}
 	s.activeConns[c.id] = c
 	return true
@@ -189,8 +209,17 @@ func (s *standaloneRelay) unregisterActiveConn(c *standaloneConn) {
 	s.mu.Lock()
 	if _, ok := s.activeConns[c.id]; ok {
 		delete(s.activeConns, c.id)
-		if !c.isLoopback && s.nonLoopback > 0 {
-			s.nonLoopback--
+		if !c.isLoopback {
+			if s.nonLoopback > 0 {
+				s.nonLoopback--
+			}
+			if c.remoteHost != "" {
+				if n := s.connPerIP[c.remoteHost] - 1; n <= 0 {
+					delete(s.connPerIP, c.remoteHost)
+				} else {
+					s.connPerIP[c.remoteHost] = n
+				}
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -241,6 +270,11 @@ func (s *standaloneRelay) purgeExpired(now time.Time) {
 		}
 		sess.shareOnline = false
 		sess.shareReady = false
+	}
+	for k, w := range s.joinAttempts {
+		if now.Sub(w.windowStart) >= standaloneJoinRateWindow {
+			delete(s.joinAttempts, k)
+		}
 	}
 	s.mu.Unlock()
 	for _, c := range toClose {
@@ -327,6 +361,12 @@ func (s *standaloneRelay) handleMessage(c *standaloneConn, msg *proto.Message) (
 		if c.role != "" {
 			return true
 		}
+		// standalone 中继仅为本机 share 提供内嵌中转：拒绝非 loopback 外部主机注册，
+		// 防止 LAN 内第三方在 --no-auth 或已知 client_id 场景劫持本机 share，或批量注册打满内存。
+		if !c.isLoopback {
+			c.sendError("FORBIDDEN", "standalone relay only accepts local share registration")
+			return true
+		}
 		var req proto.RegisterRequest
 		if err := proto.DecodePayload(msg, &req); err != nil {
 			return true
@@ -360,7 +400,8 @@ func (s *standaloneRelay) handleMessage(c *standaloneConn, msg *proto.Message) (
 	case proto.MsgTunnelData,
 		proto.MsgToolHello, proto.MsgToolHelloAck,
 		proto.MsgToolReq, proto.MsgToolResp,
-		proto.MsgToolStream, proto.MsgToolCancel:
+		proto.MsgToolStream, proto.MsgToolCancel,
+		proto.MsgDeskReport:
 		if c.role == "" {
 			return true
 		}
@@ -463,6 +504,11 @@ func (s *standaloneRelay) handleRegister(c *standaloneConn) bool {
 	}
 
 	if sess == nil {
+		if !s.cfg.NoAuth && len(s.byCode) >= standaloneMaxSessions {
+			s.mu.Unlock()
+			c.sendError("TOO_MANY_SESSIONS", "standalone relay session limit reached")
+			return true
+		}
 		code := proto.NoAuthCode
 		if !s.cfg.NoAuth {
 			found := false
@@ -564,6 +610,40 @@ func (s *standaloneRelay) handleJoin(c *standaloneConn, req proto.JoinRequest) b
 
 	now := time.Now()
 	s.mu.Lock()
+	// 对非 loopback 来源按 IP 做滑动窗口 Join 速率限制，防止通过高速重连绕过单连接 5 次失败上限暴力枚举协助码。
+	if !c.isLoopback && c.remoteHost != "" {
+		if s.joinAttempts == nil {
+			s.joinAttempts = make(map[string]*standaloneJoinWindow)
+		}
+		w, exists := s.joinAttempts[c.remoteHost]
+		if !exists && len(s.joinAttempts) >= standaloneJoinLimitMaxHosts {
+			for k, item := range s.joinAttempts {
+				if now.Sub(item.windowStart) >= standaloneJoinRateWindow {
+					delete(s.joinAttempts, k)
+				}
+			}
+			// 清理过期项后仍满表：fail-closed 拒绝，防止多 IP 扫段撑爆内存或退化为 O(N^2) 扫描。
+			if len(s.joinAttempts) >= standaloneJoinLimitMaxHosts {
+				s.mu.Unlock()
+				resp := &proto.JoinResponse{Success: false, Error: "too many join attempts"}
+				msg, _ := proto.NewMessage(proto.MsgJoinResponse, resp)
+				_ = c.send(msg)
+				return true
+			}
+		}
+		if w == nil || now.Sub(w.windowStart) >= standaloneJoinRateWindow {
+			w = &standaloneJoinWindow{windowStart: now}
+			s.joinAttempts[c.remoteHost] = w
+		}
+		w.attempts++
+		if w.attempts > standaloneJoinMaxAttemptsIP {
+			s.mu.Unlock()
+			resp := &proto.JoinResponse{Success: false, Error: "too many join attempts"}
+			msg, _ := proto.NewMessage(proto.MsgJoinResponse, resp)
+			_ = c.send(msg)
+			return true
+		}
+	}
 	sess := s.byCode[code]
 	var (
 		rejectErr string

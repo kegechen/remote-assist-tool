@@ -296,3 +296,67 @@ func TestStandaloneRelayNoAuthOverwriteAndExpiryAndSanitize(t *testing.T) {
 		t.Fatalf("临近 CodeMaxAge 上限时应受 24h 封顶: got=%d want=%d", expNear, wantCap)
 	}
 }
+
+func TestStandaloneRelaySecurityAndDeskReportForward(t *testing.T) {
+	srv, addr := startTestStandaloneRelay(t, false)
+
+	// 1. 非 loopback 来源的 RegisterRequest 必须拒绝，防止 LAN 第三方劫持本机 share。
+	regMsg, err := proto.NewMessage(proto.MsgRegisterRequest, &proto.RegisterRequest{ClientID: "lan-attacker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanConn := &standaloneConn{id: "lan-1", remoteHost: "192.168.1.99", isLoopback: false}
+	if closeConn := srv.handleMessage(lanConn, regMsg); !closeConn {
+		t.Fatal("非 loopback 来源发送 RegisterRequest 必须拒绝并关闭连接")
+	}
+
+	// 2. MsgDeskReport 应正常在 share/help 间转发，不落入 default 断连。
+	share := dialTestStandalone(t, addr)
+	share.send(proto.MsgRegisterRequest, proto.RegisterRequest{ClientID: "s-dgram", Version: "v2.0.0"})
+	var regResp proto.RegisterResponse
+	regM := share.recv()
+	_ = proto.DecodePayload(&regM, &regResp)
+
+	help := dialTestStandalone(t, addr)
+	help.send(proto.MsgJoinRequest, proto.JoinRequest{Code: regResp.Code, Version: "v2.0.0"})
+	_ = help.recv()
+	_ = share.recv() // SessionReady
+
+	help.send(proto.MsgDeskReport, proto.DeskReport{ID: 9, Body: []byte("rep")})
+	got := share.recv()
+	if got.Type != proto.MsgDeskReport {
+		t.Fatalf("期望收到转发的 MsgDeskReport，实际 %s", got.Type)
+	}
+
+	// 3. 单非 loopback IP 并发连接上限生效。
+	for i := 0; i < standaloneMaxConnsPerIP; i++ {
+		c := &standaloneConn{id: "ip-" + string(rune('a'+i)), remoteHost: "10.0.0.5", isLoopback: false}
+		if !srv.registerActiveConn(c) {
+			t.Fatalf("第 %d 条连接应允许", i+1)
+		}
+	}
+	if srv.registerActiveConn(&standaloneConn{id: "ip-over", remoteHost: "10.0.0.5", isLoopback: false}) {
+		t.Fatal("超过单 IP 连接上限应拒绝")
+	}
+
+	// 4. joinAttempts 满 256 个活跃 IP 后新 IP 必须 fail-closed 拒绝且不突破上限。
+	now := time.Now()
+	srv.mu.Lock()
+	for i := 0; i < standaloneJoinLimitMaxHosts; i++ {
+		srv.joinAttempts["10.1.0."+string(rune('0'+i/100))+string(rune('0'+(i/10)%10))+string(rune('0'+i%10))] = &standaloneJoinWindow{
+			windowStart: now,
+			attempts:    1,
+		}
+	}
+	srv.mu.Unlock()
+	extraConn := &standaloneConn{id: "lan-extra", remoteHost: "10.2.0.1", isLoopback: false}
+	if !srv.handleJoin(extraConn, proto.JoinRequest{Code: "WRONG1234567"}) {
+		t.Fatal("joinAttempts 满表时应拒绝新非 loopback IP 的 Join 并断开")
+	}
+	srv.mu.Lock()
+	gotHosts := len(srv.joinAttempts)
+	srv.mu.Unlock()
+	if gotHosts > standaloneJoinLimitMaxHosts {
+		t.Fatalf("joinAttempts 不应突破上限 %d，实际 %d", standaloneJoinLimitMaxHosts, gotHosts)
+	}
+}
