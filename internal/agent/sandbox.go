@@ -44,8 +44,12 @@ func NewSandbox(cfg SandboxConfig) *Sandbox {
 func (s *Sandbox) TempDir() string {
 	if s != nil && s.restricted && s.root != "" {
 		d := filepath.Join(s.root, ".remote-assist-tmp")
+		// 先检查 .remote-assist-tmp 自身是否为符号链接，避免 MkdirAll 经 symlink 操作外部目录。
+		if fi, lerr := os.Lstat(d); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return os.TempDir()
+		}
 		if err := os.MkdirAll(d, 0o700); err == nil {
-			// 防止 .remote-assist-tmp 是指向 --root 外部的符号链接导致静默越界写入。
+			// 防止祖先或目标路径经由符号链接越界写入 --root 外部。
 			if resolved, rerr := s.ResolvePath(d); rerr == nil {
 				return resolved
 			}
