@@ -636,6 +636,20 @@ const keysChecks = (async () => {
     els.get('conn-info').style.display = 'none';
   }
 
+  // ---------- 18. 60fps H.264/HEVC codec level 与 Main/High profile 排序 ----------
+  {
+    const h264_1080_60 = ctx.deskH264CodecStrings(1920, 60);
+    const h264_4k_60 = ctx.deskH264CodecStrings(3840, 60);
+    const h264_720_60 = ctx.deskH264CodecStrings(1280, 60);
+    const hevc_1080_60 = ctx.deskHEVCCodecStrings(1920, 60);
+    const hevc_1080_30 = ctx.deskHEVCCodecStrings(1920, 30);
+    check('H.264 1080p60 优先 Main 4.2 (avc1.4D402A) 且备选 High', h264_1080_60[0] === 'avc1.4D402A' && h264_1080_60[1] === 'avc1.64002A', JSON.stringify(h264_1080_60));
+    check('H.264 4K60 升档至 Level 5.2 (avc1.4D4034)', h264_4k_60[0] === 'avc1.4D4034', JSON.stringify(h264_4k_60));
+    check('H.264 720p60 升档至 Level 3.2 (avc1.4D4020)', h264_720_60[0] === 'avc1.4D4020', JSON.stringify(h264_720_60));
+    check('HEVC 1080p60 升档至 L123 且优先 hev1', hevc_1080_60[0] === 'hev1.1.6.L123.B0', JSON.stringify(hevc_1080_60));
+    check('HEVC 1080p30 保持 L120 且优先 hev1', hevc_1080_30[0] === 'hev1.1.6.L120.B0', JSON.stringify(hevc_1080_30));
+  }
+
   console.log(failed ? `\n${failed} 项失败` : '\n全部通过');
   process.exit(failed ? 1 : 0);
 })().catch((e) => {

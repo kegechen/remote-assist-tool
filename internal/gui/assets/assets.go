@@ -941,6 +941,9 @@ function resetRemoteState(){
   desk.sessStart=0;desk.lastSeq=0;desk.seqGap=0;desk.seqGot=0;desk.procMs=0;desk.bps=0;desk.fps='';desk.res='';
   desk.encId=0;desk.capId=0;desk.mode='';desk.dec={h265:'',h264:''};desk.rtt=0;desk.h265Codec='';desk.h264Codec='';
   desk.pausedByHidden=false;desk.lastPos=null;desk.pressed.clear();if(desk.downBtns)desk.downBtns.clear();
+  if(desk.flushRetryTimer){clearTimeout(desk.flushRetryTimer);desk.flushRetryTimer=0}
+  desk.flushRetries=0;desk.lastReleaseEvs=null;desk.lastReleaseAt=0;
+  if(deskRec.active)deskRecToggle();
   const clk=$('#deskClock');if(clk)clk.textContent='00:00:00';
   const sig=$('#deskSig');if(sig){sig.dataset.s='idle';sig.dataset.state='idle';sig.title='连接状态与信号详情'}
   const ptxt=$('#deskPillTxt');if(ptxt)ptxt.textContent='未连接';
@@ -2500,6 +2503,7 @@ function parseMCP(res){if(!res)return{};let d=typeof res==='string'?JSON.parse(r
 // 画面：循环调用 screen_capture（请求-应答，串行，不堆积）；操控：鼠标/键盘事件排队，
 // 合并连续 move 后串行调用 input，保证事件顺序。坐标一律按 0..1 归一化回传，由对端映射到真实像素。
 const desk={running:false,loopId:0,queue:[],sending:false,uploading:0,pressed:new Set(),downBtns:new Set(),lastPos:null,pausedByHidden:false,frames:0,drawn:0,lastInput:0,t0:0,bytes:0,disp:1,toastTimer:0,hasFrame:false,
+  flushRetryTimer:0,flushRetries:0,lastReleaseEvs:null,lastReleaseAt:0,
   sessStart:0,lastSeq:0,seqGap:0,seqGot:0,procMs:0,bps:0,fps:'',res:'',encId:0,capId:0,mode:'',dec:{h265:'',h264:''},rtt:0,h265Codec:'',h264Codec:'',
   cursor:null,curSeq:-1,cursorSw:0,cursorSh:0,cursorOff:null,cursorShape:null,cursorOffReady:false};
 function openDesk(){openTab('desk','远程桌面','desk-box',()=>{deskStart()},false);if(typeof deskKeysRender==='function')deskKeysRender()}
@@ -2911,19 +2915,21 @@ function deskBuildFMP4(codec,frames,w,h){
   const mdat=deskMP4Box('mdat',...mdatParts);
   return deskMP4Concat([ftyp,moov,moof,mdat]);
 }
-// 录屏控制：H.265/H.264 模式下零重编码封装为标准 .mp4；JPEG 模式下通过 MediaRecorder 导出 WebM。
-const deskRec={active:false,mode:'',chunks:[],gotKey:false,mr:null,w:0,h:0,lastAt:0};
-function deskRecToggle(){
+// 录屏控制：H.265/H.264 模式下零重编码封装为标准 .mp4；JPEG 模式下通过 MediaRecorder 导出 WebM/MP4。
+// 单次录屏设 256MiB 内存上限，达到后自动停止并保存，避免长时录屏撑爆浏览器标签页内存。
+const DESK_REC_MAX_BYTES=256*1024*1024;
+const deskRec={active:false,mode:'',chunks:[],bytes:0,gotKey:false,mr:null,w:0,h:0,lastAt:0,unsupported:false};
+function deskRecToggle(reason){
   const btn=$('#deskRec');
   if(!deskRec.active){
-    deskRec.active=true;deskRec.mode='';deskRec.chunks=[];deskRec.gotKey=false;deskRec.mr=null;deskRec.w=0;deskRec.h=0;deskRec.lastAt=0;
+    deskRec.active=true;deskRec.mode='';deskRec.chunks=[];deskRec.bytes=0;deskRec.gotKey=false;deskRec.mr=null;deskRec.w=0;deskRec.h=0;deskRec.lastAt=0;deskRec.unsupported=false;
     if(btn)btn.textContent='停止录屏';
     deskToast('开始录屏…');
     return;
   }
   deskRec.active=false;
   if(btn)btn.textContent='录屏';
-  if(deskRec.mr&&deskRec.mr.state!=='inactive'){deskRec.mr.stop();return}
+  if(deskRec.mr&&deskRec.mr.state!=='inactive'){deskRec.mr.stop();if(reason)deskToast(reason);return}
   if((deskRec.mode==='h264'||deskRec.mode==='h265')&&deskRec.chunks.length){
     const mp4=deskBuildFMP4(deskRec.mode,deskRec.chunks,deskRec.w,deskRec.h);
     let blob,ext,label;
@@ -2931,40 +2937,70 @@ function deskRecToggle(){
     else{blob=new Blob(deskRec.chunks.map(c=>c.data),{type:'application/octet-stream'});ext='.'+deskRec.mode;label=deskRec.mode.toUpperCase()+' 裸流'}
     const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='remote-desktop-'+Date.now()+ext;a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),5000);
-    deskToast('已保存 '+label+' 录屏');
-  }else{deskToast('录屏已停止（未采集到可保存帧）')}
-  deskRec.chunks=[];
+    deskToast((reason?reason+'，':'')+'已保存 '+label+' 录屏');
+  }else if(reason){deskToast(reason)}
+  else{deskToast('录屏已停止（未采集到可保存帧）')}
+  deskRec.chunks=[];deskRec.bytes=0;
+}
+function deskRecPickMime(){
+  if(typeof MediaRecorder==='undefined'||typeof MediaRecorder.isTypeSupported!=='function')return '';
+  for(const m of ['video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm','video/mp4']){
+    try{if(MediaRecorder.isTypeSupported(m))return m}catch{}
+  }
+  return '';
 }
 function deskRecFeedJPEG(cv){
-  if(!deskRec.active||deskRec.mode==='h264'||deskRec.mode==='h265'||deskRec.mr||!cv||!cv.captureStream||typeof MediaRecorder==='undefined')return;
+  if(!deskRec.active||deskRec.unsupported||deskRec.mode==='h264'||deskRec.mode==='h265'||deskRec.mr)return;
+  if(!cv||typeof cv.captureStream!=='function'||typeof MediaRecorder==='undefined'){
+    deskRec.unsupported=true;
+    deskToast('当前浏览器不支持 JPEG 模式录屏');
+    return;
+  }
   try{
-    deskRec.mode='webm';
-    const mr=new MediaRecorder(cv.captureStream(15),{mimeType:'video/webm'});
+    const mime=deskRecPickMime();
+    const opts=mime?{mimeType:mime}:undefined;
+    const stream=cv.captureStream(15);
+    const mr=opts?new MediaRecorder(stream,opts):new MediaRecorder(stream);
+    const finalMime=mime||mr.mimeType||'video/webm';
+    const ext=finalMime.indexOf('mp4')>=0?'.mp4':'.webm';
+    const label=ext==='.mp4'?'MP4':'WebM';
+    deskRec.mode=ext==='.mp4'?'mp4':'webm';
     const parts=[];
-    mr.ondataavailable=e=>{if(e.data&&e.data.size)parts.push(e.data)};
+    let mrBytes=0;
+    mr.ondataavailable=e=>{
+      if(!e.data||!e.data.size)return;
+      parts.push(e.data);
+      mrBytes+=e.data.size;
+      if(mrBytes>=DESK_REC_MAX_BYTES&&deskRec.active)deskRecToggle('录屏已达 256MB 上限，自动停止保存');
+    };
     mr.onstop=()=>{
+      try{stream.getTracks().forEach(t=>t.stop())}catch{}
       if(parts.length){
-        const blob=new Blob(parts,{type:'video/webm'});
-        const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='remote-desktop-'+Date.now()+'.webm';a.click();
+        const blob=new Blob(parts,{type:finalMime});
+        const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='remote-desktop-'+Date.now()+ext;a.click();
         setTimeout(()=>URL.revokeObjectURL(a.href),5000);
-        deskToast('已保存 WebM 录屏');
+        deskToast('已保存 '+label+' 录屏');
       }
-      deskRec.mr=null;
+      if(deskRec.mr===mr)deskRec.mr=null;
     };
     mr.start(1000);deskRec.mr=mr;
-  }catch{}
+  }catch{
+    deskRec.unsupported=true;
+    deskToast('当前浏览器不支持该录屏封装格式');
+  }
 }
-// HEVC 的 codec level 必须覆盖编码分辨率：L93 只到约 720p，4K 用 L93 会被部分平台解码器拒绝
-function deskHEVCCodecStrings(width){
-  const w=Number(width)||1920;
-  const lv=w<=1280?'L93':(w<=1920?'L120':(w<=2560?'L150':'L153'));
+// HEVC 的 codec level 必须覆盖目标分辨率与帧率：L120 仅覆盖 1080p30，1080p60 需 L123；
+// 后端走 Annex-B 字节流，优先探测 hev1.*，兼容再试 hvc1.*。
+function deskHEVCCodecStrings(width,fps){
+  const w=Number(width)||1920,f=Number(fps)||30,hi=f>35;
+  const lv=w<=1280?'L93':(w<=1920?(hi?'L123':'L120'):(w<=2560?'L150':'L153'));
   return ['hev1.1.6.'+lv+'.B0','hvc1.1.6.'+lv+'.B0'];
 }
-// H.264 同样按目标分辨率匹配 Profile/Level：固定 avc1.42E01F（Baseline 3.1，仅 720p）
-// 在 1080p/2K/4K 下易被部分浏览器硬件解码器拒绝或回落软解。
-function deskH264CodecStrings(width){
-  const w=Number(width)||1920;
-  const lv=w<=1280?'1F':(w<=1920?'2A':(w<=2560?'32':'33'));
+// H.264 按目标分辨率与帧率匹配 Profile/Level：优先 Main (4D40，对齐后端 -profile:v main) →
+// High (6400) → Baseline (42E0)，60fps 档位按标准升档（720p60→3.2/20、1080p60→4.2/2A、2K60→5.1/33、4K60→5.2/34）。
+function deskH264CodecStrings(width,fps){
+  const w=Number(width)||1920,f=Number(fps)||30,hi=f>35;
+  const lv=w<=1280?(hi?'20':'1F'):(w<=1920?'2A':(w<=2560?(hi?'33':'32'):(hi?'34':'33')));
   const list=['avc1.4D40'+lv,'avc1.6400'+lv,'avc1.42E0'+lv];
   if(lv!=='1F')list.push('avc1.42E01F');
   return list;
@@ -3006,7 +3042,7 @@ function deskCreateByteBuf(){
   };
 }
 const DESK_DEC_MAX_QUEUE=12;
-async function deskDetectVideoCodecs(badSet,width){
+async function deskDetectVideoCodecs(badSet,width,fps){
   const list=[];
   desk.h265Codec='';desk.h264Codec='';
   // 返回 hw/sw/''：优先按硬解探测，浏览器不支持硬解时退回软解探测，用于状态面板展示
@@ -3017,12 +3053,12 @@ async function deskDetectVideoCodecs(badSet,width){
   };
   if(typeof VideoDecoder==='function'&&typeof VideoDecoder.isConfigSupported==='function'){
     if(!badSet.has('h265')){
-      for(const c of deskHEVCCodecStrings(width)){
+      for(const c of deskHEVCCodecStrings(width,fps)){
         const lv=await probe(c);if(lv){list.push('h265');desk.dec.h265=lv;desk.h265Codec=c;break}
       }
     }
     if(!badSet.has('h264')){
-      for(const c of deskH264CodecStrings(width)){
+      for(const c of deskH264CodecStrings(width,fps)){
         const lv=await probe(c);if(lv){list.push('h264');desk.dec.h264=lv;desk.h264Codec=c;break}
       }
     }
@@ -3095,30 +3131,38 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     if(!qAuto)q=85; // 手动画质由调用方 qSel 覆盖；这里只占位
     return{w:w,q:q};
   }
-  // 「自动」帧率取显示器刷新率（上限 60，与后端 desktopStreamMaxFPS 对齐）：用 rAF 间隔中位数
-  // 估一次并缓存。后台标签页的 rAF 被浏览器节流到约 1Hz，估出来会明显偏低，这种情况与异常
-  // 一律落回 60（就绪后由后端 ABR 按实测链路降码率/降帧率）。
-  let deskHzPromise=null;
+  // 「自动」帧率取显示器刷新率（上限 60，与后端 desktopStreamMaxFPS 对齐）：只缓存纯物理刷新率，
+  // 每次调用再按当前 protoDatagram 动态封顶（避免首次探测时尚未收到数据报标志而锁死 30fps）。
+  // 切后台时 rAF 会被节流或挂起，增加 500ms 超时兜底且不把后台估计值写入缓存。
+  let deskRawHzPromise=null;
   function deskRefreshHz(){
-    if(deskHzPromise)return deskHzPromise;
-    // 没有数据报通道（relay 没开 QUIC / 走了 TCP 回退）时自动帧率上限 30：1080p60 走
-    // JSON+base64 的单条可靠流会把慢上行打满；有数据报才按显示器刷新率（≤60）。
     const cap=protoDatagram?60:30;
-    deskHzPromise=new Promise(res=>{
-      if(typeof requestAnimationFrame!=='function'||document.hidden===true){res(cap);return}
-      const gaps=[];let last=0,n=0;
-      const step=t=>{
-        if(last>0)gaps.push(t-last);
-        last=t;n++;
-        if(n<12){requestAnimationFrame(step);return}
-        gaps.sort((a,b)=>a-b);
-        const med=gaps[Math.floor(gaps.length/2)]||16.7;
-        const hz=Math.round(1000/med);
-        res(hz>=25?Math.min(cap,Math.max(30,hz)):cap);
-      };
-      requestAnimationFrame(step);
-    });
-    return deskHzPromise;
+    if(typeof requestAnimationFrame!=='function'||document.hidden===true)return Promise.resolve(cap);
+    if(!deskRawHzPromise){
+      deskRawHzPromise=new Promise(res=>{
+        const gaps=[];let last=0,n=0,done=false;
+        const finish=(hz,dropCache)=>{
+          if(done)return;done=true;
+          if(timer){clearTimeout(timer);timer=0}
+          if(dropCache)deskRawHzPromise=null;
+          res(hz);
+        };
+        let timer=setTimeout(()=>finish(60,true),500);
+        const step=t=>{
+          if(done)return;
+          if(document.hidden===true){finish(60,true);return}
+          if(last>0)gaps.push(t-last);
+          last=t;n++;
+          if(n<12){requestAnimationFrame(step);return}
+          gaps.sort((a,b)=>a-b);
+          const med=gaps[Math.floor(gaps.length/2)]||16.7;
+          const hz=Math.round(1000/med);
+          finish(hz>=25?Math.min(60,Math.max(30,hz)):60,false);
+        };
+        requestAnimationFrame(step);
+      });
+    }
+    return deskRawHzPromise.then(hz=>Math.min(protoDatagram?60:30,hz));
   }
   const onFs=()=>{if(!+$('#deskW').value)onChange()};
   document.addEventListener('fullscreenchange',onFs);
@@ -3138,7 +3182,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
       // 自动帧率在无数据报时取保守 30fps（deskRefreshHz 已按 protoDatagram 限制）；
       // 用户显式选 60 就按 60 请求，不再静默改成 30。
       const fpsSel=+$('#deskFps').value||await deskRefreshHz();
-      const codecs=await deskDetectVideoCodecs(badCodecs,wSel);
+      const codecs=await deskDetectVideoCodecs(badCodecs,wSel,fpsSel);
       if(ac.signal.aborted||my!==desk.loopId)break;
       restart=false;
       const ctl=new AbortController();curCtl=ctl;
@@ -3204,7 +3248,10 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                     const dur=deskRec.lastAt?Math.min(90000,Math.max(1500,Math.round((nowMs-deskRec.lastAt)*90))):3000;
                     deskRec.lastAt=nowMs;
                     deskRec.w=f.canvas_w||deskRec.w||1280;deskRec.h=f.canvas_h||deskRec.h||720;
-                    deskRec.chunks.push({data:new Uint8Array(f.payload),key:isKey,dur});
+                    const copy=new Uint8Array(f.payload);
+                    deskRec.chunks.push({data:copy,key:isKey,dur});
+                    deskRec.bytes+=copy.byteLength;
+                    if(deskRec.bytes>=DESK_REC_MAX_BYTES)deskRecToggle('录屏已达 256MB 上限，自动停止保存');
                   }
                 }
                 // 同条流内后端自动切换视频 codec（如 H.265 → H.264）：旧 codec 的退避与看门狗
@@ -3232,26 +3279,27 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                     const initW=f.canvas_w,initH=f.canvas_h;
                     const self=new VideoDecoder({
                       output:vf=>{
-                        // output 与 error 走同一个 codec task source：解码器 A 先解出一帧、
-                        // 紧接着报 error，error 回调已经重建出 B 之后，A 那个已入队的 output
-                        // 仍可能被调度执行。若这里不校验 vdec===self，就会把 B 的失败计数与
-                        // 看门狗一起清掉——导致连续失败永远累不到阈值（该换 codec 换不掉），
-                        // 或退避窗口被清零变成「重建→失败→立刻重建」。close() 撤不掉已入队的
-                        // output task，所以只能在这里挡住。
-                        if(vdec!==self){vf.close();return}
-                        if(my===desk.loopId){
-                          // 成功出画即清零失败计数与看门狗：一次抖动已经自愈，不该再计入阈值。
-                          decFails=0;decReadyAt=0;decNeedWatch=false;clearDecWatch();
-                          const cw=vf.displayWidth||initW||cv.width,ch=vf.displayHeight||initH||cv.height;
-                          const resized=cv.width!==cw||cv.height!==ch;
-                          if(resized){cv.width=cw;cv.height=ch;deskLayout()}
-                          ctx.drawImage(vf,0,0,cw,ch);
-                          if(resized)deskDrawCursor(); // 光标在独立叠加层上，仅画布尺寸变化时同步重画
-                          desk.hasFrame=true;
-                          desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
-                          if($('#desk-view').dataset.s!=='live')deskState('live','已连接（'+curMode+'）');
-                        }
-                        vf.close();
+                        try{
+                          // output 与 error 走同一个 codec task source：解码器 A 先解出一帧、
+                          // 紧接着报 error，error 回调已经重建出 B 之后，A 那个已入队的 output
+                          // 仍可能被调度执行。若这里不校验 vdec===self，就会把 B 的失败计数与
+                          // 看门狗一起清掉——导致连续失败永远累不到阈值（该换 codec 换不掉），
+                          // 或退避窗口被清零变成「重建→失败→立刻重建」。close() 撤不掉已入队的
+                          // output task，所以只能在这里挡住。
+                          if(vdec!==self)return;
+                          if(my===desk.loopId){
+                            // 成功出画即清零失败计数与看门狗：一次抖动已经自愈，不该再计入阈值。
+                            decFails=0;decReadyAt=0;decNeedWatch=false;clearDecWatch();
+                            const cw=vf.displayWidth||initW||cv.width,ch=vf.displayHeight||initH||cv.height;
+                            const resized=cv.width!==cw||cv.height!==ch;
+                            if(resized){cv.width=cw;cv.height=ch;deskLayout()}
+                            ctx.drawImage(vf,0,0,cw,ch);
+                            if(resized)deskDrawCursor(); // 光标在独立叠加层上，仅画布尺寸变化时同步重画
+                            desk.hasFrame=true;
+                            desk.drawn++;desk.drawnWin++;lastFrameAt=performance.now();
+                            if($('#desk-view').dataset.s!=='live')deskState('live','已连接（'+curMode+'）');
+                          }
+                        }finally{try{vf.close()}catch{}}
                       },
                       error:()=>{
                         // 已被换代或已被别的失败路径关掉：这是过期的回调，不能重复计数。
@@ -3297,14 +3345,17 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 if(vdec||decWatchTimer||decFails||decCodec){resetDecHeal()}
                 curMode='JPEG';
                 const blob=new Blob([f.payload],{type:'image/jpeg'});
-                const bmp=await createImageBitmap(blob);
-                if(my!==desk.loopId){bmp.close();break}
-                const cw=f.canvas_w||bmp.width,ch=f.canvas_h||bmp.height;
-                const resized=cv.width!==cw||cv.height!==ch;
-                if(resized){cv.width=cw;cv.height=ch;deskLayout()}
-                if(f.flags&DESK_FLAG_DELTA){ctx.drawImage(bmp,f.x,f.y,f.w||bmp.width,f.h||bmp.height)}
-                else{ctx.drawImage(bmp,0,0,cw,ch)}
-                bmp.close();
+                let bmp;
+                try{bmp=await createImageBitmap(blob)}catch{continue}
+                let resized=false;
+                try{
+                  if(my!==desk.loopId)break;
+                  const cw=f.canvas_w||bmp.width,ch=f.canvas_h||bmp.height;
+                  resized=cv.width!==cw||cv.height!==ch;
+                  if(resized){cv.width=cw;cv.height=ch;deskLayout()}
+                  if(f.flags&DESK_FLAG_DELTA){ctx.drawImage(bmp,f.x,f.y,f.w||bmp.width,f.h||bmp.height)}
+                  else{ctx.drawImage(bmp,0,0,cw,ch)}
+                }finally{try{if(bmp&&bmp.close)bmp.close()}catch{}}
                 if(resized)deskDrawCursor(); // 光标在独立叠加层上，仅画布尺寸变化时同步重画
                 desk.hasFrame=true;
                 deskRecFeedJPEG(cv);
@@ -3480,10 +3531,12 @@ async function deskStart(){
         const u=deskB64ToBytes(d.data);
         if(!deskFrameOK(deskJpegSize(u))){fail='对端返回的画面尺寸异常，已拒绝显示';break}
         const bm=await createImageBitmap(new Blob([u],{type:'image/jpeg'}));
-        if(!d.delta&&d.width>0&&d.height>0&&(cv.width!==d.width||cv.height!==d.height)){cv.width=d.width;cv.height=d.height}
-        // 显示大小由真实屏幕尺寸决定，与返回图像的像素尺寸（自动画质会改宽度）无关，画面不会忽大忽小
-        if(d.screen_width>0&&d.screen_height>0&&(desk.sw!==d.screen_width||desk.sh!==d.screen_height)){desk.sw=d.screen_width;desk.sh=d.screen_height;deskLayout()}
-        ctx.drawImage(bm,d.delta?d.x:0,d.delta?d.y:0);if(bm.close)bm.close();
+        try{
+          if(!d.delta&&d.width>0&&d.height>0&&(cv.width!==d.width||cv.height!==d.height)){cv.width=d.width;cv.height=d.height}
+          // 显示大小由真实屏幕尺寸决定，与返回图像的像素尺寸（自动画质会改宽度）无关，画面不会忽大忽小
+          if(d.screen_width>0&&d.screen_height>0&&(desk.sw!==d.screen_width||desk.sh!==d.screen_height)){desk.sw=d.screen_width;desk.sh=d.screen_height;deskLayout()}
+          ctx.drawImage(bm,d.delta?d.x:0,d.delta?d.y:0);
+        }finally{try{if(bm&&bm.close)bm.close()}catch{}}
         desk.hasFrame=true;
       }catch(e){fail='绘制帧失败: '+e;break}
       // 旧被控端不回 seq：have.seq 保持 0，永远不会带 since，行为与改造前一致
@@ -3574,11 +3627,12 @@ function deskPush(ev,force){
 // deskReleaseAllInputs 按「鼠标键 → 普通键 → 修饰键」顺序释放本端记录的全部按下态，
 // 使用 force=true 绕过 #deskCtl.checked 检查，确保切换为只看不控、失焦或切后台时远端绝不卡键。
 function deskReleaseAllInputs(){
+  const rel=[];
   if(desk.downBtns&&desk.downBtns.size){
     const p=desk.lastPos||{x:0.5,y:0.5};
     const btns=Array.from(desk.downBtns);
     desk.downBtns.clear();
-    for(const b of btns)deskPush({type:'up',x:p.x,y:p.y,button:deskBtn({button:b})},true);
+    for(const b of btns)rel.push({type:'up',x:p.x,y:p.y,button:deskBtn({button:b})});
   }
   if(desk.pressed.size){
     const plain=[],mods=[];
@@ -3586,8 +3640,15 @@ function deskReleaseAllInputs(){
       if(DESK_KEY_MODS.includes(k))mods.push(k);else plain.push(k);
     }
     desk.pressed.clear();
-    for(const k of plain)deskPush({type:'key_up',key:k},true);
-    for(const k of mods)deskPush({type:'key_up',key:k},true);
+    for(const k of plain)rel.push({type:'key_up',key:k});
+    for(const k of mods)rel.push({type:'key_up',key:k});
+  }
+  if(rel.length){
+    // 保留最近一次尚未确认送达的抬起批次：若页面随即关闭导致 blur 触发的普通 fetch 被中止，
+    // pagehide 可借此通过 keepalive:true 兜底重发。
+    desk.lastReleaseEvs=rel.slice();
+    desk.lastReleaseAt=performance.now();
+    for(const ev of rel)deskPush(ev,true);
   }
 }
 // 对端是不是 macOS：只看 peer_host 末尾的系统字段（末字段是架构），与 peerHostIsWindows 同规则。
@@ -3752,7 +3813,9 @@ function deskKeysRender(){
 // 这一轮会在发送完后接着把新排进队列的事件发掉，不会永远卡在「翻页」上。
 async function deskFlush(){
   if(desk.sending)return;
+  if(desk.flushRetryTimer){clearTimeout(desk.flushRetryTimer);desk.flushRetryTimer=0}
   desk.sending=true;
+  let needRetry=false;
   try{
     while(desk.queue.length){
       const evs=desk.queue.splice(0,100);
@@ -3761,7 +3824,11 @@ async function deskFlush(){
       // 早先批次迟到的明确失败：只提示一次，不影响本批结论，也不动队列。
       // 成功、丢弃、失败三种响应都可能带着它，所以先处理再分支。
       if(r.notice)deskToast(deskErrText(r.notice));
-      if(r.ok)continue;
+      if(r.ok){
+        desk.flushRetries=0;
+        if(!desk.queue.length)desk.lastReleaseEvs=null;
+        continue;
+      }
       // 后端显式标记连接已断时按确定失败处理：不依赖错误文案匹配，文案改了也不会静默。
       const unk=!r.conn_lost&&deskInputUnknown(r.error);
       if(unk){
@@ -3780,14 +3847,22 @@ async function deskFlush(){
         const rel=[];
         held.forEach((x,k)=>rel.push(k[0]==='b'?{type:'up',x:x.x,y:x.y,button:x.button}:{type:'key_up',key:x.key}));
         if(rel.length)desk.queue.unshift(...rel);
+        needRetry=true;
         break;
       }
       // 确定失败（含连接已断）：后面照发也是同样结局，只保留抬起事件避免远端卡键。
       deskToast(deskErrText(r.error));
       desk.queue=desk.queue.filter(x=>x.type==='up'||x.type==='key_up');
+      if(!r.conn_lost)needRetry=true;
       break;
     }
-  }finally{desk.sending=false}
+  }finally{
+    desk.sending=false;
+    if(needRetry&&connected&&desk.queue.length&&desk.flushRetries<3&&!desk.flushRetryTimer){
+      desk.flushRetries++;
+      desk.flushRetryTimer=setTimeout(()=>{desk.flushRetryTimer=0;if(connected&&desk.queue.length)deskFlush()},300);
+    }
+  }
 }
 (function(){
   const cv=$('#deskCv'),kb=$('#deskKb');
@@ -3802,6 +3877,8 @@ async function deskFlush(){
     e.preventDefault();
     const k=deskMapKey(e);
     if(!k)return;
+    // 修饰键按住不放时浏览器会持续触发 repeat keydown，过滤掉重复按下以减少噪声与误判。
+    if(e.repeat&&DESK_KEY_MODS.includes(k))return;
     desk.pressed.add(k);deskPush({type:'key_down',key:k});
   });
   kb.addEventListener('keyup',e=>{
@@ -3823,6 +3900,47 @@ async function deskFlush(){
   // 失焦或窗口失焦时把还按着的键鼠都按安全顺序抬起，防止对端卡键/拖拽锁死
   kb.addEventListener('blur',()=>{clearHintHide();deskReleaseAllInputs()});
   window.addEventListener('blur',()=>{clearHintHide();deskReleaseAllInputs()});
+  // 页面关闭/刷新时无法等待常规异步 flush：合并当前按住键鼠、队列中残留抬起事件以及
+  // 刚由 blur/visibilitychange 发出但尚未确认送达的抬起批次，统一走 keepalive POST 兜底释放。
+  window.addEventListener('pagehide',()=>{
+    clearHintHide();
+    if(!connected)return;
+    const evs=[];
+    if(desk.downBtns&&desk.downBtns.size){
+      const p=desk.lastPos||{x:0.5,y:0.5};
+      for(const b of desk.downBtns)evs.push({type:'up',x:p.x,y:p.y,button:deskBtn({button:b})});
+      desk.downBtns.clear();
+    }
+    if(desk.pressed.size){
+      const plain=[],mods=[];
+      for(const k of desk.pressed){if(DESK_KEY_MODS.includes(k))mods.push(k);else plain.push(k)}
+      desk.pressed.clear();
+      for(const k of plain)evs.push({type:'key_up',key:k});
+      for(const k of mods)evs.push({type:'key_up',key:k});
+    }
+    if(desk.queue.length){
+      const rest=[];
+      for(const x of desk.queue){
+        if(x.type==='up'||x.type==='key_up')evs.push(x);
+        else rest.push(x);
+      }
+      desk.queue=rest;
+    }
+    if(!evs.length&&desk.lastReleaseEvs&&desk.lastReleaseEvs.length&&performance.now()-desk.lastReleaseAt<2000){
+      evs.push(...desk.lastReleaseEvs);
+    }
+    desk.lastReleaseEvs=null;
+    if(!evs.length||typeof fetch!=='function')return;
+    try{
+      const p=fetch('/api/desktop/input',{
+        method:'POST',
+        keepalive:true,
+        headers:{'Content-Type':'application/json','X-Auth-Token':TOKEN},
+        body:JSON.stringify({display:+$('#deskDisp').value||0,events:evs})
+      });
+      if(p&&p.catch)p.catch(()=>{});
+    }catch{}
+  });
   // 浏览器切后台标签页/最小化时：先释放按住键鼠；若未在录屏则暂停拉流省带宽/CPU，切回前台秒级恢复
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden===true){
