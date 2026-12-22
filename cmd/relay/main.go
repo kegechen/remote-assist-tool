@@ -435,6 +435,14 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	}
 	opts.advertiseSTUN = splitList(*advertiseSTUN)
 	opts.clientUpdateSources = splitList(*clientUpdateSourcesRaw)
+	if len(opts.clientUpdateSources) > 8 {
+		return relayOptions{}, fmt.Errorf("--client-update-sources supports at most 8 sources")
+	}
+	for _, src := range opts.clientUpdateSources {
+		if err := relay.ValidateClientUpdateSource(src); err != nil {
+			return relayOptions{}, fmt.Errorf("--client-update-sources %q: %w", src, err)
+		}
+	}
 	if opts.clientUpdateSync && (opts.clientUpdateInterval < time.Minute || opts.clientUpdateInterval > 24*time.Hour) {
 		return relayOptions{}, fmt.Errorf("--client-update-interval must be between 1m and 24h")
 	}

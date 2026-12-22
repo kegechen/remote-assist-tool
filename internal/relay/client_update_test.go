@@ -209,3 +209,43 @@ func TestClientUpdateListingSourceAndMissingPlatformRejected(t *testing.T) {
 		t.Fatalf("failed fetch must not publish partial announcement, got %+v", got)
 	}
 }
+
+func TestClientUpdateSSRFAndValidationAndNilConfig(t *testing.T) {
+	// 1. ValidateClientUpdateSource 必须拒绝明文 http、回环/私网/云元数据与 localhost。
+	for _, bad := range []string{
+		"http://github.com/kegechen/remote-assist-tool",
+		"https://127.0.0.1/repo",
+		"https://0.0.0.1/repo",
+		"https://100.64.0.1/repo",
+		"https://100.100.100.200/latest/meta-data",
+		"https://169.254.169.254/latest/meta-data",
+		"https://10.0.0.1/repo",
+		"https://192.168.1.1/repo",
+		"https://localhost/repo",
+		"https://localhost./repo",
+		"https://[::1]/repo",
+		"https://[64:ff9b::127.0.0.1]/repo",
+	} {
+		if err := ValidateClientUpdateSource(bad); err == nil {
+			t.Errorf("ValidateClientUpdateSource(%q) 应被拒绝", bad)
+		}
+	}
+	if err := ValidateClientUpdateSource("https://github.com/kegechen/remote-assist-tool"); err != nil {
+		t.Fatalf("合法公网 HTTPS 源不应被拒绝: %v", err)
+	}
+
+	// 2. newClientUpdateManager(srv, nil) 不得因 cfg==nil panic。
+	m := newClientUpdateManager(&Server{}, nil)
+	if m == nil {
+		t.Fatal("newClientUpdateManager(srv, nil) 返回 nil")
+	}
+
+	// 3. 信号量并发获取响应 ctx 取消，避免慢拉取卡死 HTTP 请求。
+	m.syncSem <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := m.acquireSync(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("acquireSync 应响应 ctx 超时，实际 %v", err)
+	}
+	<-m.syncSem
+}

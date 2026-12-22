@@ -248,6 +248,16 @@ func (cfg windowsServiceConfig) validate() error {
 			return fmt.Errorf("client_update_interval must be between 1m and 24h: %q", cfg.ClientUpdateInterval)
 		}
 	}
+	if sources := splitList(cfg.ClientUpdateSources); len(sources) > 0 {
+		if len(sources) > 8 {
+			return errors.New("client_update_sources supports at most 8 sources")
+		}
+		for _, src := range sources {
+			if err := relay.ValidateClientUpdateSource(src); err != nil {
+				return fmt.Errorf("client_update_sources %q: %w", src, err)
+			}
+		}
+	}
 	// latest_version 为 none / 空时自升级字段不会随公告下发：与命令行同一个口径，
 	// 只告警不拒启（validate 失败会让服务起不来，代价远大于自升级不生效）。
 	// 告警在 relay 启动日志里打印，见 updateAnnouncementWarnings。

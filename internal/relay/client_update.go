@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -44,11 +46,10 @@ const (
 	defaultClientUpdateGitHubRepo = "https://github.com/kegechen/remote-assist-tool"
 )
 
-// DefaultClientUpdateSources 内置多源自动回退链：优先自建镜像与常用 GitHub 代理，全部失败再回退官方 GitHub。
+// DefaultClientUpdateSources 默认上游校验源：仅直连官方 GitHub 仓库拉取版本与 SHA256SUMS，
+// 避免默认信任公网第三方 TLS 终结代理或与下载源同源的镜像（防供应链篡改）；
+// 确需自定义内网镜像时可通过配置显式指定。
 var DefaultClientUpdateSources = []string{
-	"https://gh.ifly.qzz.io/remote-assist-tool/download",
-	"https://gh-proxy.org/https://github.com/kegechen/remote-assist-tool",
-	"https://ghfast.top/https://github.com/kegechen/remote-assist-tool",
 	"https://github.com/kegechen/remote-assist-tool",
 }
 
@@ -93,8 +94,9 @@ type clientUpdateManager struct {
 	allowHTTP  bool // 仅测试注入：允许 httptest 的 http:// 源
 	clock      func() time.Time
 
-	// syncMu 串行化联网拉取 + 落盘，防止后台定时器与看板点击同时拉取互相踩踏。
-	syncMu sync.Mutex
+	// syncSem 容量 1 的信号量，串行化联网拉取 + 落盘并支持 ctx.Done() 中止等待，
+	// 防止并发同步或慢拉取阻塞突破 extapi 45s 写超时。
+	syncSem chan struct{}
 
 	mu              sync.Mutex
 	managed         bool
@@ -107,26 +109,25 @@ type clientUpdateManager struct {
 
 func newClientUpdateManager(srv *Server, cfg *Config) *clientUpdateManager {
 	statePath := ""
-	if cfg != nil && strings.TrimSpace(cfg.StateDir) != "" {
-		statePath = filepath.Join(cfg.StateDir, clientUpdateFileName)
-	}
-	httpClient := cfg.clientUpdateHTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				TLSHandshakeTimeout:   8 * time.Second,
-				ResponseHeaderTimeout: 10 * time.Second,
-				IdleConnTimeout:       30 * time.Second,
-			},
+	var httpClient *http.Client
+	allowHTTP := false
+	if cfg != nil {
+		if strings.TrimSpace(cfg.StateDir) != "" {
+			statePath = filepath.Join(cfg.StateDir, clientUpdateFileName)
 		}
+		httpClient = cfg.clientUpdateHTTPClient
+		allowHTTP = cfg.clientUpdateAllowHTTP
+	}
+	if httpClient == nil {
+		httpClient = newSafeClientUpdateHTTPClient(allowHTTP)
 	}
 	m := &clientUpdateManager{
 		srv:        srv,
 		statePath:  statePath,
 		httpClient: httpClient,
-		allowHTTP:  cfg != nil && cfg.clientUpdateAllowHTTP,
+		allowHTTP:  allowHTTP,
 		clock:      time.Now,
+		syncSem:    make(chan struct{}, 1),
 		notifyCh:   make(chan struct{}, 1),
 		cfg: relayext.ClientUpdateConfig{
 			Mode:        relayext.ClientUpdateModeAuto,
@@ -140,7 +141,7 @@ func newClientUpdateManager(srv *Server, cfg *Config) *clientUpdateManager {
 	if statePath != "" {
 		if disk, err := loadClientUpdateDiskState(statePath); err == nil {
 			m.managed = disk.Managed
-			m.cfg = normalizeStoredClientUpdateConfig(disk.Config)
+			m.cfg = m.normalizeStoredClientUpdateConfig(disk.Config)
 			m.resolvedVersion = disk.ResolvedVersion
 			m.resolvedSHA256 = copyStringMap(disk.ResolvedSHA256)
 			m.syncState = disk.Sync
@@ -164,12 +165,27 @@ func newClientUpdateManager(srv *Server, cfg *Config) *clientUpdateManager {
 			intervalSec = maxClientUpdateIntervalSec
 		}
 		dlURL := strings.TrimSpace(cfg.Update.DownloadURL)
-		if dlURL == "" {
+		if dlURL == "" || !update.SafeURL(dlURL) {
 			dlURL = DefaultClientUpdateDownloadURL
 		}
 		relPage := strings.TrimSpace(cfg.Update.ReleasePage)
-		if relPage == "" {
+		if relPage == "" || !update.SafeURL(relPage) {
 			relPage = DefaultClientUpdateReleasePage
+		}
+		var validSources []string
+		for _, raw := range cfg.ClientUpdateSources {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				continue
+			}
+			if err := m.checkSourceURL(s); err != nil {
+				log.Printf("ignoring invalid client update source %q: %v", s, err)
+				continue
+			}
+			validSources = append(validSources, strings.TrimRight(s, "/"))
+			if len(validSources) >= clientUpdateMaxSources {
+				break
+			}
 		}
 		m.managed = true
 		m.cfg = relayext.ClientUpdateConfig{
@@ -178,25 +194,146 @@ func newClientUpdateManager(srv *Server, cfg *Config) *clientUpdateManager {
 			Mode:        relayext.ClientUpdateModeAuto,
 			DownloadURL: dlURL,
 			ReleasePage: relPage,
-			Sources:     append([]string(nil), cfg.ClientUpdateSources...),
+			Sources:     validSources,
 			IntervalSec: intervalSec,
 		}
 	}
 	return m
 }
 
-func normalizeStoredClientUpdateConfig(c relayext.ClientUpdateConfig) relayext.ClientUpdateConfig {
+// blockedSSRFPrefixes 覆盖 Go netip.Addr 默认未判为 Private/Loopback 的特殊保留与内网段：
+// 包含 CGNAT 100.64.0.0/10（Tailscale 内网与阿里云元数据 100.100.100.200）、0.0.0.0/8、
+// NAT64 64:ff9b::/96 等，杜绝绕过 SSRF 防护探测内网/管理面。
+var blockedSSRFPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("fec0::/10"),
+}
+
+// isBlockedSSRFIP 拒绝回环、私网、CGNAT/Tailnet、链路本地（含云元数据）、组播、保留段与未指定地址。
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	for _, p := range blockedSSRFPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func newSafeClientUpdateHTTPClient(allowPrivate bool) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   8 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	dialCtx := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if allowPrivate {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address: %w", err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isBlockedSSRFIP(ip) {
+				return nil, fmt.Errorf("blocked non-public address %s", ip.String())
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("resolve host failed: %w", err)
+		}
+		var lastErr error
+		for _, ip := range ips {
+			if isBlockedSSRFIP(ip) {
+				return nil, fmt.Errorf("blocked non-public resolved address for host")
+			}
+		}
+		for _, ip := range ips {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			// 强制直连（不走环境变量代理），确保 DialContext 始终校验真实目标域名解析后的公网 IP，
+			// 避免代理位于 127.0.0.1 被误拦或经公网 CONNECT 代理绕过 SSRF 检查。
+			Proxy:                 nil,
+			DialContext:           dialCtx,
+			TLSHandshakeTimeout:   8 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+			IdleConnTimeout:       30 * time.Second,
+		},
+	}
+}
+
+// ValidateClientUpdateSource 供 CLI 与 Windows 服务配置校验自定义更新源 URL。
+func ValidateClientUpdateSource(raw string) error {
+	return checkClientUpdateSourceURL(raw, false)
+}
+
+func (m *clientUpdateManager) normalizeStoredClientUpdateConfig(c relayext.ClientUpdateConfig) relayext.ClientUpdateConfig {
 	if c.Mode != relayext.ClientUpdateModeAuto && c.Mode != relayext.ClientUpdateModePinned {
 		c.Mode = relayext.ClientUpdateModeAuto
 	}
-	if strings.TrimSpace(c.DownloadURL) == "" {
+	if strings.TrimSpace(c.DownloadURL) == "" || !update.SafeURL(strings.TrimSpace(c.DownloadURL)) {
 		c.DownloadURL = DefaultClientUpdateDownloadURL
 	}
-	if strings.TrimSpace(c.ReleasePage) == "" {
+	if strings.TrimSpace(c.ReleasePage) == "" || !update.SafeURL(strings.TrimSpace(c.ReleasePage)) {
 		c.ReleasePage = DefaultClientUpdateReleasePage
 	}
 	if c.IntervalSec < minClientUpdateIntervalSec || c.IntervalSec > maxClientUpdateIntervalSec {
 		c.IntervalSec = defaultClientUpdateIntervalSec
+	}
+	if len(c.Sources) > 0 {
+		cleaned := make([]string, 0, len(c.Sources))
+		for _, raw := range c.Sources {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				continue
+			}
+			if err := m.checkSourceURL(s); err != nil {
+				log.Printf("dropping invalid stored client update source %q: %v", s, err)
+				continue
+			}
+			cleaned = append(cleaned, strings.TrimRight(s, "/"))
+			if len(cleaned) >= clientUpdateMaxSources {
+				break
+			}
+		}
+		c.Sources = cleaned
 	}
 	return c
 }
@@ -422,6 +559,10 @@ func (m *clientUpdateManager) validateConfig(in relayext.ClientUpdateConfig) (re
 }
 
 func (m *clientUpdateManager) checkSourceURL(raw string) error {
+	return checkClientUpdateSourceURL(raw, m.allowHTTP)
+}
+
+func checkClientUpdateSourceURL(raw string, allowHTTP bool) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {
 		return errors.New("invalid URL")
@@ -429,7 +570,7 @@ func (m *clientUpdateManager) checkSourceURL(raw string) error {
 	if u.User != nil {
 		return errors.New("userinfo is not allowed in URL")
 	}
-	if u.Scheme != "https" && !(m.allowHTTP && u.Scheme == "http") {
+	if u.Scheme != "https" && !(allowHTTP && u.Scheme == "http") {
 		return errors.New("must use https")
 	}
 	for _, r := range raw {
@@ -437,7 +578,29 @@ func (m *clientUpdateManager) checkSourceURL(raw string) error {
 			return errors.New("contains whitespace or control characters")
 		}
 	}
+	if !allowHTTP {
+		host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+			return errors.New("private or local host is not allowed")
+		}
+		if ip := net.ParseIP(host); ip != nil && isBlockedSSRFIP(ip) {
+			return errors.New("non-public IP address is not allowed")
+		}
+	}
 	return nil
+}
+
+func (m *clientUpdateManager) acquireSync(ctx context.Context) error {
+	select {
+	case m.syncSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *clientUpdateManager) releaseSync() {
+	<-m.syncSem
 }
 
 // setConfig 应用新的客户端下发策略。需要新版本校验和时会立即联网拉取；拉取或落盘失败不破坏旧生效状态。
@@ -450,8 +613,10 @@ func (m *clientUpdateManager) setConfig(ctx context.Context, req relayext.Client
 		return relayext.ClientUpdateStatus{}, err
 	}
 
-	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
+	if err := m.acquireSync(ctx); err != nil {
+		return relayext.ClientUpdateStatus{}, fmt.Errorf("%w: %v", ErrClientUpdateFetchFailed, err)
+	}
+	defer m.releaseSync()
 
 	m.mu.Lock()
 	prevManaged := m.managed
@@ -534,8 +699,10 @@ func (m *clientUpdateManager) setConfig(ctx context.Context, req relayext.Client
 
 // syncNow 立即从上游拉取一次最新版本（auto 模式）或锁定版本（pinned 模式）并更新生效公告。
 func (m *clientUpdateManager) syncNow(ctx context.Context, actor string, persist bool) (relayext.ClientUpdateStatus, error) {
-	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
+	if err := m.acquireSync(ctx); err != nil {
+		return m.status(), fmt.Errorf("%w: %v", ErrClientUpdateFetchFailed, err)
+	}
+	defer m.releaseSync()
 
 	m.mu.Lock()
 	managed := m.managed
@@ -784,6 +951,9 @@ func normalizeGitHubRepoSource(src string) string {
 
 func (m *clientUpdateManager) fetchLatestTagFromGitHubStyle(ctx context.Context, repoBase string) (string, error) {
 	latestURL := repoBase + "/releases/latest"
+	if err := m.checkSourceURL(latestURL); err != nil {
+		return "", err
+	}
 	var foundTag string
 	client := *m.httpClient
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -898,6 +1068,7 @@ func parseLatestVersionFromListing(body string) (string, error) {
 	var best string
 	hasSums := map[string]bool{}
 	sc := bufio.NewScanner(strings.NewReader(body))
+	sc.Buffer(make([]byte, 8<<10), clientUpdateMaxBodyBytes)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		m := downloadVerInURLRE.FindStringSubmatch(line)
@@ -915,6 +1086,9 @@ func parseLatestVersionFromListing(body string) (string, error) {
 			best = norm
 		}
 	}
+	if err := sc.Err(); err != nil {
+		return "", fmt.Errorf("scan listing: %w", err)
+	}
 	if best == "" {
 		return "", errors.New("no release version found in listing")
 	}
@@ -928,6 +1102,7 @@ func parseLatestVersionFromListing(body string) (string, error) {
 func parseRequiredSHA256SUMS(body string) (map[string]string, error) {
 	out := make(map[string]string, len(requiredClientUpdateAssets))
 	sc := bufio.NewScanner(strings.NewReader(body))
+	sc.Buffer(make([]byte, 8<<10), clientUpdateMaxBodyBytes)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -951,6 +1126,9 @@ func parseRequiredSHA256SUMS(body string) (map[string]string, error) {
 			return nil, fmt.Errorf("conflicting sha256 entries for %s", plat)
 		}
 		out[plat] = sum
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("scan SHA256SUMS: %w", err)
 	}
 	if len(out) != len(requiredClientUpdateAssets) {
 		var missing []string
