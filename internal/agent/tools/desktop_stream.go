@@ -517,9 +517,9 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 	fc := newFrameCache()
 	defer fc.close()
 	fk := frameKey{a.Display, a.MaxWidth, a.Quality, ""}
-	// curFPS 是当前实际推流帧率：ABR 在码率阶梯降到底后会把帧率压到 abrMinFPS（上限仍是
-	// 用户/前端选的 a.MaxFPS），所以帧间隔与编码器 -r 都跟着 curFPS 走。
-	curFPS := a.MaxFPS
+	// maxFPS 是当前允许的动态帧率上限（初始为 a.MaxFPS；数据报回退可靠流时压至 30，避免 12s 后 ABR 再次拉回 60fps 震荡）。
+	maxFPS := a.MaxFPS
+	curFPS := maxFPS
 	frameInterval := time.Second / time.Duration(curFPS)
 
 	// 按客户端声明顺序筛选视频编码候选（例如 ["h265", "h264", "jpeg"]）
@@ -630,6 +630,10 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		forceReconfig bool
 		// ladderFitted 首帧抓到源分辨率后按有效宽度重定码率档位上限（只做一次）。
 		ladderFitted bool
+		// vencWarmup 新建或重配编码器后的首个冷启动帧不计入 P90 延迟熔断样本（避免 QSV 2.8s 初始化误触发熔断）。
+		vencWarmup bool
+		// lastReportSeq 已消费的最近一次数据报反馈序号（防止 300ms 采样窗重复消费同一份 500ms 报告）。
+		lastReportSeq uint64
 	)
 	// 独立光标帧：只在对端（help）通告了 CapDeskCursor、且本平台有 Cursor 采样时才发。
 	// 旧前端遇到不认识的 RATC 会直接终止整条流，所以"没通告就完全不发"是硬约束。
@@ -723,13 +727,17 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		//    重新起链（发出去的那些帧已切回可靠流，但编码器还没重新出关键帧）。
 		if df, ok := sink.(agent.DatagramDropFeedback); ok && df.TakeDatagramDrop() {
 			forceReconfig = true
+			needFullFrame = true
 			log.Printf("desktop_stream: 数据报发送队列丢过帧，下一帧重建编码器强制出关键帧")
 		}
 		if fb, ok := sink.(agent.DatagramFeedback); ok {
 			if st := fb.DatagramStats(); st.Fallback && !fallbackHandled {
 				fallbackHandled = true
-				if curFPS > 30 {
-					curFPS = 30
+				if maxFPS > 30 {
+					maxFPS = 30
+				}
+				if curFPS > maxFPS {
+					curFPS = maxFPS
 					frameInterval = time.Second / time.Duration(curFPS)
 				}
 				flushRemain = 0
@@ -785,10 +793,13 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			return nil, fmt.Errorf("capture failed: %w", err)
 		}
 		if captureErrs > 0 {
-			// 从瞬时抓屏失败（如锁屏/解锁切桌面）恢复：清空 fc 快照并强制发一帧关键帧，让画面立即清晰刷新。
+			// 从瞬时抓屏失败（如锁屏/解锁切桌面）恢复：清空 fc 快照、强制全帧并重建视频编码器出 IDR。
 			captureErrs = 0
 			fcSince = 0
 			needFullFrame = true
+			if venc != nil {
+				forceReconfig = true
+			}
 		}
 		n := 1
 		if ops.Displays != nil {
@@ -941,6 +952,8 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 							flushRemain = 0
 							needFullFrame = true
 							forceReconfig = false
+							vencWarmup = true
+							cb = newEncoderCircuitBreaker(3, 20, 120*time.Millisecond)
 							log.Printf("desktop_stream: 编码器 %s %dx%d @%dfps %dkbps", e.Name(), ew, eh, curFPS, bps/1000)
 							break
 						}
@@ -958,8 +971,8 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					wantBps := videoBitrateForFamily(ladder.current().BitrateBps, vencFam)
 					if vencW != ew || vencH != eh || vencBitrate != wantBps || vencFPS != curFPS || forceReconfig {
 						if err := venc.Reconfigure(ew, eh, wantBps, curFPS); err != nil {
-							// 重配失败按该编码器故障处理：记熔断、从候选里移除这一族，
-							// 下一帧尝试备选（如 H.265 → H.264），全部耗尽才回落 JPEG。
+							// 重配失败按该编码器故障处理：从候选里移除这一族，
+							// 若还有备选（如 H.265 → H.264）则重置熔断器让下一帧启用备选，全部耗尽才回落 JPEG。
 							cb.recordFailure()
 							forceReconfig = false
 							failedFam := vencFam
@@ -973,6 +986,8 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 							videoPrefs = rest
 							if len(videoPrefs) == 0 {
 								videoDisabled = true
+							} else {
+								cb = newEncoderCircuitBreaker(3, 20, 120*time.Millisecond)
 							}
 							flushRemain = 0
 							needFullFrame = true
@@ -980,6 +995,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 						} else {
 							forceReconfig = false
 							vencW, vencH, vencBitrate, vencFPS = ew, eh, wantBps, curFPS
+							vencWarmup = true
 							flushRemain = 0
 							needFullFrame = true
 							log.Printf("desktop_stream: 编码器重配 %dx%d @%dfps %dkbps", ew, eh, curFPS, wantBps/1000)
@@ -995,24 +1011,45 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					if encErr != nil || len(nal) == 0 {
 						cb.recordFailure()
 						// 本帧编码失败立即关闭；若还有备选视频编码（如 H.265 失败改试 H.264），
-						// 下帧切到下一个候选，全部耗尽才彻底回落 JPEG。
+						// 重置熔断器使下帧能切到下一个候选，全部耗尽才彻底回落 JPEG。
+						failedFam := vencFam
 						closeActiveVenc()
 						var rest []string
 						for _, p := range videoPrefs {
-							if p != vencFam {
+							if p != failedFam {
 								rest = append(rest, p)
 							}
 						}
 						videoPrefs = rest
 						if len(videoPrefs) == 0 {
 							videoDisabled = true
+						} else {
+							cb = newEncoderCircuitBreaker(3, 20, 120*time.Millisecond)
 						}
 						needFullFrame = true
 					} else {
-						cb.recordSuccess(time.Since(encT0))
+						if vencWarmup {
+							// 刚创建/重配后的首个冷启动帧包含进程与硬件上下文初始化，不计入稳态编码耗时熔断窗口。
+							vencWarmup = false
+						} else {
+							cb.recordSuccess(time.Since(encT0))
+						}
 						if cb.tripped() {
+							// 当前编码族触发慢帧熔断：从候选列表剔除并重置熔断器，让下一帧尝试下一个视频候选（如 H.265 -> H.264），全部耗尽才回落 JPEG。
+							failedFam := vencFam
 							closeActiveVenc()
-							videoDisabled = true
+							var rest []string
+							for _, p := range videoPrefs {
+								if p != failedFam {
+									rest = append(rest, p)
+								}
+							}
+							videoPrefs = rest
+							if len(videoPrefs) == 0 {
+								videoDisabled = true
+							} else {
+								cb = newEncoderCircuitBreaker(3, 20, 120*time.Millisecond)
+							}
 							needFullFrame = true
 						} else {
 							var fl uint8
@@ -1116,8 +1153,19 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			action := abr.Observe(time.Since(putT0), time.Now())
 			if fb, ok := sink.(agent.DatagramFeedback); ok {
 				if st := fb.DatagramStats(); st.Active {
-					if a2 := abr.ObserveLoss(st.LossPct, time.Now()); a2 != abrHold {
-						action = a2
+					// 报告携带有效 ReportSeq 时按序号去重，防止同一份 500ms 报告被重复消费击穿滞回；
+					// ReportSeq==0 兼容旧测试 stub。
+					if st.ReportSeq == 0 || st.ReportSeq != lastReportSeq {
+						if st.ReportSeq != 0 {
+							lastReportSeq = st.ReportSeq
+						}
+						if a2 := abr.ObserveLoss(st.LossPct, time.Now()); a2 != abrHold {
+							action = a2
+						}
+					}
+					// 仍有有效丢帧（≥噪底阈值但未达降档线）时抑制 Observe 的回升动作，避免在丢包期盲目升档。
+					if st.LossPct >= abrLossNoiseFloorPct && action == abrUp {
+						action = abrHold
 					}
 				}
 			}
@@ -1139,9 +1187,9 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 				}
 				abr.Applied(time.Now())
 			case abrUp:
-				if curFPS < a.MaxFPS {
+				if curFPS < maxFPS {
 					// 先还帧率再升码率档，别在链路刚好转时一次改两样。
-					curFPS = a.MaxFPS
+					curFPS = maxFPS
 					frameInterval = time.Second / time.Duration(curFPS)
 					flushRemain = 0
 					needFullFrame = true

@@ -635,6 +635,7 @@ type chunkSink struct {
 	repLastOK   uint32
 	repLastBad  uint32
 	repSeen     bool
+	repSeq      uint64  // 每次采纳有效反馈递增，供 ABR 避免重复消费同一份 500ms 报告
 	repLoss     float64 // 近期坏帧率 EWMA（%）
 	repClean    int     // 连续干净窗口数（用于回落 FEC）
 	repHighLoss int     // 连续坏帧率 ≥50% 的窗口数（持续不降即回退可靠流）
@@ -642,9 +643,10 @@ type chunkSink struct {
 
 // DatagramStats 是数据报通道的当前反馈快照（desktop_stream 的 ABR 据此降档）。
 type DatagramStats struct {
-	Active  bool    // 数据报确实在用且已收到反馈
-	LossPct float64 // 近期坏帧率（0..100）
-	Stalled bool    // 对端报告数据报停摆
+	Active    bool    // 数据报确实在用且已收到反馈
+	LossPct   float64 // 近期坏帧率（0..100）
+	Stalled   bool    // 对端报告数据报停摆
+	ReportSeq uint64  // 单调递增报告序号（仅当有新报告时变化）
 	// Fallback 数据报曾启用过、现已回退到可靠流（发送失败 / 停摆 / 持续高丢帧）。
 	Fallback bool
 }
@@ -689,8 +691,14 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 	}
 	next := cur
 	if total > 0 {
+		// 仅在实际收到新帧的窗口递增报告序号，防止静止空报告重复把历史 repLoss 喂进 ABR。
+		s.repSeq++
 		loss := float64(dBad) / float64(total)
 		s.repLoss = 0.6*s.repLoss + 0.4*loss*100
+		// EWMA 衰减到噪底以下且本窗无坏帧时直接归零，避免浮点尾数长达十余分钟阻断 ABR 回升。
+		if dBad == 0 && s.repLoss < 0.5 {
+			s.repLoss = 0
+		}
 		// 持续一半以上帧都坏：FEC/ABR 已经救不回来了，直接回退可靠流（单向），由
 		// desktop_stream 收到 Fallback 后把帧率收到可靠流上限。
 		if loss >= 0.5 {
@@ -730,12 +738,13 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 // DatagramStats 实现 agent.DatagramFeedback。
 func (s *chunkSink) DatagramStats() DatagramStats {
 	s.reportMu.Lock()
-	seen, loss := s.repSeen, s.repLoss
+	seen, loss, seq := s.repSeen, s.repLoss, s.repSeq
 	s.reportMu.Unlock()
 	return DatagramStats{
-		Active:  seen && !s.dgramOff.Load(),
-		LossPct: loss,
-		Stalled: s.dgramOff.Load(),
+		Active:    seen && !s.dgramOff.Load(),
+		LossPct:   loss,
+		Stalled:   s.dgramOff.Load(),
+		ReportSeq: seq,
 		// 只要本次调用允许数据报并已关闭数据报通路就算回退（含还没发出首帧就因启动
 		// 停摆回退的情况：此时 dgramWasActive 仍为 false，但帧率同样必须收到 30）。
 		Fallback: s.dgramAllowed && s.dgramOff.Load(),

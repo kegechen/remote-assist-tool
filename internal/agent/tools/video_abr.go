@@ -58,8 +58,9 @@ type videoABR struct {
 // 数据报丢帧率阈值与观察节奏：坏帧率 ≥ abrLossHighPct 视为拥塞（促降档）；高于 0 未到阈值
 // 只重置"平静期"（阻止回升），不促降档。
 const (
-	abrLossHighPct = 5.0
-	abrLossMarkGap = 300 * time.Millisecond
+	abrLossHighPct       = 5.0
+	abrLossNoiseFloorPct = 0.5 // 有效丢帧噪底（%），过滤 EWMA 极小衰减尾数避免长时锁死回升
+	abrLossMarkGap       = 300 * time.Millisecond
 )
 
 // ObserveLoss 喂一次数据报实测坏帧率（%）。数据报路径没有发送侧背压，这是它的拥塞信号。
@@ -83,8 +84,8 @@ func (a *videoABR) ObserveLoss(lossPct float64, now time.Time) abrAction {
 		}
 		return abrHold
 	}
-	if lossPct > 0 {
-		// 有丢帧但未到阈值：重置回升的平静期（链路不富余），不促降档。
+	if lossPct >= abrLossNoiseFloorPct {
+		// 有有效丢帧但未到阈值：重置回升的平静期（链路不富余），不促降档。
 		a.lastStall = now
 	}
 	return abrHold

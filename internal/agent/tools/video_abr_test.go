@@ -625,3 +625,107 @@ func TestDesktopStreamCapsStartBitrateBySourceWidth(t *testing.T) {
 		t.Fatalf("1080p 源选原画起始码率应 1080p 档 8M，实际 %d", got.bps)
 	}
 }
+
+// TestVideoABRNoiseFloorDoesNotPinRecovery 回归：短暂丢包触发降档后，残留低于噪底（<0.5%）的
+// 衰减尾数不得阻止 ABR 在平静期后正常回升。
+func TestVideoABRNoiseFloorDoesNotPinRecovery(t *testing.T) {
+	abr := newVideoABR(abrConfig{
+		stallFrame: 60 * time.Millisecond,
+		evalWindow: 2 * time.Second,
+		cutStrikes: 2,
+		minCutGap:  1 * time.Second,
+		growAfter:  5 * time.Second,
+	})
+	t0 := time.Now()
+	abr.ObserveLoss(10.0, t0)
+	if a := abr.ObserveLoss(10.0, t0.Add(500*time.Millisecond)); a != abrDown {
+		t.Fatalf("连续高丢包应触发 abrDown，实际 %v", a)
+	}
+	abr.Applied(t0.Add(500 * time.Millisecond))
+	// 随后持续报告极小尾数（0.1% < 0.5% 噪底），平静期满后 Observe 应允许 abrUp
+	for i := 1; i <= 12; i++ {
+		abr.ObserveLoss(0.1, t0.Add(time.Duration(500+i*500)*time.Millisecond))
+	}
+	if a := abr.Observe(0, t0.Add(7*time.Second)); a != abrUp {
+		t.Fatalf("低于噪底的尾数不应阻断回升，实际 %v", a)
+	}
+}
+
+type slowFamilyFakeEnc struct {
+	name  string
+	delay time.Duration
+}
+
+func (e *slowFamilyFakeEnc) Name() string { return e.name }
+func (e *slowFamilyFakeEnc) Encode(_ *image.RGBA, forceKey bool) ([]byte, bool, error) {
+	if e.delay > 0 {
+		time.Sleep(e.delay)
+	}
+	return []byte{0, 0, 0, 1, 0x65, 0x88}, true, nil
+}
+func (e *slowFamilyFakeEnc) Reconfigure(_, _, _, _ int) error { return nil }
+func (e *slowFamilyFakeEnc) Close()                           {}
+
+// TestDesktopStreamSlowTripFallsBackToNextVideoFamily 回归：h265 因稳态编码超时触发慢帧熔断后，
+// 剔除 h265 时必须重置熔断器，让下一帧成功切到备选 h264 编码器，而非卡死在 cb.tripped() 永久落回 JPEG。
+func TestDesktopStreamSlowTripFallsBackToNextVideoFamily(t *testing.T) {
+	var seq atomic.Int32
+	ops := &DesktopOps{
+		Displays: func() (int, error) { return 1, nil },
+		Bounds:   func(int) (image.Rectangle, error) { return image.Rect(0, 0, 128, 96), nil },
+		Capture: func(int) (*image.RGBA, image.Rectangle, error) {
+			img := image.NewRGBA(image.Rect(0, 0, 128, 96))
+			v := uint8(seq.Add(1))
+			img.Pix[0], img.Pix[3] = v, 255
+			return img, image.Rect(0, 0, 128, 96), nil
+		},
+	}
+	var mu sync.Mutex
+	var createdFams []string
+	tool := &DesktopStreamTool{
+		enabled: true,
+		ops:     ops,
+		videoEncoderFactory: func(fam string, _, _, _, _ int) (VideoEncoder, error) {
+			mu.Lock()
+			createdFams = append(createdFams, fam)
+			mu.Unlock()
+			if fam == "h265" {
+				// 超过 120ms 慢帧阈值（cb 窗口 minSamples=5，约 6 帧触发熔断）
+				return &slowFamilyFakeEnc{name: "slow-h265", delay: 135 * time.Millisecond}, nil
+			}
+			return &slowFamilyFakeEnc{name: "fast-h264", delay: 0}, nil
+		},
+	}
+	sink := newMemStreamSink()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = tool.Run(ctx, json.RawMessage(`{"max_fps":30,"max_width":1280,"codecs":["h265","h264","jpeg"]}`), sink)
+	}()
+
+	gotH264 := false
+	for !gotH264 {
+		select {
+		case pkt := <-sink.ch:
+			h, payload, err := DecodeDesktopFrame(pkt)
+			if err == nil && len(payload) > 0 && h.Codec == DesktopCodecH264 {
+				gotH264 = true
+				cancel()
+			}
+		case <-ctx.Done():
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	<-done
+	if !gotH264 {
+		mu.Lock()
+		fams := append([]string(nil), createdFams...)
+		mu.Unlock()
+		t.Fatalf("h265 慢帧熔断后未能切换到备选 h264 编码器，创建记录=%v", fams)
+	}
+}

@@ -626,3 +626,33 @@ func TestDgramPacerCapsBatchesForLargeKeyframe(t *testing.T) {
 		t.Fatalf("大关键帧 pacing 耗时过长: %v", elapsed)
 	}
 }
+
+// TestChunkSinkDeskReportZeroTruncateAndIdleSeq 回归：
+// 1. 短暂丢包后连续干净窗口必须把 EWMA LossPct 截断归零（避免 IEEE754 浮点尾数锁死 ABR 回升十余分钟）；
+// 2. 画面静止空报告（FramesOK/FramesBad 无增量）不得递增 ReportSeq，避免把历史 LossPct 重复喂给 ABR。
+func TestChunkSinkDeskReportZeroTruncateAndIdleSeq(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, _, _ := newLaneTestDaemon(t, sess)
+	s := &chunkSink{daemon: d, id: 47, dgramAllowed: true}
+
+	// 第 1 窗出现丢包：LossPct > 0 且 ReportSeq == 1
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 18, FramesBad: 2})
+	st := s.DatagramStats()
+	if st.LossPct <= 0 || st.ReportSeq != 1 {
+		t.Fatalf("首窗丢包后 stats 异常: %+v", st)
+	}
+	// 静止空报告：计数无增长，ReportSeq 不得递增
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 18, FramesBad: 2})
+	if st2 := s.DatagramStats(); st2.ReportSeq != st.ReportSeq {
+		t.Fatalf("静止空报告不应递增 ReportSeq: got %d want %d", st2.ReportSeq, st.ReportSeq)
+	}
+	// 随后连续 12 个干净窗口：EWMA 必须衰减至噪底并归零，不能拖着极小正尾数
+	okCnt := uint32(18)
+	for i := 0; i < 12; i++ {
+		okCnt += 20
+		s.applyDeskReport(proto.DeskReportBody{FramesOK: okCnt, FramesBad: 2})
+	}
+	if st3 := s.DatagramStats(); st3.LossPct != 0 {
+		t.Fatalf("连续干净窗口后 LossPct 应归零，实际 %.8f", st3.LossPct)
+	}
+}

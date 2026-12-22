@@ -38,6 +38,7 @@ type ffmpegVideoEncoder struct {
 	frameCh     chan []byte
 	errCh       chan error
 	closeCh     chan struct{}
+	readDone    chan struct{} // readMP4Boxes 退出信号：closeLocked 先等它结束再 cmd.Wait() 遵守 os/exec 管道契约
 	psMu        sync.Mutex
 	cachedVPS   []byte
 	cachedSPS   []byte
@@ -454,6 +455,9 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 	if vaapi {
 		// VAAPI 编码器只吃硬件帧：RGBA 先转 NV12 再上传 GPU
 		args = append(args, "-vf", "format=nv12,hwupload")
+	} else if strings.HasSuffix(e.name, "_qsv") || strings.HasSuffix(e.name, "_amf") || strings.HasSuffix(e.name, "_mf") {
+		// QSV/AMF/MediaFoundation 原生吃 NV12，避免额外的 yuv420p -> nv12 二次转换或格式报错。
+		args = append(args, "-pix_fmt", "nv12")
 	} else {
 		args = append(args, "-pix_fmt", "yuv420p")
 	}
@@ -481,7 +485,7 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 			"-threads", "0",
 			"-maxrate", strconv.Itoa(e.bitrateBps),
 			"-bufsize", strconv.Itoa(e.bitrateBps),
-			"-profile:v", "baseline",
+			"-profile:v", "main",
 		)
 	}
 	args = append(args,
@@ -508,17 +512,32 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 	frameCh := make(chan []byte, 16)
 	errCh := make(chan error, 1)
 	closeCh := make(chan struct{})
+	readDone := make(chan struct{})
 	e.psMu.Lock()
 	e.mdatFmt = mdatFormatUnknown
 	e.psMu.Unlock()
 	e.procMu.Lock()
+	if e.interrupted {
+		e.procMu.Unlock()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return errors.New("encoder closed")
+	}
 	e.cmd = cmd
 	e.stdin = stdin
 	e.frameCh = frameCh
 	e.errCh = errCh
 	e.closeCh = closeCh
+	e.readDone = readDone
 	e.procMu.Unlock()
-	go e.readMP4Boxes(stdout, frameCh, errCh, closeCh)
+	go func() {
+		defer close(readDone)
+		e.readMP4Boxes(stdout, frameCh, errCh, closeCh)
+	}()
 	return nil
 }
 
@@ -1124,6 +1143,8 @@ func (e *ffmpegVideoEncoder) closeLocked() {
 	e.stdin = nil
 	cmd := e.cmd
 	e.cmd = nil
+	readDone := e.readDone
+	e.readDone = nil
 	e.procMu.Unlock()
 	if stdin != nil {
 		_ = stdin.Close()
@@ -1131,6 +1152,13 @@ func (e *ffmpegVideoEncoder) closeLocked() {
 	if cmd != nil {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
+		}
+		// 遵守 os/exec 契约：先等 StdoutPipe 读协程退出再 Wait，避免并发关闭管道引发竞态。
+		if readDone != nil {
+			select {
+			case <-readDone:
+			case <-time.After(2 * time.Second):
+			}
 		}
 		_ = cmd.Wait()
 	}

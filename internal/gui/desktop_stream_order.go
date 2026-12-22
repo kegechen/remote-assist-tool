@@ -235,6 +235,16 @@ func (r *desktopFrameReorder) push(pkt []byte, now int64) [][]byte {
 		}
 	}
 	r.pending[seq] = frameRef{data: pkt, at: now}
+	// 数据报丢帧恢复或回退可靠流后的新关键帧独立可解：流已开始交付且当前存在前序缺口时，
+	// 直接跳过旧缺口交付该关键帧（及其后续连续帧），避免每次恢复都被 reorderDelay(150ms) 白冻。
+	if r.delivered && seq > r.next && isVideoKeyframe(pkt) {
+		for s := range r.pending {
+			if s < seq {
+				delete(r.pending, s)
+			}
+		}
+		r.next = seq
+	}
 	return r.drainLocked(now)
 }
 

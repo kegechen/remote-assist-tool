@@ -539,3 +539,29 @@ func TestReorderKeyframeHoldDoesNotPrematurelySkipSubsequentFrames(t *testing.T)
 		t.Fatal("双路补齐后不应降级")
 	}
 }
+
+// TestReorderKeyframeSkipsGapImmediately 已交付流中遇到缺帧时，若新到来的帧本身是视频关键帧
+// （独立解码点），应立即跳过旧缺口交付该关键帧并重置缺口计时，不再傻等 150ms 造成白冻。
+func TestReorderKeyframeSkipsGapImmediately(t *testing.T) {
+	old := reorderFirstHold
+	reorderFirstHold = 0
+	defer func() { reorderFirstHold = old }()
+
+	r := newDesktopFrameReorder()
+	if got := r.push(mkVideoFrame(1, desktopCodecH264, true), 0); !eqSeq(seqsOf(got), []uint64{1}) {
+		t.Fatalf("首帧应立即交付 [1]，实际 %v", seqsOf(got))
+	}
+	// 2 丢失，3 先到（P 帧），此时正常暂压等待 2
+	if got := r.push(mkVideoFrame(3, desktopCodecH264, false), 16); len(got) != 0 {
+		t.Fatalf("缺 2 时 P 帧 3 应暂压，实际交付 %v", seqsOf(got))
+	}
+	// 4 到达且为新关键帧：必须立即跳过 2/3 直接交付 4，不等 reorderDelay(150ms)
+	got := r.push(mkVideoFrame(4, desktopCodecH264, true), 32)
+	if want := []uint64{4}; !eqSeq(seqsOf(got), want) {
+		t.Fatalf("新关键帧 4 到达时应立即跳过旧缺口交付 %v，实际 %v", want, seqsOf(got))
+	}
+	// 随后 5（P 帧）正常衔接交付
+	if got2 := r.push(mkVideoFrame(5, desktopCodecH264, false), 48); !eqSeq(seqsOf(got2), []uint64{5}) {
+		t.Fatalf("关键帧后继 P 帧 5 应立即交付，实际 %v", seqsOf(got2))
+	}
+}
