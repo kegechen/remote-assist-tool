@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/remote-assist/tool/internal/proto"
@@ -32,6 +33,16 @@ const (
 	dgramBurstBytes = 16 << 20
 	dgramRatePPS    = 6000
 	dgramBurstPPS   = 12000
+
+	// 全局数据报转发上限（跨所有连接共享）：防止单 IP/多连接把整台 relay 带宽与 CPU 打满。
+	dgramGlobalRateBytes  = 64 << 20
+	dgramGlobalBurstBytes = 128 << 20
+	dgramGlobalRatePPS    = 48000
+	dgramGlobalBurstPPS   = 96000
+
+	// 未就绪连接（未完成 register/join 或未声明 CapQuicDatagram）持续发数据报达到此阈值
+	// 即视为协议违规并断开连接，避免未认证连接在数据报循环空转消耗 CPU。
+	dgramUnreadyMaxDrops = 64
 )
 
 // relayCaps 返回本 relay 的能力通告（放进 RegisterResponse/JoinResponse/SessionReady）。
@@ -60,28 +71,44 @@ func sessionDatagramReady(a, b *ClientConn) bool {
 	return a != nil && b != nil && a.dgramReady.Load() && b.dgramReady.Load()
 }
 
-// dgramLimiter 简单的双维度令牌桶（字节 + 包数），只在数据报循环单 goroutine 里用，无需加锁。
+// dgramLimiter 简单的双维度令牌桶（字节 + 包数），支持单连接无锁用或经 dgramGlobalLimiter 加锁共享。
 type dgramLimiter struct {
+	rateBytes  float64
+	burstBytes float64
+	ratePPS    float64
+	burstPPS   float64
 	last       time.Time
 	tokensByte float64
 	tokensPPS  float64
 }
 
 func newDgramLimiter(now time.Time) *dgramLimiter {
-	return &dgramLimiter{last: now, tokensByte: dgramBurstBytes, tokensPPS: dgramBurstPPS}
+	return newDgramLimiterWith(now, dgramRateBytes, dgramBurstBytes, dgramRatePPS, dgramBurstPPS)
+}
+
+func newDgramLimiterWith(now time.Time, rateBytes, burstBytes, ratePPS, burstPPS float64) *dgramLimiter {
+	return &dgramLimiter{
+		rateBytes:  rateBytes,
+		burstBytes: burstBytes,
+		ratePPS:    ratePPS,
+		burstPPS:   burstPPS,
+		last:       now,
+		tokensByte: burstBytes,
+		tokensPPS:  burstPPS,
+	}
 }
 
 // allow 报告这一包（n 字节）能否放行；先按经过时间补充令牌再扣。
 func (l *dgramLimiter) allow(n int, now time.Time) bool {
 	dt := now.Sub(l.last).Seconds()
 	if dt > 0 {
-		l.tokensByte += dt * dgramRateBytes
-		if l.tokensByte > dgramBurstBytes {
-			l.tokensByte = dgramBurstBytes
+		l.tokensByte += dt * l.rateBytes
+		if l.tokensByte > l.burstBytes {
+			l.tokensByte = l.burstBytes
 		}
-		l.tokensPPS += dt * dgramRatePPS
-		if l.tokensPPS > dgramBurstPPS {
-			l.tokensPPS = dgramBurstPPS
+		l.tokensPPS += dt * l.ratePPS
+		if l.tokensPPS > l.burstPPS {
+			l.tokensPPS = l.burstPPS
 		}
 		l.last = now
 	}
@@ -93,28 +120,64 @@ func (l *dgramLimiter) allow(n int, now time.Time) bool {
 	return true
 }
 
+type dgramGlobalLimiter struct {
+	mu  sync.Mutex
+	lim *dgramLimiter
+}
+
+func newDgramGlobalLimiter(now time.Time) *dgramGlobalLimiter {
+	return &dgramGlobalLimiter{
+		lim: newDgramLimiterWith(now, dgramGlobalRateBytes, dgramGlobalBurstBytes, dgramGlobalRatePPS, dgramGlobalBurstPPS),
+	}
+}
+
+func (g *dgramGlobalLimiter) allow(n int, now time.Time) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	ok := g.lim.allow(n, now)
+	g.mu.Unlock()
+	return ok
+}
+
 // serveDgramLoop 是单个 QUIC 连接的数据报接收 → 转发循环。ctx 取消或连接关闭时退出。
 func (s *Server) serveDgramLoop(ctx context.Context, client *ClientConn, dc quictransport.DatagramConn) {
 	lim := newDgramLimiter(time.Now())
+	unreadyDrops := 0
 	for {
 		b, err := dc.ReceiveDatagram(ctx)
 		if err != nil {
 			return
 		}
-		if len(b) == 0 || len(b) > maxRelayDgramSize {
-			s.dgramDrop.Add(1)
-			continue
-		}
-		if !client.dgramReady.Load() {
-			s.dgramDrop.Add(1)
-			continue
-		}
-		if !lim.allow(len(b), time.Now()) {
+		now := time.Now()
+		// 限速置于 dgramReady 之前，防止未注册连接绕过限速以无上限速率轰炸打满 CPU。
+		if !lim.allow(len(b), now) {
 			// 超速静默丢弃：不断连、不回错误（数据报语义本就可丢，断连会把丢包放大成会话中断）。
 			s.dgramDrop.Add(1)
 			continue
 		}
-		peer, _, _ := s.sessions.findPeerTraffic(client.ID)
+		// 未就绪检查置于尺寸过滤之前，防止未注册连接通过发空包/超大包绕过 64 次断连阈值。
+		if !client.dgramReady.Load() {
+			s.dgramDrop.Add(1)
+			unreadyDrops++
+			if unreadyDrops >= dgramUnreadyMaxDrops {
+				if client.Conn != nil {
+					_ = client.Conn.Close()
+				}
+				return
+			}
+			continue
+		}
+		if len(b) == 0 || len(b) > maxRelayDgramSize {
+			s.dgramDrop.Add(1)
+			continue
+		}
+		if !s.dgramGlobalLim.allow(len(b), now) {
+			s.dgramDrop.Add(1)
+			continue
+		}
+		peer, ctr, fromShare := s.sessions.findPeerTraffic(client.ID)
 		if peer == nil || !peer.dgramReady.Load() || peer.dgramConn == nil {
 			s.dgramDrop.Add(1)
 			continue
@@ -123,6 +186,7 @@ func (s *Server) serveDgramLoop(ctx context.Context, client *ClientConn, dc quic
 			s.dgramDrop.Add(1)
 			continue
 		}
+		ctr.addUDP(fromShare, len(b))
 		s.dgramFwd.Add(1)
 	}
 }

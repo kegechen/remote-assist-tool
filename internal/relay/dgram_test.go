@@ -276,3 +276,53 @@ func TestRelayForwardsDeskReport(t *testing.T) {
 		t.Fatalf("MsgDeskReport 未原样转发: %+v", got)
 	}
 }
+
+// TestRelayDgramTrafficCounterAndUnreadyFlood 回归：
+// 1) 转发的数据报字节必须计入会话流量计数器（udp）；
+// 2) 未注册/未就绪连接持续轰炸数据报达到阈值时必须断开连接。
+func TestRelayDgramTrafficCounterAndUnreadyFlood(t *testing.T) {
+	srv, addr := startQUICRelay(t, nil)
+	srv.EnableTrafficCounters()
+	caps := []string{proto.CapQuicDatagram}
+
+	share, shareDC := dialQUICDgram(t, addr)
+	share.send(t, proto.MsgRegisterRequest, &proto.RegisterRequest{Version: "v2.0.0-test", Caps: caps})
+	var reg proto.RegisterResponse
+	share.recv(t, proto.MsgRegisterResponse, &reg)
+
+	help, helpDC := dialQUICDgram(t, addr)
+	help.send(t, proto.MsgJoinRequest, &proto.JoinRequest{Code: reg.Code, Version: "v2.0.0-test", Caps: caps})
+	var join proto.JoinResponse
+	help.recv(t, proto.MsgJoinResponse, &join)
+	var ready proto.SessionReady
+	share.recv(t, proto.MsgSessionReady, &ready)
+
+	payload := make([]byte, 512)
+	if err := shareDC.SendDatagram(payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recvDatagram(t, helpDC, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var udpUp uint64
+	srv.sessions.mu.RLock()
+	for _, sess := range srv.sessions.sessions {
+		if sess.Code == reg.Code && sess.traffic != nil {
+			udpUp = sess.traffic.load().UDPUp
+		}
+	}
+	srv.sessions.mu.RUnlock()
+	if udpUp < 512 {
+		t.Fatalf("QUIC 数据报转发流量应计入会话 UDP 计数器，实际 UDPUp=%d", udpUp)
+	}
+
+	// 未注册连接连发超过 dgramUnreadyMaxDrops 条数据报应被主动断开。
+	rogue, rogueDC := dialQUICDgram(t, addr)
+	for i := 0; i < dgramUnreadyMaxDrops+20; i++ {
+		_ = rogueDC.SendDatagram([]byte("flood"))
+	}
+	_ = rogue.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := rogue.r.ReadByte(); err == nil {
+		t.Fatal("未就绪连接持续轰炸数据报后应被断开")
+	}
+}

@@ -250,6 +250,7 @@ type Server struct {
 	rejectSampleCtr   uint64                  // 限流拒绝审计采样计数（原子）
 	dgramFwd          atomic.Uint64           // 转发的 QUIC 数据报条数（relay 2.0）
 	dgramDrop         atomic.Uint64           // 丢弃的 QUIC 数据报条数（超限/无对端/超速等）
+	dgramGlobalLim    *dgramGlobalLimiter     // 全局 QUIC 数据报转发限速桶
 	// rejectWin 按拒绝原因做内存滑动窗口计数，超阈值只告警不封禁（G13 拒绝原因观测）。
 	rejectWin *rejectWindow
 
@@ -377,6 +378,7 @@ func NewServer(cfg *Config) (*Server, error) {
 		controlLimiterGlobal:     ratelimit.NewBucket(limits.ControlRateGlobal, limits.ControlBurstGlobal),
 		toolLimiterPerConn:       ratelimit.NewKeyedLimiter(limits.ToolRateKiBPerConnection, limits.ToolBurstKiBPerConnection, limits.LimiterMaxKeys, limiterIdleDuration),
 		toolLimiterGlobal:        ratelimit.NewBucket(limits.ToolRateKiBGlobal, limits.ToolBurstKiBGlobal),
+		dgramGlobalLim:           newDgramGlobalLimiter(time.Now()),
 		rejectWin:                newRejectWindow(time.Duration(limits.RejectWindowSeconds)*time.Second, limits.RejectReasonAlarmThreshold),
 		limits:                   limits,
 		updateInfoFile:           cfg.UpdateInfoFile,
@@ -1199,11 +1201,19 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 	logger.LogConnection(clientIP, clientID, true, "客户端已连接")
 
 	// 数据报转发循环（relay 2.0）：只在本连接与对端都支持 QUIC 数据报时才有意义；本端不支持
-	// 就不起循环。ctx 随本连接处理函数退出而取消，ReceiveDatagram 随之返回。
+	// 就不起循环。ctx 随本连接处理函数退出而取消，并用 dgramWG 确保退出排空先于 connWG Done。
 	dctx, dcancel := context.WithCancel(context.Background())
-	defer dcancel()
+	var dgramWG sync.WaitGroup
+	defer func() {
+		dcancel()
+		dgramWG.Wait()
+	}()
 	if dgramConn != nil && dgramConn.SupportsDatagram() {
-		go s.serveDgramLoop(dctx, client, dgramConn)
+		dgramWG.Add(1)
+		go func() {
+			defer dgramWG.Done()
+			s.serveDgramLoop(dctx, client, dgramConn)
+		}()
 	}
 
 	defer func() {
