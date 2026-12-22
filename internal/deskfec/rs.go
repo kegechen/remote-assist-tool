@@ -13,8 +13,9 @@ const (
 )
 
 var (
-	gfExp [512]byte
-	gfLog [256]byte
+	gfExp      [512]byte
+	gfLog      [256]byte
+	gfMulTable [256][256]byte
 )
 
 func init() {
@@ -30,13 +31,16 @@ func init() {
 	for i := 255; i < len(gfExp); i++ {
 		gfExp[i] = gfExp[i-255]
 	}
+	for a := 1; a < 256; a++ {
+		la := int(gfLog[a])
+		for b := 1; b < 256; b++ {
+			gfMulTable[a][b] = gfExp[la+int(gfLog[b])]
+		}
+	}
 }
 
 func gfMul(a, b byte) byte {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	return gfExp[int(gfLog[a])+int(gfLog[b])]
+	return gfMulTable[a][b]
 }
 
 func gfInv(a byte) byte {
@@ -81,9 +85,10 @@ func rsEncodeInto(shards [][]byte, k, m int) {
 			if c == 0 {
 				continue
 			}
+			mulRow := &gfMulTable[c]
 			d := shards[j]
 			for t := 0; t < shardLen; t++ {
-				p[t] ^= gfMul(c, d[t])
+				p[t] ^= mulRow[d[t]]
 			}
 		}
 	}
@@ -134,23 +139,30 @@ func rsReconstruct(shards [][]byte, k, m int) bool {
 		return false
 	}
 	shardLen := len(shards[have[0]])
+	// 仅对缺失的数据片（shards[j] == nil）做矩阵恢复，避免缺 1 片时重算并新分配全部 k 个数据片。
 	recovered := make([][]byte, k)
 	for j := 0; j < k; j++ {
+		if shards[j] != nil {
+			continue
+		}
 		out := make([]byte, shardLen)
 		for r := 0; r < k; r++ {
 			c := inv[j][r]
 			if c == 0 {
 				continue
 			}
+			mulRow := &gfMulTable[c]
 			src := shards[have[r]]
 			for t := 0; t < shardLen; t++ {
-				out[t] ^= gfMul(c, src[t])
+				out[t] ^= mulRow[src[t]]
 			}
 		}
 		recovered[j] = out
 	}
 	for j := 0; j < k; j++ {
-		shards[j] = recovered[j]
+		if shards[j] == nil {
+			shards[j] = recovered[j]
+		}
 	}
 	return true
 }

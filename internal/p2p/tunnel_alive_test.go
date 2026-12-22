@@ -19,9 +19,7 @@ func TestUDPTunnelIsAlive(t *testing.T) {
 	}
 
 	// 距最近收到数据超过 peerTimeout：判死（不等待真实超时，直接改最近收包时刻）。
-	t2.lastRecvMu.Lock()
-	t2.lastRecvTime = time.Now().Add(-peerTimeout - time.Second)
-	t2.lastRecvMu.Unlock()
+	t2.lastRecvNano.Store(tunnelMonoNow() - int64(peerTimeout+time.Second))
 	if t2.IsAlive() {
 		t.Fatal("超过 peerTimeout 没收到对端数据应判死")
 	}

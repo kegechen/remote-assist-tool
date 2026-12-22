@@ -19,12 +19,13 @@ func AEADSeal(key *[32]byte, plain, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("new aead: %w", err)
 	}
-	nonce := make([]byte, aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
+	nonceSize := aead.NonceSize()
+	// 一次性按 [nonce][plain+tag] 精确预分配，避免 append(nonce) 后 aead.Seal 触发整帧二次拷贝。
+	out := make([]byte, nonceSize, nonceSize+len(plain)+aead.Overhead())
+	if _, err := rand.Read(out[:nonceSize]); err != nil {
 		return nil, fmt.Errorf("rand nonce: %w", err)
 	}
-	out := append([]byte{}, nonce...)
-	out = aead.Seal(out, nonce, plain, aad)
+	out = aead.Seal(out, out[:nonceSize], plain, aad)
 	return out, nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/remote-assist/tool/internal/proto"
@@ -145,10 +146,8 @@ type UDPTunnel struct {
 	// dgramCh 不可靠数据报的投递队列（不保序、可丢）；读端是 ReceiveDatagram。
 	dgramCh chan []byte
 
-	// Peer liveness detection
-	lastRecvTime time.Time // last time any packet was received from peer
-	// lastRecvMu 保护 lastRecvTime 的并发读写（recvLoop 写，IsAlive 读）。
-	lastRecvMu sync.Mutex
+	// Peer liveness detection (monotonic nanos since tunnelEpoch, lock-free atomic)
+	lastRecvNano atomic.Int64
 
 	// Partial read buffer (when payload > caller's Read buffer)
 	partialData []byte
@@ -159,17 +158,27 @@ type UDPTunnel struct {
 	stopCh     chan struct{}
 }
 
+var tunnelEpoch = time.Now()
+
+func tunnelMonoNow() int64 {
+	return int64(time.Since(tunnelEpoch))
+}
+
+func tunnelMonoSince(ns int64) time.Duration {
+	return time.Duration(tunnelMonoNow() - ns)
+}
+
 // NewUDPTunnel creates a new reliable UDP tunnel
 func NewUDPTunnel(conn *net.UDPConn, remoteAddr *net.UDPAddr) *UDPTunnel {
 	t := &UDPTunnel{
-		conn:         conn,
-		remoteAddr:   remoteAddr,
-		lastRecvTime: time.Now(),
-		sendWin:      make(map[uint32]*pendingPacket),
-		recvBuf:      make(map[uint32][]byte),
-		dgramCh:      make(chan []byte, 256),
-		stopCh:       make(chan struct{}),
+		conn:       conn,
+		remoteAddr: remoteAddr,
+		sendWin:    make(map[uint32]*pendingPacket),
+		recvBuf:    make(map[uint32][]byte),
+		dgramCh:    make(chan []byte, 256),
+		stopCh:     make(chan struct{}),
 	}
+	t.lastRecvNano.Store(tunnelMonoNow())
 	t.sendCond = sync.NewCond(&t.sendWinMu)
 	t.recvCond = sync.NewCond(&t.recvMu)
 	go t.recvLoop()
@@ -181,15 +190,15 @@ func NewUDPTunnel(conn *net.UDPConn, remoteAddr *net.UDPAddr) *UDPTunnel {
 // NewUDPRelayTunnel creates a tunnel that routes through a UDP relay server
 func NewUDPRelayTunnel(conn *net.UDPConn, relayAddr *net.UDPAddr, sessionID string) *UDPTunnel {
 	t := &UDPTunnel{
-		conn:         conn,
-		remoteAddr:   relayAddr,
-		relayHeader:  makeRelayHeader(sessionID),
-		lastRecvTime: time.Now(),
-		sendWin:      make(map[uint32]*pendingPacket),
-		recvBuf:      make(map[uint32][]byte),
-		dgramCh:      make(chan []byte, 256),
-		stopCh:       make(chan struct{}),
+		conn:        conn,
+		remoteAddr:  relayAddr,
+		relayHeader: makeRelayHeader(sessionID),
+		sendWin:     make(map[uint32]*pendingPacket),
+		recvBuf:     make(map[uint32][]byte),
+		dgramCh:     make(chan []byte, 256),
+		stopCh:      make(chan struct{}),
 	}
+	t.lastRecvNano.Store(tunnelMonoNow())
 	t.sendCond = sync.NewCond(&t.sendWinMu)
 	t.recvCond = sync.NewCond(&t.recvMu)
 	go t.recvLoop()
@@ -519,14 +528,11 @@ func (t *UDPTunnel) recvLoop() {
 		if err != nil {
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 				// Check if peer is still alive (keepalive arrives every 10s)
-				t.lastRecvMu.Lock()
-				if time.Since(t.lastRecvTime) > peerTimeout {
-					t.lastRecvMu.Unlock()
+				if tunnelMonoSince(t.lastRecvNano.Load()) > peerTimeout {
 					log.Printf("P2P: no packet from peer for %v, closing tunnel", peerTimeout)
 					t.Close()
 					return
 				}
-				t.lastRecvMu.Unlock()
 				continue
 			}
 			// Fatal error - close tunnel
@@ -534,8 +540,8 @@ func (t *UDPTunnel) recvLoop() {
 			return
 		}
 
-		// Ignore packets from wrong peer
-		if addr.String() != t.remoteAddr.String() {
+		// Ignore packets from wrong peer (avoid per-packet addr.String() allocations on 60fps hot path)
+		if addr.Port != t.remoteAddr.Port || addr.Zone != t.remoteAddr.Zone || !addr.IP.Equal(t.remoteAddr.IP) {
 			continue
 		}
 
@@ -544,10 +550,8 @@ func (t *UDPTunnel) recvLoop() {
 		}
 		pktType := buf[0]
 		if pktType == pktTypeDatagram {
-			// 不可靠数据报：刷新活性后直接投递，不进 seq/ACK/乱序缓冲。
-			t.lastRecvMu.Lock()
-			t.lastRecvTime = time.Now()
-			t.lastRecvMu.Unlock()
+			// 不可靠数据报：无锁刷新单调活性后直接投递，不进 seq/ACK/乱序缓冲。
+			t.lastRecvNano.Store(tunnelMonoNow())
 			if n > 1 {
 				b := make([]byte, n-1)
 				copy(b, buf[1:n])
@@ -560,9 +564,7 @@ func (t *UDPTunnel) recvLoop() {
 		}
 
 		// Peer is alive - update liveness tracker
-		t.lastRecvMu.Lock()
-		t.lastRecvTime = time.Now()
-		t.lastRecvMu.Unlock()
+		t.lastRecvNano.Store(tunnelMonoNow())
 
 		seq := binary.BigEndian.Uint32(buf[1:5])
 
@@ -729,9 +731,7 @@ func (t *UDPTunnel) IsAlive() bool {
 	}
 	t.closeMutex.Unlock()
 
-	t.lastRecvMu.Lock()
-	alive := time.Since(t.lastRecvTime) < peerTimeout
-	t.lastRecvMu.Unlock()
+	alive := tunnelMonoSince(t.lastRecvNano.Load()) < peerTimeout
 	return alive
 }
 
