@@ -3,6 +3,7 @@ package p2p
 import (
 	"bytes"
 	"compress/flate"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"net"
@@ -518,7 +519,7 @@ func TestTunnelReadDoesNotTruncateOversizedBuffer(t *testing.T) {
 	defer t2.Close()
 
 	big := bytes.Repeat([]byte("Z"), 80*1024)
-	t2.recvCh <- big
+	t2.enqueueReadyForTest(big)
 	got := make([]byte, 0, len(big))
 	buf := make([]byte, 4096)
 	for len(got) < len(big) {
@@ -530,5 +531,38 @@ func TestTunnelReadDoesNotTruncateOversizedBuffer(t *testing.T) {
 	}
 	if !bytes.Equal(got, big) {
 		t.Fatalf("Read 截断或损坏数据: got=%d want=%d", len(got), len(big))
+	}
+}
+
+// TestTunnelSlowReaderDoesNotBlockDatagrams 回归：可靠流接收队列满载（无人调用 Read）时，
+// recvLoop 不得阻塞，不可靠数据报与 Stats() 必须持续可用，避免全双工死锁。
+func TestTunnelSlowReaderDoesNotBlockDatagrams(t *testing.T) {
+	t1, t2 := createTunnelPair(t)
+	defer t1.Close()
+	defer t2.Close()
+
+	// 先把 t2 的 readyBuf 填满到 recvChanSize。
+	t2.recvMu.Lock()
+	for t2.readyCount < recvChanSize {
+		t2.pushReadyLocked([]byte("fill"))
+	}
+	t2.recvMu.Unlock()
+
+	// 异步向 t1 写有序可靠数据（触发 t2 满载拒收），紧接着发数据报。
+	go func() { _, _ = t1.Write([]byte("backpressured-data")) }()
+	time.Sleep(30 * time.Millisecond)
+
+	wantDG := []byte("dgram-under-backpressure")
+	if err := t1.SendDatagram(wantDG); err != nil {
+		t.Fatalf("SendDatagram failed: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	gotDG, err := t2.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatalf("满载时 recvLoop 不得阻塞数据报接收: %v", err)
+	}
+	if !bytes.Equal(gotDG, wantDG) {
+		t.Fatalf("收到数据报不符: got=%q want=%q", gotDG, wantDG)
 	}
 }

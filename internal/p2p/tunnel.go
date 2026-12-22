@@ -134,10 +134,14 @@ type UDPTunnel struct {
 	sendClosed           bool                      // Close 时置位 + Broadcast，令流控中的 Write 返回 EOF
 
 	// Receive state
-	nextRecvSeq uint32            // next expected sequence number
-	recvBuf     map[uint32][]byte // out-of-order packet buffer
-	recvMu      sync.Mutex        // protects nextRecvSeq and recvBuf
-	recvCh      chan []byte       // in-order delivery channel
+	nextRecvSeq uint32                 // next expected sequence number
+	recvBuf     map[uint32][]byte      // out-of-order packet buffer
+	readyBuf    [recvChanSize][]byte   // fixed ring buffer for in-order delivery (zero-alloc O(1))
+	readyHead   int                    // ring head index
+	readyCount  int                    // current queued items in readyBuf
+	recvClosed  bool                   // Close 时置位并广播 recvCond，唤醒阻塞在 Read 的调用方
+	recvMu      sync.Mutex             // protects nextRecvSeq, recvBuf, readyBuf/Head/Count, recvClosed
+	recvCond    *sync.Cond             // 基于 recvMu：有按序数据或关闭时唤醒 Read
 	// dgramCh 不可靠数据报的投递队列（不保序、可丢）；读端是 ReceiveDatagram。
 	dgramCh chan []byte
 
@@ -163,11 +167,11 @@ func NewUDPTunnel(conn *net.UDPConn, remoteAddr *net.UDPAddr) *UDPTunnel {
 		lastRecvTime: time.Now(),
 		sendWin:      make(map[uint32]*pendingPacket),
 		recvBuf:      make(map[uint32][]byte),
-		recvCh:       make(chan []byte, recvChanSize),
 		dgramCh:      make(chan []byte, 256),
 		stopCh:       make(chan struct{}),
 	}
 	t.sendCond = sync.NewCond(&t.sendWinMu)
+	t.recvCond = sync.NewCond(&t.recvMu)
 	go t.recvLoop()
 	go t.retransmitLoop()
 	go t.keepaliveLoop()
@@ -183,11 +187,11 @@ func NewUDPRelayTunnel(conn *net.UDPConn, relayAddr *net.UDPAddr, sessionID stri
 		lastRecvTime: time.Now(),
 		sendWin:      make(map[uint32]*pendingPacket),
 		recvBuf:      make(map[uint32][]byte),
-		recvCh:       make(chan []byte, recvChanSize),
 		dgramCh:      make(chan []byte, 256),
 		stopCh:       make(chan struct{}),
 	}
 	t.sendCond = sync.NewCond(&t.sendWinMu)
+	t.recvCond = sync.NewCond(&t.recvMu)
 	go t.recvLoop()
 	go t.retransmitLoop()
 	go t.keepaliveLoop()
@@ -236,30 +240,58 @@ func (t *UDPTunnel) Read(b []byte) (int, error) {
 		return n, nil
 	}
 
-	// Wait for next in-order payload from recvLoop
-	select {
-	case <-t.stopCh:
+	t.recvMu.Lock()
+	for t.readyCount == 0 && !t.recvClosed {
+		t.recvCond.Wait()
+	}
+	if t.readyCount == 0 && t.recvClosed {
+		t.recvMu.Unlock()
 		return 0, io.EOF
-	case data, ok := <-t.recvCh:
-		if !ok {
-			return 0, io.EOF
-		}
-		n := copy(b, data)
-		if n < len(data) {
-			// Buffer remainder for next Read call without truncating oversized payloads.
-			rem := data[n:]
-			if cap(t.partialData) < len(rem) {
-				sz := 64 * 1024
-				if len(rem) > sz {
-					sz = len(rem)
-				}
-				t.partialData = make([]byte, sz)
-			} else {
-				t.partialData = t.partialData[:cap(t.partialData)]
+	}
+	data := t.readyBuf[t.readyHead]
+	t.readyBuf[t.readyHead] = nil
+	t.readyHead = (t.readyHead + 1) % recvChanSize
+	t.readyCount--
+	// 腾出空位后顺手将 recvBuf 中已连续就绪的乱序包推进 readyBuf，避免额外等待。
+	t.promoteBufferedLocked()
+	t.recvMu.Unlock()
+
+	n := copy(b, data)
+	if n < len(data) {
+		// Buffer remainder for next Read call without truncating oversized payloads.
+		rem := data[n:]
+		if cap(t.partialData) < len(rem) {
+			sz := 64 * 1024
+			if len(rem) > sz {
+				sz = len(rem)
 			}
-			t.partialOff = copy(t.partialData, rem)
+			t.partialData = make([]byte, sz)
+		} else {
+			t.partialData = t.partialData[:cap(t.partialData)]
 		}
-		return n, nil
+		t.partialOff = copy(t.partialData, rem)
+	}
+	return n, nil
+}
+
+// pushReadyLocked 将按序包压入固定环形队列。调用方须持有 recvMu 且确保 readyCount < recvChanSize。
+func (t *UDPTunnel) pushReadyLocked(data []byte) {
+	tail := (t.readyHead + t.readyCount) % recvChanSize
+	t.readyBuf[tail] = data
+	t.readyCount++
+}
+
+// promoteBufferedLocked 将 recvBuf 中紧接 nextRecvSeq 的连续包搬入环形队列（不超过 recvChanSize）。
+// 调用方须持有 recvMu。
+func (t *UDPTunnel) promoteBufferedLocked() {
+	for t.readyCount < recvChanSize {
+		buffered, ok := t.recvBuf[t.nextRecvSeq]
+		if !ok {
+			return
+		}
+		t.pushReadyLocked(buffered)
+		delete(t.recvBuf, t.nextRecvSeq)
+		t.nextRecvSeq++
 	}
 }
 
@@ -455,11 +487,15 @@ func (t *UDPTunnel) close(notify bool) error {
 		}
 	}
 	close(t.stopCh)
-	// 唤醒可能阻塞在发送窗口流控里的 Write，令其返回 EOF
+	// 唤醒可能阻塞在发送窗口流控里的 Write 与阻塞在 Read 的调用方，令其返回 EOF
 	t.sendWinMu.Lock()
 	t.sendClosed = true
 	t.sendCond.Broadcast()
 	t.sendWinMu.Unlock()
+	t.recvMu.Lock()
+	t.recvClosed = true
+	t.recvCond.Broadcast()
+	t.recvMu.Unlock()
 	return t.conn.Close()
 }
 
@@ -567,27 +603,23 @@ func (t *UDPTunnel) recvLoop() {
 				continue
 			}
 
-			// 仅当包已被接受（顺序到达 / 重复旧包 / 成功存入 recvBuf）时才回 ACK。
-			// 若乱序缓冲已满而丢弃该包，绝不能回 ACK，否则发送端删掉重传项后 nextRecvSeq 会永久卡死。
+			// 仅当包已被接受（顺序到达且 readyQ 未满 / 重复旧包 / 成功存入 recvBuf）时才回 ACK。
+			// 绝不在 recvLoop 阻塞等待消费端：readyQ 满时不收新包不回 ACK，由发送端重传自然背压，
+			// 确保 ACK、Keepalive 与不可靠数据报永不被慢消费端拖死。
 			shouldAck := false
 			t.recvMu.Lock()
+			if t.recvClosed {
+				t.recvMu.Unlock()
+				return
+			}
 			diff := int32(seq - t.nextRecvSeq)
 			if diff == 0 {
-				shouldAck = true
-				t.sendAck(seq)
-				// In-order: deliver immediately
-				t.deliverToChannel(payload)
-				t.nextRecvSeq++
-
-				// Deliver any consecutive buffered packets
-				for {
-					if buffered, ok := t.recvBuf[t.nextRecvSeq]; ok {
-						t.deliverToChannel(buffered)
-						delete(t.recvBuf, t.nextRecvSeq)
-						t.nextRecvSeq++
-					} else {
-						break
-					}
+				if t.readyCount < recvChanSize {
+					t.pushReadyLocked(payload)
+					t.nextRecvSeq++
+					t.promoteBufferedLocked()
+					t.recvCond.Signal()
+					shouldAck = true
 				}
 			} else if diff > 0 {
 				// Out of order: buffer for later delivery
@@ -602,20 +634,21 @@ func (t *UDPTunnel) recvLoop() {
 				shouldAck = true
 			}
 			t.recvMu.Unlock()
-			if shouldAck && diff != 0 {
+			if shouldAck {
 				t.sendAck(seq)
 			}
 		}
 	}
 }
 
-// deliverToChannel sends payload to the receive channel for Read() to consume.
-// Blocks if channel is full (natural backpressure). Must be called with recvMu held.
-func (t *UDPTunnel) deliverToChannel(data []byte) {
-	select {
-	case t.recvCh <- data:
-	case <-t.stopCh:
+// enqueueReadyForTest 供包内测试直接向 readyBuf 注入数据。
+func (t *UDPTunnel) enqueueReadyForTest(data []byte) {
+	t.recvMu.Lock()
+	if t.readyCount < recvChanSize {
+		t.pushReadyLocked(data)
+		t.recvCond.Signal()
 	}
+	t.recvMu.Unlock()
 }
 
 // sendAck sends an ACK packet for the given sequence number
