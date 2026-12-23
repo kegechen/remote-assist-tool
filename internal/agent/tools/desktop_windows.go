@@ -481,6 +481,9 @@ func platformDesktopOps() *DesktopOps {
 		CursorShape: func(display int) (CursorShapeInfo, bool) {
 			return dxgiCursorShape(display)
 		},
+		CursorShapeHash: func(display int) (uint64, int16, int16, bool) {
+			return dxgiCursorShapeHash(display)
+		},
 		CaptureHint: func(display int) (*image.RGBA, image.Rectangle, *image.RGBA, image.Rectangle, error) {
 			var (
 				img, prev   *image.RGBA

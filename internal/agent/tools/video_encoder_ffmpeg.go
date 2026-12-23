@@ -143,7 +143,9 @@ func videoEncoderTuning(name string) []string {
 	low := strings.ToLower(name)
 	switch {
 	case strings.Contains(low, "nvenc"):
-		args := []string{"-preset", "p1", "-tune", "ull", "-rc", "vbr", "-zerolatency", "1", "-delay", "0"}
+		// p3 在 tune=ull 下兼顾极低编码延迟与运动估计精度，避免 p1 在拖动窗口等动态画面下
+		// 产生明显块效应马赛克。
+		args := []string{"-preset", "p3", "-tune", "ull", "-rc", "vbr", "-zerolatency", "1", "-delay", "0"}
 		if strings.HasPrefix(low, "h264_") {
 			args = append(args, "-profile:v", "main")
 		}
@@ -463,9 +465,11 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 	}
 	args = append(args, "-b:v", strconv.Itoa(e.bitrateBps))
 	hw := e.name != "libx264" && e.name != "libx265"
+	maxRate := e.bitrateBps + e.bitrateBps/4 // 允许 1.25× 瞬态突发，吸收拖动窗口/IDR 峰值防马赛克
 	if hw {
-		// 硬件编码器用 VBR + 半码率 VBV，压低首帧/突发延迟
-		args = append(args, "-maxrate", strconv.Itoa(e.bitrateBps), "-bufsize", strconv.Itoa(e.bitrateBps/2))
+		// 硬件编码器用 VBR + 1× 码率 VBV + 1.25× 峰值许可：0.5× 窗口过窄会逼 1s GOP 的大 IDR
+		// 和拖动窗口瞬态运动大幅拉高 QP 产生马赛克；放宽后不增加帧级缓冲延迟且显著稳住动态清晰度。
+		args = append(args, "-maxrate", strconv.Itoa(maxRate), "-bufsize", strconv.Itoa(e.bitrateBps))
 	}
 	// GOP 1 秒：数据报丢帧/缺参考后会停等下一个关键帧，GOP 太长等于花屏/冻结更久。
 	args = append(args, "-g", strconv.Itoa(e.fps), "-bf", "0")
@@ -479,11 +483,19 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 	} else if e.name == "libx264" {
 		// bufsize 取 1×码率：0.5× 在运动画面下率控窗口太窄、块效应明显；zerolatency 已经
 		// 保证无帧级缓冲，放宽到 1× 只影响 VBV 窗口、不增加端到端延迟。
+		// 高码率档（>=3Mbps）将 qpmax 压在 36 抑制拖动窗口马赛克；ABR 降到弱网低码率档时
+		// 放宽到 42，防止 x264 的 qpmax 覆盖 VBV -maxrate 导致突发超码率引发反向拥塞。
+		qpMax := "36"
+		if e.bitrateBps < 3_000_000 {
+			qpMax = "42"
+		}
 		args = append(args,
 			"-preset", libx264Preset(e.w, e.h, e.fps),
 			"-tune", "zerolatency",
+			"-x264-params", "rc-lookahead=0:sync-lookahead=0:sliced-threads=1:repeat-headers=1",
+			"-qpmax", qpMax,
 			"-threads", "0",
-			"-maxrate", strconv.Itoa(e.bitrateBps),
+			"-maxrate", strconv.Itoa(maxRate),
 			"-bufsize", strconv.Itoa(e.bitrateBps),
 			"-profile:v", "main",
 		)
@@ -995,9 +1007,16 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 	if firstFrame {
 		deadline := time.NewTimer(timeout)
 		defer deadline.Stop()
-		const maxExtraPrime = 4
+		// 硬件编码器首次初始化（驱动/GPU 上下文）耗时明显更长（如 QSV 1~2.8s），前 1200ms 属于
+		// 驱动冷启动而非深管线缓冲；若每 250ms 盲目补喂 4 帧，驱动就绪瞬间会把 pipeDepth 误判
+		// 到 6 帧，整条流永久多出 100~200ms 固定延迟。硬编给 1200ms 冷启动静默期且上限降为 2。
+		const maxExtraPrime = 2
 		extraFed := 0
-		step := time.NewTimer(250 * time.Millisecond)
+		firstStep := 250 * time.Millisecond
+		if e.name != "libx264" && e.name != "libx265" {
+			firstStep = 1200 * time.Millisecond
+		}
+		step := time.NewTimer(firstStep)
 		defer step.Stop()
 	primeWait:
 		for {
@@ -1020,7 +1039,7 @@ func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, err
 					if err := writeRGBATo(stdin, rgba, e.w, e.h); err != nil {
 						return nil, false, err
 					}
-					step.Reset(250 * time.Millisecond)
+					step.Reset(300 * time.Millisecond)
 				}
 			}
 		}

@@ -632,8 +632,15 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 		ladderFitted bool
 		// vencWarmup 新建或重配编码器后的首个冷启动帧不计入 P90 延迟熔断样本（避免 QSV 2.8s 初始化误触发熔断）。
 		vencWarmup bool
+		// vencStartAt 记录最近一次创建/重配视频编码器的时刻；首帧冷启动完成后计算出
+		// vencStartupDur，用于判断该编码器是否适合通过重建进程响应 PLI（慢冷启动硬编如 QSV
+		// 重建耗时远超自然 1s GOP，不应因 PLI 杀进程重建）。
+		vencStartAt    time.Time
+		vencStartupDur time.Duration
 		// lastReportSeq 已消费的最近一次数据报反馈序号（防止 300ms 采样窗重复消费同一份 500ms 报告）。
 		lastReportSeq uint64
+		// lastPLIAt 最近一次响应对端 PLI 重建编码器出 IDR 后的时刻（1.5s 冷却，防重建期间滞后 PLI 引发死循环）。
+		lastPLIAt time.Time
 	)
 	// 独立光标帧：只在对端（help）通告了 CapDeskCursor、且本平台有 Cursor 采样时才发。
 	// 旧前端遇到不认识的 RATC 会直接终止整条流，所以"没通告就完全不发"是硬约束。
@@ -668,14 +675,24 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			return false
 		}
 		// 形状可选：有就随帧带上（v2），没有就退回 v1 坐标帧。
-		var shape CursorShapeInfo
-		hasShape := false
-		if ops.CursorShape != nil {
+		// 若后端提供 CursorShapeHash，先走零拷贝哈希快速路径：光标静止或仅移动且命中
+		// KEEP_SHAPE 缓存时完全免去 RGBA 位图深拷贝与逐像素 FNV 哈希。
+		var (
+			shape       CursorShapeInfo
+			hasShape    bool
+			shapeLoaded bool
+			shapeHash   uint64
+			hotX, hotY  int16
+		)
+		if ops.CursorShapeHash != nil {
+			shapeHash, hotX, hotY, hasShape = ops.CursorShapeHash(a.Display)
+		} else if ops.CursorShape != nil {
 			if s, ok := ops.CursorShape(a.Display); ok && s.W > 0 && s.H > 0 && len(s.Pix) == s.W*s.H*4 {
-				shape, hasShape = s, true
+				shape, hasShape, shapeLoaded = s, true, true
+				hotX, hotY = s.HotX, s.HotY
 			}
+			shapeHash = shapeHashOf(shape, hasShape)
 		}
-		shapeHash := shapeHashOf(shape, hasShape)
 
 		if cursorPrimed &&
 			x == lastCursor.X && y == lastCursor.Y && visible == lastCursor.Visible &&
@@ -683,14 +700,32 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			shapeHash == lastShape {
 			return false
 		}
+		keepShape := hasShape && cursorCacheOn && cursorPrimed && shapeHash == lastShape && lastShape != 0 && !mb.hasPendingCursorShape()
+		if hasShape && !keepShape && !shapeLoaded {
+			if ops.CursorShape != nil {
+				if s, ok := ops.CursorShape(a.Display); ok && s.W > 0 && s.H > 0 && len(s.Pix) == s.W*s.H*4 {
+					shape, hasShape, shapeLoaded = s, true, true
+					hotX, hotY = s.HotX, s.HotY
+					shapeHash = shapeHashOf(shape, true)
+				} else {
+					hasShape = false
+					hotX, hotY = 0, 0
+					shapeHash = 0
+				}
+			} else {
+				hasShape = false
+				hotX, hotY = 0, 0
+				shapeHash = 0
+			}
+		}
 		cursorSeq++
 		c := DesktopCursor{Display: a.Display, Seq: cursorSeq, X: x, Y: y, Visible: visible,
 			ScreenW: clampU16(cw), ScreenH: clampU16(ch),
-			HotX: shape.HotX, HotY: shape.HotY}
+			HotX: hotX, HotY: hotY}
 		var pkt []byte
 		sentFullShape := false
 		if hasShape {
-			if cursorCacheOn && cursorPrimed && shapeHash == lastShape && lastShape != 0 && !mb.hasPendingCursorShape() {
+			if keepShape {
 				c.KeepShape = true
 				pkt = EncodeDesktopCursorFrameV2(c)
 			} else {
@@ -729,6 +764,21 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 			forceReconfig = true
 			needFullFrame = true
 			log.Printf("desktop_stream: 数据报发送队列丢过帧，下一帧重建编码器强制出关键帧")
+		}
+		if kf, ok := sink.(agent.DatagramKeyframeFeedback); ok && kf.TakeDatagramKeyframeRequest() {
+			// 仅在快启动编码器（冷启动首帧 <300ms，如软编 libx264）上通过重建进程响应 PLI；
+			// 慢冷启动硬编（如 QSV 1~2.8s）杀进程重建反而比等待自然 1s GOP 更慢且易触发停摆。
+			const pliCooldown = 1500 * time.Millisecond
+			const pliFastStartLimit = 300 * time.Millisecond
+			fastEncoder := venc == nil || (vencStartupDur > 0 && vencStartupDur < pliFastStartLimit)
+			if fastEncoder && (lastPLIAt.IsZero() || time.Since(lastPLIAt) >= pliCooldown) {
+				lastPLIAt = time.Now()
+				needFullFrame = true
+				if venc != nil {
+					forceReconfig = true
+				}
+				log.Printf("desktop_stream: 收到对端 PLI/切路关键帧请求，下一帧立即出 IDR")
+			}
 		}
 		if fb, ok := sink.(agent.DatagramFeedback); ok {
 			if st := fb.DatagramStats(); st.Fallback && !fallbackHandled {
@@ -937,6 +987,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					for _, pref := range videoPrefs {
 						// HEVC 用 0.65 系数压码率；H.264 保持原阶梯
 						bps := videoBitrateForFamily(ladder.current().BitrateBps, pref)
+						mkT0 := time.Now()
 						e, err := makeEncoder(pref, ew, eh, bps, curFPS)
 						if err == nil {
 							if !setActiveVenc(e) {
@@ -953,6 +1004,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 							needFullFrame = true
 							forceReconfig = false
 							vencWarmup = true
+							vencStartAt = mkT0
 							cb = newEncoderCircuitBreaker(3, 20, 120*time.Millisecond)
 							log.Printf("desktop_stream: 编码器 %s %dx%d @%dfps %dkbps", e.Name(), ew, eh, curFPS, bps/1000)
 							break
@@ -970,6 +1022,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 					// 不再在发送处立即重建进程；重配失败按编码器故障回落）。
 					wantBps := videoBitrateForFamily(ladder.current().BitrateBps, vencFam)
 					if vencW != ew || vencH != eh || vencBitrate != wantBps || vencFPS != curFPS || forceReconfig {
+						rcT0 := time.Now()
 						if err := venc.Reconfigure(ew, eh, wantBps, curFPS); err != nil {
 							// 重配失败按该编码器故障处理：从候选里移除这一族，
 							// 若还有备选（如 H.265 → H.264）则重置熔断器让下一帧启用备选，全部耗尽才回落 JPEG。
@@ -996,6 +1049,7 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 							forceReconfig = false
 							vencW, vencH, vencBitrate, vencFPS = ew, eh, wantBps, curFPS
 							vencWarmup = true
+							vencStartAt = rcT0
 							flushRemain = 0
 							needFullFrame = true
 							log.Printf("desktop_stream: 编码器重配 %dx%d @%dfps %dkbps", ew, eh, curFPS, wantBps/1000)
@@ -1031,6 +1085,19 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 						if vencWarmup {
 							// 刚创建/重配后的首个冷启动帧包含进程与硬件上下文初始化，不计入稳态编码耗时熔断窗口。
 							vencWarmup = false
+							if !vencStartAt.IsZero() {
+								vencStartupDur = time.Since(vencStartAt)
+							} else {
+								vencStartupDur = time.Since(encT0)
+							}
+							// 新 IDR 已实际产出：刷新 PLI 冷却起点并排空重建期间堆积的滞后 PLI 标志，
+							// 防止刚建好的编码器在下一循环立刻被旧 PLI 再次杀掉重建。
+							if !lastPLIAt.IsZero() {
+								lastPLIAt = time.Now()
+							}
+							if kf, ok := sink.(agent.DatagramKeyframeFeedback); ok {
+								_ = kf.TakeDatagramKeyframeRequest()
+							}
 						} else {
 							cb.recordSuccess(time.Since(encT0))
 						}
@@ -1159,8 +1226,12 @@ func (t *DesktopStreamTool) Run(ctx context.Context, raw json.RawMessage, sink a
 						if st.ReportSeq != 0 {
 							lastReportSeq = st.ReportSeq
 						}
-						if a2 := abr.ObserveLoss(st.LossPct, time.Now()); a2 != abrHold {
-							action = a2
+						// 非拥塞无线突发丢包（低排队延迟 + 坏帧率 <25%）已由发送端抬高 FEC 保底片数
+						// 对症抗丢包，此处抑制 ABR 降档，保住画面清晰度不被无谓压糊。
+						if !st.BurstOnly {
+							if a2 := abr.ObserveLoss(st.LossPct, time.Now()); a2 != abrHold {
+								action = a2
+							}
 						}
 					}
 					// 仍有有效丢帧（≥噪底阈值但未达降档线）时抑制 Observe 的回升动作，避免在丢包期盲目升档。

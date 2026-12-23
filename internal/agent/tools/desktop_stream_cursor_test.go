@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"image"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,5 +160,57 @@ func TestDesktopStreamCursorNotSentWhenPlatformLacksSample(t *testing.T) {
 
 	if got := collectCursorFrames(t, sink, 1, 400*time.Millisecond); len(got) != 0 {
 		t.Fatalf("平台无光标采样却发了 %d 帧", len(got))
+	}
+}
+
+// TestDesktopStreamCursorShapeHashSkipsCopy 验证提供 CursorShapeHash 后：
+// 光标移动但形状未变（命中 KEEP_SHAPE）时不再反复调用 CursorShape 深拷贝 RGBA 位图。
+func TestDesktopStreamCursorShapeHashSkipsCopy(t *testing.T) {
+	cur := &cursorPtr{x: 10, y: 10, vis: true}
+	ops := cursorLaneOps(cur)
+	shape := CursorShapeInfo{
+		W: 4, H: 4, HotX: 1, HotY: 2, Color: true,
+		Pix: make([]byte, 4*4*4),
+	}
+	shape.Pix[0] = 0xff
+	h := shapeHashOf(shape, true)
+
+	var copyCalls atomic.Int32
+	ops.CursorShape = func(int) (CursorShapeInfo, bool) {
+		copyCalls.Add(1)
+		return shape, true
+	}
+	ops.CursorShapeHash = func(int) (uint64, int16, int16, bool) {
+		return h, shape.HotX, shape.HotY, true
+	}
+
+	tool := &DesktopStreamTool{enabled: true, ops: ops}
+	sink := newMemStreamSink()
+	sess := proto.Session{DeskCursor: true, DeskCursorCache: true}
+	ctx, cancel := context.WithTimeout(proto.WithSession(context.Background(), sess), 1500*time.Millisecond)
+	defer cancel()
+	go func() { _, _ = tool.Run(ctx, json.RawMessage(`{"max_fps":30,"codecs":["jpeg"]}`), sink) }()
+
+	// 首次发出完整形状帧，随后移动 4 次仅需发 KEEP_SHAPE，不应再次深拷贝形状位图。
+	var got []DesktopCursor
+	got = append(got, collectCursorFrames(t, sink, 1, 500*time.Millisecond)...)
+	for i := int32(1); i <= 4; i++ {
+		cur.set(10+i*15, 20, true)
+		got = append(got, collectCursorFrames(t, sink, 1, 300*time.Millisecond)...)
+	}
+	if len(got) < 3 {
+		t.Fatalf("光标帧样本太少: %d", len(got))
+	}
+	if calls := copyCalls.Load(); calls != 1 {
+		t.Fatalf("形状未变时 CursorShape 深拷贝应仅在首帧调用 1 次，实际 %d 次", calls)
+	}
+	keepCnt := 0
+	for _, c := range got[1:] {
+		if c.KeepShape {
+			keepCnt++
+		}
+	}
+	if keepCnt == 0 {
+		t.Fatalf("后续光标移动应命中 KEEP_SHAPE，实际帧: %+v", got)
 	}
 }

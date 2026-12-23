@@ -200,6 +200,7 @@ type dxgiDisplay struct {
 	shapeHotY      int16
 	shapeColor     bool
 	shapeHash      uint64
+	shapeOutHash   uint64 // 解码后 RGBA 位图的 shapeHashOf 缓存，供 60Hz 零拷贝判重
 	shapeRaw       []byte // GetFramePointerShape 原始缓冲区，复用以减少分配
 }
 
@@ -364,6 +365,7 @@ func (d *dxgiDisplay) close() {
 	d.cursorKnown = false
 	d.shapePix = nil
 	d.shapeHash = 0
+	d.shapeOutHash = 0
 	d.shapeW, d.shapeH = 0, 0
 	d.shapeHotX, d.shapeHotY = 0, 0
 	d.shapeColor = false
@@ -682,6 +684,18 @@ func dxgiCursorSample(display int) (x, y int32, visible bool, w, h int, ok bool)
 	return hx, hy, d.cursorVisible, d.rect.Dx(), d.rect.Dy(), true
 }
 
+// dxgiCursorShapeHash 零拷贝返回该显示器当前光标形状的哈希（与 shapeHashOf 完全一致）
+// 及热点偏移，供 60Hz 推流在形状未变或仅需发送 KEEP_SHAPE 帧时跳过 RGBA 位图深拷贝。
+func dxgiCursorShapeHash(display int) (hash uint64, hotX, hotY int16, hasShape bool) {
+	dxgiMu.Lock()
+	defer dxgiMu.Unlock()
+	d := dxgiDisplays[display]
+	if d == nil || d.shapePix == nil {
+		return 0, 0, 0, false
+	}
+	return d.shapeOutHash, d.shapeHotX, d.shapeHotY, true
+}
+
 // dxgiCursorShape 返回该显示器当前光标形状（RGBA + 热点）。ok=false 表示尚无形状采样
 // （从未读到、形状过大被拒、或还没 AcquireNextFrame 过）。形状与坐标独立：形状不可用
 // 时推流退回 v1 帧，坐标照常可用。
@@ -716,6 +730,7 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 		// 形状过大（如 256×256 彩色 > 64KiB）：清空缓存让前端退回默认箭头，
 		// 不能保留旧形状——否则光标切到超大形状后会一直显示上一个形状。
 		d.shapeHash = 0
+		d.shapeOutHash = 0
 		d.shapePix = nil
 		d.shapeW, d.shapeH = 0, 0
 		d.shapeHotX, d.shapeHotY = 0, 0
@@ -747,6 +762,7 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 		// GetFramePointerShape 失败（如驱动缓冲大小变化/瞬态错）：清空旧形状缓存退回默认箭头，
 		// 与超限策略保持一致，避免光标切到新形状后一直显示过期的旧形状。
 		d.shapeHash = 0
+		d.shapeOutHash = 0
 		d.shapePix = nil
 		d.shapeW, d.shapeH = 0, 0
 		d.shapeHotX, d.shapeHotY = 0, 0
@@ -776,6 +792,7 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 	pix, w, ht, ok := decodePointerShape(info, buf, shapeSize)
 	if !ok {
 		d.shapeHash = sum
+		d.shapeOutHash = 0
 		d.shapePix = nil
 		d.shapeW, d.shapeH = 0, 0
 		d.shapeHotX, d.shapeHotY = 0, 0
@@ -788,6 +805,9 @@ func (d *dxgiDisplay) noteShape(shapeSize uint32) {
 	d.shapeHotX = int16(info.hotX)
 	d.shapeHotY = int16(info.hotY)
 	d.shapeColor = info.shapeType == dxShapeColor || info.shapeType == dxShapeMaskedColor
+	d.shapeOutHash = shapeHashOf(CursorShapeInfo{
+		W: d.shapeW, H: d.shapeH, HotX: d.shapeHotX, HotY: d.shapeHotY, Color: d.shapeColor, Pix: d.shapePix,
+	}, true)
 }
 
 // validShapeBytes 返回形状缓冲区里实际有效的字节数，用于哈希。

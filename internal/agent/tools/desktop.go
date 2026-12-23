@@ -78,6 +78,9 @@ type DesktopOps struct {
 	// CursorShape 可选：返回指定显示器当前光标形状（RGBA 位图 + 热点），供推流发 v2 光标帧。
 	// 留空或 ok=false 时退化为 v1 帧（只有坐标，前端画默认箭头）；目前仅 Windows DXGI 实现。
 	CursorShape func(display int) (CursorShapeInfo, bool)
+	// CursorShapeHash 可选：零拷贝返回当前光标形状哈希（与 shapeHashOf 一致）与热点坐标，
+	// 供 60Hz 光标采样在形状未变时跳过 RGBA 位图深拷贝与重复 FNV 哈希计算。
+	CursorShapeHash func(display int) (hash uint64, hotX, hotY int16, hasShape bool)
 	// ListWindows 枚举当前桌面上的可见顶层窗口（有标题、非工具窗口）。坐标一律为
 	// 虚拟桌面物理像素。平台未实现时留空，对应工具返回 desktop_unsupported。
 	ListWindows func() ([]WindowInfo, error)
