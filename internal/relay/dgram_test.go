@@ -326,3 +326,50 @@ func TestRelayDgramTrafficCounterAndUnreadyFlood(t *testing.T) {
 		t.Fatal("未就绪连接持续轰炸数据报后应被断开")
 	}
 }
+
+// TestDgramPeerLockFreeLifecycle 验证无锁 dgramPeer 快照在配对、断连去抖与会话复用时的同步准确性。
+func TestDgramPeerLockFreeLifecycle(t *testing.T) {
+	sm := NewSessionManager()
+	share1 := &ClientConn{ID: "s1", Type: "share", ClientID: "cid-1"}
+	help1 := &ClientConn{ID: "h1", Type: "help", helpTag: "tag-1"}
+
+	sess, err := sm.CreateSession("TEST-CODE-1234", share1, time.Minute, "cid-1", "127.0.0.1", 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm.MarkShareReady(sess.ID, share1.ID)
+	if share1.dgramPeer.Load() != nil {
+		t.Fatal("未配对前 share.dgramPeer 应为 nil")
+	}
+	if _, err := sm.JoinSession(sess.Code, help1); err != nil {
+		t.Fatal(err)
+	}
+	if p := share1.dgramPeer.Load(); p == nil || p.peer != help1 || !p.fromShare {
+		t.Fatalf("JoinSession 后 share.dgramPeer 异常: %+v", p)
+	}
+	if p := help1.dgramPeer.Load(); p == nil || p.peer != share1 || p.fromShare {
+		t.Fatalf("JoinSession 后 help.dgramPeer 异常: %+v", p)
+	}
+
+	// Share 重连并 keepHelp=tag-1 复用会话：旧 share 清空，新 share 与 help1 互指。
+	share2 := &ClientConn{ID: "s2", Type: "share", ClientID: "cid-1", keepHelp: "tag-1"}
+	res, ok := sm.ReuseSessionByClientID("cid-1", share2, false)
+	if !ok || res.KeptHelp != help1 {
+		t.Fatalf("ReuseSession 应保留 help1: ok=%v res=%+v", ok, res)
+	}
+	if share1.dgramPeer.Load() != nil {
+		t.Fatal("被顶替的旧 share.dgramPeer 必须清空")
+	}
+	if p := share2.dgramPeer.Load(); p == nil || p.peer != help1 {
+		t.Fatalf("复用后新 share.dgramPeer 应指向 help1: %+v", p)
+	}
+	if p := help1.dgramPeer.Load(); p == nil || p.peer != share2 {
+		t.Fatalf("复用后保留的 help.dgramPeer 应指向新 share2: %+v", p)
+	}
+
+	// Help 断连进入去抖窗口：两端 dgramPeer 必须立即清空，不得继续转发到死连接。
+	sm.DisconnectClient(help1.ID)
+	if help1.dgramPeer.Load() != nil || share2.dgramPeer.Load() != nil {
+		t.Fatal("Help 断连去抖开始时两端 dgramPeer 必须立即清空")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"io"
 	"math/big"
+	"net"
 	"testing"
 	"time"
 
@@ -190,5 +191,71 @@ func TestAbortDoesNotDeliverStream(t *testing.T) {
 	defer acancel()
 	if _, err := sc.AcceptStream(actx); err == nil {
 		t.Fatal("Abort 后对端不应拿到流")
+	}
+}
+
+// TestDialClientFillsServerNameAndRespectsContext 验证 DialClient：
+// 1. tlsCfg.ServerName 为空且拨号地址为域名（localhost）时自动回填 ServerName，使标准 CA 校验成功；
+// 2. TLSConfig(nil) 不 panic；
+// 3. 已取消的 ctx 立即失败而不阻塞 DNS。
+func TestDialClientFillsServerNameAndRespectsContext(t *testing.T) {
+	if c := TLSConfig(nil); c == nil || len(c.NextProtos) == 0 || c.MinVersion < tls.VersionTLS13 {
+		t.Fatalf("TLSConfig(nil) 返回异常: %+v", c)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		DNSNames:              []string{"localhost"},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	srvTLS := &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		MinVersion:   tls.VersionTLS13,
+	}
+
+	ln, err := quic.ListenAddr("127.0.0.1:0", TLSConfig(srvTLS), ServerConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// 故意不设 ServerName 且不设 InsecureSkipVerify（对应 --ca 严格校验模式）。
+	cliTLS := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}
+	conn, err := DialClient(ctx, net.JoinHostPort("localhost", port), cliTLS)
+	if err != nil {
+		t.Fatalf("DialClient 自动回填 ServerName=localhost 后应通过标准 CA 校验: %v", err)
+	}
+	defer conn.Close()
+	if !conn.SupportsDatagram() {
+		t.Fatal("DialClient 建立的连接应支持 QUIC 数据报")
+	}
+
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if _, err := DialClient(cctx, net.JoinHostPort("localhost", port), cliTLS); err == nil {
+		t.Fatal("已取消的 ctx 应立即报错")
 	}
 }

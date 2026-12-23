@@ -107,9 +107,46 @@ type ClientConn struct {
 	// 用原子：数据报转发循环在 serveConn 一开始就已启动，会与读循环 goroutine 里写它并发
 	// （连接在注册前后只要对端发来数据报就会走到读分支），普通 bool 会构成数据竞态。
 	dgramReady atomic.Bool
+	// dgramPeer 当前配对的对端路由快照（配对/换代/断连时由 SessionManager 在 sm.mu 下维护）：
+	// 供 serveDgramLoop 每包无锁直接转发，消除高频视频数据报对全局 SessionManager.mu 的争用。
+	dgramPeer atomic.Pointer[dgramPeerTarget]
 	// lastUpdateFingerprint 最近一次向该连接下发的 UpdateInfo 指纹（含注册/加入响应与心跳增量推送）。
 	// 仅由该连接的读循环 goroutine 读写，用于避免每次心跳重复发送未变化的 UpdateInfo。
 	lastUpdateFingerprint string
+}
+
+// dgramPeerTarget 是数据报转发热路径的不可变对端快照。
+type dgramPeerTarget struct {
+	peer      *ClientConn
+	traffic   *trafficCounters
+	fromShare bool
+}
+
+// syncSessionDgramPeersLocked 根据会话当前的 Share/Help 绑定状态同步两端的无锁数据报路由。
+// 调用方须持有 sm.mu.Lock()。
+func syncSessionDgramPeersLocked(session *TunnelSession) {
+	if session == nil {
+		return
+	}
+	if !session.closed && session.Share != nil && session.Help != nil && session.pendingHelpID == "" {
+		session.Share.dgramPeer.Store(&dgramPeerTarget{
+			peer:      session.Help,
+			traffic:   session.traffic,
+			fromShare: true,
+		})
+		session.Help.dgramPeer.Store(&dgramPeerTarget{
+			peer:      session.Share,
+			traffic:   session.traffic,
+			fromShare: false,
+		})
+		return
+	}
+	if session.Share != nil {
+		session.Share.dgramPeer.Store(nil)
+	}
+	if session.Help != nil {
+		session.Help.dgramPeer.Store(nil)
+	}
 }
 
 // TunnelSession 隧道会话
@@ -575,10 +612,12 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 	result.ReportedExpiry = sm.stickyExpiryLocked(session, supportsSticky, sm.reconnectGrace)
 
 	if session.Share != nil {
+		session.Share.dgramPeer.Store(nil)
 		delete(sm.byConnID, session.Share.ID)
 	}
 	if !keep {
 		if session.Help != nil {
+			session.Help.dgramPeer.Store(nil)
 			delete(sm.byConnID, session.Help.ID)
 		}
 		if session.helpDisconnectTimer != nil {
@@ -589,6 +628,7 @@ func (sm *SessionManager) reuseSessionByClientID(clientID string, newShare *Clie
 		session.pendingHelpID = ""
 	}
 	session.Share = newShare
+	syncSessionDgramPeersLocked(session)
 	// 端点地址是上一代连接通过 STUN/PeerAddrAdvertise 发布的身份凭据，不能跨
 	// 网络复用到新 Share。否则旧端点可以在新会话重新激活前抢先注册 UDP relay。
 	session.SharePublicAddr = ""
@@ -723,9 +763,11 @@ func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessi
 	}
 
 	if session.Help != nil {
+		session.Help.dgramPeer.Store(nil)
 		delete(sm.byConnID, session.Help.ID)
 	}
 	session.Help = help
+	syncSessionDgramPeersLocked(session)
 	// 新 help 的地址通告等它自己上报。不清空的话 UDP 中继仍把上一位 help 的 IP 当作会话成员，
 	// 同网判断也会拿它的内网地址去算。
 	session.HelpPublicAddr, session.HelpPrivateAddr, session.HelpNATType = "", "", ""
@@ -783,8 +825,10 @@ func (sm *SessionManager) RollbackJoin(sessionID string, helpID string) {
 	}
 	// 只清除与预期 helpID 匹配的 Help（避免误清已被新 Join 替换的 Help）
 	if session.Help != nil && session.Help.ID == helpID {
+		session.Help.dgramPeer.Store(nil)
 		delete(sm.byConnID, helpID)
 		session.Help = nil
+		syncSessionDgramPeersLocked(session)
 		span := deactivateDataPlaneLocked(session, "help_gone", time.Now().Unix())
 		session.eventRevision++
 		event := sm.sessionEventLocked(session, relayext.SessionKindDeactivated, span)
@@ -964,12 +1008,14 @@ func (sm *SessionManager) deleteSessionLocked(sessionID string, expected *Tunnel
 	}
 	if session.Share != nil {
 		share = session.Share
+		share.dgramPeer.Store(nil)
 		if sm.byConnID[share.ID] == session {
 			delete(sm.byConnID, share.ID)
 		}
 	}
 	if session.Help != nil {
 		help = session.Help
+		help.dgramPeer.Store(nil)
 		if sm.byConnID[help.ID] == session {
 			delete(sm.byConnID, help.ID)
 		}
@@ -1076,6 +1122,7 @@ func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 	}
 	if session.Help != nil && session.Help.ID == clientID {
 		delete(sm.byConnID, clientID)
+		session.Help.dgramPeer.Store(nil)
 		// 数据面立即失效：Help 断连后旧 UDP relay 状态不得在去抖窗口内残留。
 		// P2P 上报属于这一代连接：断开即作废，不留到下一次换代才清。
 		span := deactivateDataPlaneLocked(session, "help_gone", time.Now().Unix())
@@ -1088,12 +1135,15 @@ func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 		event := sm.sessionEventLocked(session, relayext.SessionKindDeactivated, span)
 		// Help 断连去抖：延迟 5 秒再清除，防止网络抖动导致不必要的重连
 		session.pendingHelpID = clientID
+		syncSessionDgramPeersLocked(session)
 		session.helpDisconnectTimer = time.AfterFunc(helpDisconnectDebounce, func() {
 			sm.mu.Lock()
 			var share *ClientConn
 			if session.Help != nil && session.Help.ID == session.pendingHelpID {
+				session.Help.dgramPeer.Store(nil)
 				session.Help = nil
 				session.pendingHelpID = ""
+				syncSessionDgramPeersLocked(session)
 				// 去抖窗口过完仍没等回协助端，这才是真断开：把 share 从「等隧道数据」
 				// 里叫醒，否则它会一直挂在读上，直到 2 分钟读超时或会话过期才回过神。
 				share = session.Share
@@ -1114,6 +1164,7 @@ func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 	}
 	if session.Share != nil && session.Share.ID == clientID {
 		delete(sm.byConnID, clientID)
+		session.Share.dgramPeer.Store(nil)
 		// 数据面先失效再清 Share；调用方解锁后失效旧 UDP entry。
 		span := deactivateDataPlaneLocked(session, "share_gone", time.Now().Unix())
 		session.shareReady = false
@@ -1123,6 +1174,7 @@ func (sm *SessionManager) DisconnectClient(clientID string) *DisconnectResult {
 			sm.graceAfterInUseLocked(session, time.Now())
 		}
 		session.Share = nil
+		syncSessionDgramPeersLocked(session)
 		// 在线者真正离开：互踢已经结束（被顶掉一方的断开在上面 byConnID 查不到，走不到
 		// 这里），清掉冲突状态。否则接管者在冷却期内遇到一次半开重连会被误判为冲突，
 		// 直到读超时清掉死连接前都注册不上。

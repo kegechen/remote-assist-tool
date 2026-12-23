@@ -73,12 +73,99 @@ func ClientConfig() *quic.Config {
 // TLSConfig 在 TCP 用的 tls.Config 基础上设置 ALPN。证书、TOFU 钉扎回调原样沿用，
 // 所以同一台 relay 走 TCP 还是 QUIC 看到的是同一个指纹。QUIC 本身强制 TLS 1.3。
 func TLSConfig(base *tls.Config) *tls.Config {
-	c := base.Clone()
+	var c *tls.Config
+	if base != nil {
+		c = base.Clone()
+	} else {
+		c = &tls.Config{}
+	}
 	c.NextProtos = []string{ALPN}
 	if c.MinVersion < tls.VersionTLS13 {
 		c.MinVersion = tls.VersionTLS13
 	}
 	return c
+}
+
+// UDPBufferSize QUIC 底层 UDP socket 的目标收发缓冲区大小（4 MiB）。
+// 4K60 关键帧突发可达数百个 UDP 分片，OS 默认 64~208 KiB 缓冲极易静默溢丢包导致马赛克。
+const UDPBufferSize = 4 << 20
+
+// TuneUDPConn 尽力将 UDP socket 的读写缓冲区调大至 UDPBufferSize；受限容器/低 rmem_max
+// 环境下失败时静默忽略，由操作系统保留可用上限，不阻断建连。
+func TuneUDPConn(pc *net.UDPConn) {
+	if pc == nil {
+		return
+	}
+	_ = pc.SetReadBuffer(UDPBufferSize)
+	_ = pc.SetWriteBuffer(UDPBufferSize)
+}
+
+// DialClient 使用自定义 4MiB 缓冲 UDP socket 拨号建立 QUIC 控制+数据报连接并打开首条双向流。
+// 遵循 quic.DialAddr 语义：DNS 解析受 ctx 控制，且当 tlsCfg.ServerName 为空、目标为域名时
+// 自动回填 ServerName，保障 --ca / 系统 CA 校验正常握手。返回连接在 Close/Abort 时自动清理
+// 底层 Transport 与 UDPConn，无资源泄漏。
+func DialClient(ctx context.Context, addr string, tlsCfg *tls.Config) (*Conn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := net.DefaultResolver.LookupPort(ctx, "udp", portStr)
+	if err != nil {
+		return nil, err
+	}
+	var udpAddr *net.UDPAddr
+	if ip := net.ParseIP(host); ip != nil {
+		udpAddr = &net.UDPAddr{IP: ip, Port: port}
+	} else {
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, &net.DNSError{Err: "no such host", Name: host}
+		}
+		picked := ips[0]
+		for _, cand := range ips {
+			if cand.IP.To4() != nil {
+				picked = cand
+				break
+			}
+		}
+		udpAddr = &net.UDPAddr{IP: picked.IP, Port: port, Zone: picked.Zone}
+	}
+	network := "udp6"
+	if udpAddr.IP.To4() != nil {
+		network = "udp4"
+	}
+	pc, err := net.ListenUDP(network, &net.UDPAddr{Port: 0})
+	if err != nil {
+		return nil, err
+	}
+	TuneUDPConn(pc)
+	tr := &quic.Transport{Conn: pc}
+	cleanup := func() {
+		_ = tr.Close()
+		_ = pc.Close()
+	}
+	tcfg := TLSConfig(tlsCfg)
+	if tcfg.ServerName == "" && net.ParseIP(host) == nil {
+		tcfg.ServerName = host
+	}
+	qc, err := tr.Dial(ctx, udpAddr, tcfg, ClientConfig())
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	stream, err := qc.OpenStreamSync(ctx)
+	if err != nil {
+		_ = qc.CloseWithError(0, "")
+		cleanup()
+		if IsBlockedClose(err) {
+			return nil, proto.ErrBlocked
+		}
+		return nil, err
+	}
+	return &Conn{conn: qc, stream: stream, syncClose: true, client: true, onClose: cleanup}, nil
 }
 
 // Conn 把一条 QUIC 双向流包装成 net.Conn。
@@ -94,6 +181,8 @@ type Conn struct {
 	// client 客户端侧：relay 以封禁原因关闭连接时，Read/Write 返回 proto.ErrBlocked。
 	// relay 侧不做这层映射：客户端关连接时填什么原因都不该改变 relay 的处理。
 	client bool
+	// onClose 可选的底层传输/socket 清理回调，在 conn 关闭完成后最多执行一次。
+	onClose func()
 }
 
 var _ net.Conn = (*Conn)(nil)
@@ -172,13 +261,22 @@ func (c *Conn) closeConnAfter(linger time.Duration) {
 	case <-time.After(linger):
 	}
 	_ = c.conn.CloseWithError(0, "")
+	if c.onClose != nil {
+		c.onClose()
+	}
 }
 
 // Abort 立即关闭连接，不发 FIN、不等对端。用于竞速中输掉的那一路：它从没被使用过，
 // 走 Close 反而会让 relay 收到一条只带 FIN 的流、白白进一次连接处理。
 func (c *Conn) Abort() {
+	if c == nil {
+		return
+	}
 	c.closeOnce.Do(func() {
 		_ = c.conn.CloseWithError(0, "")
+		if c.onClose != nil {
+			c.onClose()
+		}
 	})
 }
 

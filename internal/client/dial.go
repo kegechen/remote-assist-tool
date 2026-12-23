@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/quictransport"
 )
@@ -297,19 +296,11 @@ func dialOne(ctx context.Context, addr, kind string, tlsConfig *tls.Config) (net
 	if kind == TransportQUIC {
 		// relay 对被封 IP 的 QUIC 连接在它那边握手完成后才带原因关闭，那时这边的握手早已
 		// 完成，封禁通常由 quictransport.Conn 的读写识别；但关闭也可能赶在开流之前到。
-		qc, err := quic.DialAddr(ctx, addr, quictransport.TLSConfig(tlsConfig), quictransport.ClientConfig())
+		conn, err := quictransport.DialClient(ctx, addr, tlsConfig)
 		if err != nil {
 			return nil, err
 		}
-		stream, err := qc.OpenStreamSync(ctx)
-		if err != nil {
-			_ = qc.CloseWithError(0, "")
-			if quictransport.IsBlockedClose(err) {
-				return nil, proto.ErrBlocked
-			}
-			return nil, err
-		}
-		return quictransport.NewClientConn(qc, stream), nil
+		return conn, nil
 	}
 	dialer := &net.Dialer{}
 	if tlsConfig == nil {

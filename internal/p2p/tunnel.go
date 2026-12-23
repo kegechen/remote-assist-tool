@@ -135,14 +135,14 @@ type UDPTunnel struct {
 	sendClosed           bool                      // Close 时置位 + Broadcast，令流控中的 Write 返回 EOF
 
 	// Receive state
-	nextRecvSeq uint32                 // next expected sequence number
-	recvBuf     map[uint32][]byte      // out-of-order packet buffer
-	readyBuf    [recvChanSize][]byte   // fixed ring buffer for in-order delivery (zero-alloc O(1))
-	readyHead   int                    // ring head index
-	readyCount  int                    // current queued items in readyBuf
-	recvClosed  bool                   // Close 时置位并广播 recvCond，唤醒阻塞在 Read 的调用方
-	recvMu      sync.Mutex             // protects nextRecvSeq, recvBuf, readyBuf/Head/Count, recvClosed
-	recvCond    *sync.Cond             // 基于 recvMu：有按序数据或关闭时唤醒 Read
+	nextRecvSeq uint32               // next expected sequence number
+	recvBuf     map[uint32][]byte    // out-of-order packet buffer
+	readyBuf    [recvChanSize][]byte // fixed ring buffer for in-order delivery (zero-alloc O(1))
+	readyHead   int                  // ring head index
+	readyCount  int                  // current queued items in readyBuf
+	recvClosed  bool                 // Close 时置位并广播 recvCond，唤醒阻塞在 Read 的调用方
+	recvMu      sync.Mutex           // protects nextRecvSeq, recvBuf, readyBuf/Head/Count, recvClosed
+	recvCond    *sync.Cond           // 基于 recvMu：有按序数据或关闭时唤醒 Read
 	// dgramCh 不可靠数据报的投递队列（不保序、可丢）；读端是 ReceiveDatagram。
 	dgramCh chan []byte
 
@@ -178,6 +178,7 @@ func NewUDPTunnel(conn *net.UDPConn, remoteAddr *net.UDPAddr) *UDPTunnel {
 		dgramCh:    make(chan []byte, 256),
 		stopCh:     make(chan struct{}),
 	}
+	tuneUDPBuffer(conn)
 	t.lastRecvNano.Store(tunnelMonoNow())
 	t.sendCond = sync.NewCond(&t.sendWinMu)
 	t.recvCond = sync.NewCond(&t.recvMu)
@@ -198,6 +199,7 @@ func NewUDPRelayTunnel(conn *net.UDPConn, relayAddr *net.UDPAddr, sessionID stri
 		dgramCh:     make(chan []byte, 256),
 		stopCh:      make(chan struct{}),
 	}
+	tuneUDPBuffer(conn)
 	t.lastRecvNano.Store(tunnelMonoNow())
 	t.sendCond = sync.NewCond(&t.sendWinMu)
 	t.recvCond = sync.NewCond(&t.recvMu)
@@ -661,17 +663,30 @@ func (t *UDPTunnel) sendAck(seq uint32) {
 	t.sendPacket(pkt)
 }
 
+// tuneUDPBuffer 尽力将隧道底层 UDP socket 的收发缓冲调至 4MiB，避免 4K60 关键帧
+// 突发分片在操作系统默认 64~208KiB 缓冲中静默溢丢包。
+func tuneUDPBuffer(conn *net.UDPConn) {
+	if conn == nil {
+		return
+	}
+	const bufSize = 4 << 20
+	_ = conn.SetReadBuffer(bufSize)
+	_ = conn.SetWriteBuffer(bufSize)
+}
+
 // retransmitLoop periodically checks for unacked packets and retransmits them
 func (t *UDPTunnel) retransmitLoop() {
 	ticker := time.NewTicker(retransmitInterval)
 	defer ticker.Stop()
 
+	var toSend [][]byte
 	for {
 		select {
 		case <-t.stopCh:
 			return
 		case <-ticker.C:
 			now := time.Now()
+			toSend = toSend[:0]
 			t.sendWinMu.Lock()
 			for _, pkt := range t.sendWin {
 				// 指数退避，shift 封顶避免移位溢出，rto 封顶 maxRTO
@@ -692,9 +707,14 @@ func (t *UDPTunnel) retransmitLoop() {
 				// 由 recvLoop 的 peerTimeout（60s 收不到任何包）判定。
 				pkt.retries++
 				pkt.sentAt = now
-				t.sendPacket(pkt.data)
+				toSend = append(toSend, pkt.data)
 			}
 			t.sendWinMu.Unlock()
+			// 锁外执行 UDP socket 写系统调用，避免发包抖动阻塞 ACK 释放窗口与业务 Write。
+			for _, data := range toSend {
+				t.sendPacket(data)
+			}
+			clear(toSend)
 		}
 	}
 }

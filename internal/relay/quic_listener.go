@@ -46,6 +46,7 @@ func (s *Server) listenQUIC(tlsConfig *tls.Config) (*quicListener, error) {
 	if err != nil {
 		return nil, err
 	}
+	quictransport.TuneUDPConn(pc)
 	tr := &quic.Transport{
 		Conn: pc,
 		// 一律先做源地址校验（Retry）：未经校验的 UDP 首包就能让 relay 做一次握手签名，

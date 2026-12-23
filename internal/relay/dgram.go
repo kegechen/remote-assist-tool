@@ -177,16 +177,16 @@ func (s *Server) serveDgramLoop(ctx context.Context, client *ClientConn, dc quic
 			s.dgramDrop.Add(1)
 			continue
 		}
-		peer, ctr, fromShare := s.sessions.findPeerTraffic(client.ID)
-		if peer == nil || !peer.dgramReady.Load() || peer.dgramConn == nil {
+		target := client.dgramPeer.Load()
+		if target == nil || target.peer == nil || !target.peer.dgramReady.Load() || target.peer.dgramConn == nil {
 			s.dgramDrop.Add(1)
 			continue
 		}
-		if err := peer.dgramConn.SendDatagram(b); err != nil {
+		if err := target.peer.dgramConn.SendDatagram(b); err != nil {
 			s.dgramDrop.Add(1)
 			continue
 		}
-		ctr.addUDP(fromShare, len(b))
+		target.traffic.addUDP(target.fromShare, len(b))
 		s.dgramFwd.Add(1)
 	}
 }

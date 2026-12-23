@@ -185,6 +185,7 @@ func NewSTUNServerWithValidatorAndLimits(addr string, validator func(sessionID s
 	if err != nil {
 		return nil, err
 	}
+	tuneUDPBuffer(conn)
 
 	s := &STUNServer{
 		conn:                 conn,
