@@ -26,6 +26,13 @@ import (
 //
 // 开销：一次 json.Unmarshal + 一次 utf8.Valid（O(n) 单遍）+ 一次 json.Marshal，相对
 // 磁盘 / 隧道 IO 可忽略，不影响 MCP 效率；二进制场景反而更省（不回传 base64）。
+// HumanizeToolResult 把 read_file / exec 的原始工具结果（[]byte 字段为 base64）
+// 转换为与 MCP Server 一致的人类可读 JSON（如 exec.stdout/stderr 文本、read_file.text/bytes_b64），
+// 供直连 Bridge 的纯浏览器 WASM 客户端复用同一套输出契约。
+func HumanizeToolResult(name string, result json.RawMessage) json.RawMessage {
+	return json.RawMessage(humanizeToolResult(name, result))
+}
+
 func humanizeToolResult(name string, result json.RawMessage) string {
 	switch name {
 	case "read_file":
