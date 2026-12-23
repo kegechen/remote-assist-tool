@@ -93,5 +93,15 @@ build cmd/relay  remote-assist-relay "relay server"
 build cmd/remote remote-assist-cli   "remote client"
 build cmd/gui    remote-assist-webui "web console"
 
+echo "Building emergency web wasm..."
+GOOS=js GOARCH=wasm go build -trimpath -ldflags "${LDFLAGS}" -o "bin/remote_help.wasm" ./cmd/webwasm
+if [ $? -ne 0 ]; then
+    echo "Failed to build emergency web wasm"
+    exit 1
+fi
+if command -v gzip >/dev/null 2>&1; then
+    gzip -9 -k -f "bin/remote_help.wasm"
+fi
+
 echo "Build complete!"
 echo "Binaries in: $(pwd)/bin"

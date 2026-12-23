@@ -47,6 +47,19 @@ if errorlevel 1 exit /b 1
 call :build cmd/gui    remote-assist-webui "web console"
 if errorlevel 1 exit /b 1
 
+echo Building emergency web wasm...
+setlocal
+set GOOS=js
+set GOARCH=wasm
+go build -trimpath -ldflags "%LDFLAGS%" -o "bin/remote_help.wasm" ./cmd/webwasm
+if errorlevel 1 (
+    endlocal
+    echo Failed to build emergency web wasm
+    exit /b 1
+)
+if exist "bin\remote_help.wasm.gz" del /q "bin\remote_help.wasm.gz"
+endlocal
+
 echo Build complete!
 echo Binaries in: %CD%\bin
 exit /b 0
