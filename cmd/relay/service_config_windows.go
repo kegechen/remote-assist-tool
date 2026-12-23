@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -104,6 +105,13 @@ type windowsServiceConfig struct {
 	ExtKeyFile  string `json:"ext_key_file,omitempty"`
 	ExtBufferMB *int   `json:"ext_buffer_mb,omitempty"`
 	ExtSpillMB  *int   `json:"ext_spill_mb,omitempty"`
+	// 应急浏览器 Web/WSS 入口，对应 --web / --web-listen / --web-plain / --web-dir / --web-origins。
+	// 全部 omitempty，未启用时不出现在默认配置中，保持与旧版 relay.exe 的严格 JSON 解析兼容。
+	Web        bool   `json:"web,omitempty"`
+	WebListen  string `json:"web_listen,omitempty"`
+	WebPlain   bool   `json:"web_plain,omitempty"`
+	WebDir     string `json:"web_dir,omitempty"`
+	WebOrigins string `json:"web_origins,omitempty"`
 }
 
 func defaultWindowsServicePaths() (windowsServicePaths, error) {
@@ -286,6 +294,14 @@ func (cfg windowsServiceConfig) validate() error {
 	if err := cfg.validateExt(); err != nil {
 		return err
 	}
+	if cfg.WebListen != "" {
+		if _, port, err := net.SplitHostPort(cfg.WebListen); err != nil || port == "" {
+			return fmt.Errorf("web_listen: invalid host:port %q", cfg.WebListen)
+		}
+	}
+	if _, err := relay.ValidateWebOrigins(splitList(cfg.WebOrigins)); err != nil {
+		return fmt.Errorf("web_origins: %w", err)
+	}
 	paths := map[string]string{
 		"cert":             cfg.CertFile,
 		"key":              cfg.KeyFile,
@@ -296,6 +312,7 @@ func (cfg windowsServiceConfig) validate() error {
 		"update_info_file": cfg.UpdateInfoFile,
 		"blocklist_db":     cfg.BlocklistDB,
 		"ext_key_file":     cfg.ExtKeyFile,
+		"web_dir":          cfg.WebDir,
 	}
 	for name, path := range paths {
 		if path != "" && !filepath.IsAbs(path) {
@@ -454,6 +471,21 @@ func (cfg windowsServiceConfig) relayArgs() []string {
 		if cfg.ExtKeyFile != "" {
 			args = append(args, "--ext-key-file", cfg.ExtKeyFile)
 		}
+	}
+	if cfg.Web {
+		args = append(args, "--web")
+	}
+	if cfg.WebListen != "" {
+		args = append(args, "--web-listen", cfg.WebListen)
+	}
+	if cfg.WebPlain {
+		args = append(args, "--web-plain")
+	}
+	if cfg.WebDir != "" {
+		args = append(args, "--web-dir", cfg.WebDir)
+	}
+	if cfg.WebOrigins != "" {
+		args = append(args, "--web-origins", cfg.WebOrigins)
 	}
 	return args
 }

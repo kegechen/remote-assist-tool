@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -86,6 +87,13 @@ type relayOptions struct {
 	extKeyFile  string
 	extBufferMB int
 	extSpillMB  int
+
+	// 纯浏览器应急 Web / WSS 入口（--web*），默认关闭。
+	enableWeb         bool
+	webListen         string
+	webPlain          bool
+	webAssetsDir      string
+	webAllowedOrigins []string
 }
 
 func main() {
@@ -308,6 +316,11 @@ func newRelayConfig(opts relayOptions, limits relay.Limits, updateInfo proto.Upd
 		AdvertiseSTUN:         opts.advertiseSTUN,
 		DirectoryURL:          opts.directoryURL,
 		DirectoryRefresh:      opts.directoryRefresh,
+		EnableWeb:             opts.enableWeb,
+		WebListenAddr:         opts.webListen,
+		WebPlain:              opts.webPlain,
+		WebAssetsDir:          opts.webAssetsDir,
+		WebAllowedOrigins:     opts.webAllowedOrigins,
 	}
 }
 
@@ -391,6 +404,11 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	fs.StringVar(&opts.extKeyFile, "ext-key-file", "", "Extension API shared key file, generated on first start if missing (default <state-dir>/"+extapi.DefaultKeyFileName+"; without --state-dir the extension API stays disabled unless this is given)")
 	fs.IntVar(&opts.extBufferMB, "ext-buffer-mb", opts.extBufferMB, fmt.Sprintf("Extension API: in-memory event buffer limit in MiB (%d-%d)", extapi.MinBufferMB, extapi.MaxBufferMB))
 	fs.IntVar(&opts.extSpillMB, "ext-spill-mb", opts.extSpillMB, fmt.Sprintf("Extension API: on-disk event limit in MiB under <state-dir>/ext-events (0 = memory only, otherwise %d-%d; without --state-dir events stay in memory)", extapi.MinSpillMB, extapi.MaxSpillMB))
+	fs.BoolVar(&opts.enableWeb, "web", false, "Enable emergency browser WebUI & WebSocket (/ws) on the main --listen port")
+	fs.StringVar(&opts.webListen, "web-listen", "", "Listen address for dedicated emergency browser WebUI & WebSocket (/ws), e.g. ':8444' or '127.0.0.1:8080' (empty: disabled)")
+	fs.BoolVar(&opts.webPlain, "web-plain", false, "Serve --web-listen over plain HTTP/WS (use behind a TLS-terminating reverse proxy)")
+	fs.StringVar(&opts.webAssetsDir, "web-dir", "", "Optional directory for emergency Web WASM assets (remote_help.wasm / remote_help.wasm.gz / wasm_exec.js); falls back to bundled assets and bin/")
+	webOriginsRaw := fs.String("web-origins", "", "Comma-separated allowed browser Origin URLs for cross-origin /ws connections (e.g. 'https://remote.pages.dev'); empty enforces strict same-origin")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Remote Assist Relay Server %s\n\n", version.Info())
 		fmt.Fprintf(stderr, "Usage:\n  %s run [options]\n  %s [options]\n  %s node-request [options]   (generate a node enrollment request; see node-request -h)\n\nOptions:\n", os.Args[0], os.Args[0], os.Args[0])
@@ -479,6 +497,18 @@ func parseRelayOptions(args []string, stderr io.Writer) (relayOptions, error) {
 	}
 	if err := validateExtOptions(opts); err != nil {
 		return relayOptions{}, err
+	}
+	if opts.webListen != "" {
+		if _, port, err := net.SplitHostPort(opts.webListen); err != nil || port == "" {
+			return relayOptions{}, fmt.Errorf("--web-listen: invalid host:port %q", opts.webListen)
+		}
+	}
+	if rawOrigins := splitList(*webOriginsRaw); len(rawOrigins) > 0 {
+		validated, err := relay.ValidateWebOrigins(rawOrigins)
+		if err != nil {
+			return relayOptions{}, fmt.Errorf("--web-origins: %w", err)
+		}
+		opts.webAllowedOrigins = validated
 	}
 	return opts, nil
 }

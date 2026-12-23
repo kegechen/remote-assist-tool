@@ -204,6 +204,18 @@ type Config struct {
 	// DirectoryRefresh 拉取 DirectoryURL 的间隔，默认 5m，不得小于 1m。
 	DirectoryRefresh time.Duration
 
+	// 应急 Web / WSS 入口（可选，默认关闭）：
+	//   - EnableWeb：在主 ListenAddr 上同端口识别 HTTP/WSS 请求（无需额外放行端口）；
+	//   - WebListenAddr：独立监听 Web/WSS 端口（如 :8444 或 127.0.0.1:8080）；
+	//   - WebPlain：仅对 WebListenAddr 生效，明文 HTTP/WS（供 Nginx/Caddy 反代 TLS 终结）；
+	//   - WebAssetsDir：可选外部资产目录，优先于内嵌资源提供 remote_help.wasm / wasm_exec.js；
+	//   - WebAllowedOrigins：允许跨域连接 /ws 的前端 Origin 白名单（如 Cloudflare Pages 域名，留空则严格同源）。
+	EnableWeb         bool
+	WebListenAddr     string
+	WebPlain          bool
+	WebAssetsDir      string
+	WebAllowedOrigins []string
+
 	// 以下只供测试注入，零值即生产行为。
 	directoryRoots  *directory.Roots // nil = directory.BuiltinRoots()
 	directoryNow    func() time.Time // nil = time.Now
@@ -240,6 +252,7 @@ type Server struct {
 	clientsMu  sync.RWMutex
 	stunServer *p2p.STUNServer
 	quicAddr   atomic.Value // net.Addr，QUIC 监听地址（未开启为空）
+	webAddr    atomic.Value // net.Addr，独立应急 Web/WSS 监听地址（未开启为空）
 
 	connMu    sync.Mutex     // 保护 connTotal / connPerIP
 	connTotal int            // 当前全局连接数
@@ -341,6 +354,13 @@ func NewServer(cfg *Config) (*Server, error) {
 	}
 	if err := ValidateAdvertiseSTUN(cfg.AdvertiseSTUN); err != nil {
 		return nil, fmt.Errorf("invalid advertise STUN: %w", err)
+	}
+	if len(cfg.WebAllowedOrigins) > 0 {
+		normalized, err := ValidateWebOrigins(cfg.WebAllowedOrigins)
+		if err != nil {
+			return nil, fmt.Errorf("invalid web allowed origins: %w", err)
+		}
+		cfg.WebAllowedOrigins = normalized
 	}
 	if cfg.UpdateInfoFile != "" && !filepath.IsAbs(cfg.UpdateInfoFile) {
 		return nil, fmt.Errorf("update info file must be an absolute path: %s", cfg.UpdateInfoFile)
@@ -541,6 +561,18 @@ func (s *Server) StartWithContextReady(ctx context.Context, onReady func()) erro
 			defer close(quicDone)
 			s.serveQUIC(ctx, qln)
 		}()
+	}
+
+	if s.config.WebListenAddr != "" {
+		stopWeb, err := s.startWebListener(ctx, tlsConfig)
+		if err != nil {
+			listener.Close()
+			return fmt.Errorf("failed to start web listener: %w", err)
+		}
+		defer stopWeb()
+	}
+	if s.config.EnableWeb {
+		log.Printf("Emergency Web/WSS enabled on shared listener %s (paths: /, /ws)", s.config.ListenAddr)
 	}
 
 	s.listenAddr.Store(listener.Addr())
@@ -1123,6 +1155,10 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 	defer s.releaseConnSlot(host)
+	if s.config.EnableWeb {
+		s.handleConnWithWeb(conn, clientIP, host)
+		return
+	}
 	s.serveConn(conn, clientIP, host)
 }
 
@@ -1150,15 +1186,22 @@ func (s *Server) serveConn(conn net.Conn, clientIP, host string) {
 		s.blocklist.ObserveConnect(host)
 	}
 
-	// Enable TCP KeepAlive to detect dead connections
-	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		tcpConn.SetKeepAlive(true)
-		tcpConn.SetKeepAlivePeriod(30 * time.Second)
-	} else if tlsConn, ok := conn.(*tls.Conn); ok {
-		if tcpConn, ok := tlsConn.NetConn().(*net.TCPConn); ok {
+	// Enable TCP KeepAlive to detect dead connections (unwrap TLS / WS / prefixed / admitted wrappers)
+	for cur := conn; cur != nil; {
+		if tcpConn, ok := cur.(*net.TCPConn); ok {
 			tcpConn.SetKeepAlive(true)
 			tcpConn.SetKeepAlivePeriod(30 * time.Second)
+			break
 		}
+		unwrapper, ok := cur.(interface{ NetConn() net.Conn })
+		if !ok {
+			break
+		}
+		next := unwrapper.NetConn()
+		if next == cur {
+			break
+		}
+		cur = next
 	}
 
 	wrapped := &connWrapper{Conn: conn}
