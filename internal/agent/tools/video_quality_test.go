@@ -1,6 +1,10 @@
 package tools
 
-import "testing"
+import (
+	"image"
+	"image/color"
+	"testing"
+)
 
 func TestLibX264PresetByResolution(t *testing.T) {
 	cases := []struct {
@@ -50,5 +54,43 @@ func TestVideoTierBitratesNotClamped(t *testing.T) {
 			t.Fatalf("码率档位应逐档递减: %+v", defaultVideoTiers)
 		}
 		prev = tier.BitrateBps
+	}
+}
+
+// TestLibX264RealEncodeArgsValid 回归：当本机存在 ffmpeg 时，用真实的 libx264 完整 start()
+// 参数实际编码一帧，防止类似把 -qmax 误写成无效选项 -qpmax 导致软编启动直接失败。
+func TestLibX264RealEncodeArgsValid(t *testing.T) {
+	bin, encs := probeFFmpegEncoders()
+	if bin == "" || !encs["libx264"] {
+		t.Skip("ffmpeg 或 libx264 不可用，跳过真实 libx264 参数校验")
+	}
+	if !encoderUsable(bin, "libx264") {
+		t.Skip("libx264 不可用")
+	}
+	enc := &ffmpegVideoEncoder{
+		family:     "h264",
+		name:       "libx264",
+		w:          320,
+		h:          180,
+		bitrateBps: 4_000_000,
+		fps:        30,
+	}
+	if err := enc.start(bin); err != nil {
+		t.Fatalf("libx264 启动失败: %v", err)
+	}
+	defer enc.Close()
+
+	img := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	for y := 0; y < 180; y++ {
+		for x := 0; x < 320; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8(x), G: uint8(y), B: 128, A: 255})
+		}
+	}
+	nal, isKey, err := enc.Encode(img, true)
+	if err != nil {
+		t.Fatalf("libx264 首帧编码失败（可能存在无效 ffmpeg 参数）: %v", err)
+	}
+	if len(nal) == 0 || !isKey {
+		t.Fatalf("libx264 首帧结果异常: len=%d isKey=%v", len(nal), isKey)
 	}
 }

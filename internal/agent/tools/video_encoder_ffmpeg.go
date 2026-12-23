@@ -485,6 +485,7 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 		// 保证无帧级缓冲，放宽到 1× 只影响 VBV 窗口、不增加端到端延迟。
 		// 高码率档（>=3Mbps）将 qpmax 压在 36 抑制拖动窗口马赛克；ABR 降到弱网低码率档时
 		// 放宽到 42，防止 x264 的 qpmax 覆盖 VBV -maxrate 导致突发超码率引发反向拥塞。
+		// 注意：FFmpeg CLI 不认 -qpmax，必须写入 -x264-params（或使用 -qmax）。
 		qpMax := "36"
 		if e.bitrateBps < 3_000_000 {
 			qpMax = "42"
@@ -492,8 +493,7 @@ func (e *ffmpegVideoEncoder) start(bin string) error {
 		args = append(args,
 			"-preset", libx264Preset(e.w, e.h, e.fps),
 			"-tune", "zerolatency",
-			"-x264-params", "rc-lookahead=0:sync-lookahead=0:sliced-threads=1:repeat-headers=1",
-			"-qpmax", qpMax,
+			"-x264-params", "rc-lookahead=0:sync-lookahead=0:sliced-threads=1:repeat-headers=1:qpmax="+qpMax,
 			"-threads", "0",
 			"-maxrate", strconv.Itoa(maxRate),
 			"-bufsize", strconv.Itoa(e.bitrateBps),
