@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"os/exec"
+	"strconv"
 	"syscall"
 )
 
@@ -15,11 +16,15 @@ import (
 // 正在运行」直接退出——新版本永远起不来。
 //
 // 继任者用 setsid 脱离控制终端：当前进程退出后它继续常驻，用户按 Ctrl+C 也不会连带终止它。
-// 它继承当前进程的 stdout/stderr，因此协助信息仍会出现在原来的终端里（终端还在的话）。
-func spawnShareSuccessor(target string) error {
+func spawnShareSuccessor(target string, oldPID int, oldBackup string) error {
 	args := append([]string(nil), os.Args[1:]...)
 	args = append(args, upgradeSuccessorFlag)
 	cmd := exec.Command(target, args...)
+	env := os.Environ()
+	if oldPID > 1 && oldBackup != "" {
+		env = append(env, envCleanupOldPID+"="+strconv.Itoa(oldPID), envCleanupOldPath+"="+oldBackup)
+	}
+	cmd.Env = env
 	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

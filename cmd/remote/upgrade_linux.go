@@ -75,8 +75,12 @@ func runUpgradeStage(args []string) error {
 		return err
 	}
 	cmd := exec.Command(exe, shareArgs...)
-	// 先存原值再改写：隔离只服务于握手期的 ClientID 独立，继任者抢到实例锁后会还原。
-	cmd.Env = replaceEnv(stashOrigHomeEnv(os.Environ(), "HOME"), "HOME", *home)
+	// 先存原值再改写：隔离只服务于握手期的 ClientID 独立，继任者抢到实例锁后会还原；
+	// 同时把暂存目录与旧 PID 传给继任者，待 old 退出后自动收尾。
+	stagedEnv := stashOrigHomeEnv(os.Environ(), "HOME")
+	stagedEnv = replaceEnv(stagedEnv, upgradeStageDirEnv, filepath.Dir(*codeFile))
+	stagedEnv = replaceEnv(stagedEnv, upgradeWaitOldPIDEnv, strconv.Itoa(*oldPID))
+	cmd.Env = replaceEnv(stagedEnv, "HOME", *home)
 	cmd.Stdin = nil
 	cmd.Stdout = logOut
 	cmd.Stderr = logOut

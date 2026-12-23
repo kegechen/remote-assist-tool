@@ -3,7 +3,10 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // 升级隔离期把新 share 的 HOME/USERPROFILE 指向暂存目录（upgrade_linux.go / upgrade_windows.go
@@ -20,6 +23,13 @@ import (
 const (
 	upgradeOrigHomeEnv        = "REMOTE_UPGRADE_ORIG_HOME"
 	upgradeOrigUserProfileEnv = "REMOTE_UPGRADE_ORIG_USERPROFILE"
+	// upgradeStageDirEnv / upgradeWaitOldPIDEnv 由 WebUI 通道内升级（upgrade-stage）传给继任 share：
+	//   - 标准模式（参与锁交接）：拿到标准实例锁（old 已退出、升级已提交）后调用 cleanupUpgradeStageDir()；
+	//   - --new-instance 模式（不参与锁交接）：绝不在启动瞬间删目录（否则会删掉握手所需的 code.json /
+	//     new.pid 与回滚所需的候选二进制），改为调用 cleanupUpgradeStageDirAfterOldExit() 在后台等
+	//     oldPID 真正退出后再解绑 new.log 并清理暂存目录。
+	upgradeStageDirEnv   = "REMOTE_UPGRADE_STAGE_DIR"
+	upgradeWaitOldPIDEnv = "REMOTE_UPGRADE_WAIT_OLD_PID"
 )
 
 // 每项记录：待还原的真实变量名 + 存放原值的内部变量名。
@@ -104,10 +114,73 @@ func restoreUpgradeHomeEnv() []string {
 
 // announceRestoredUpgradeHome 执行还原，并在确实还原了东西时在日志里留一行——升级是远端
 // 无人值守跑的，没有这行就没法事后确认隔离到底解没解除。升级出来的 share 没有可见的控制台，这行要写进日志文件（spec 6.8）。
+// announceRestoredUpgradeHome 仅还原被升级隔离改写的 HOME/USERPROFILE 并记录日志；
+// 不负责删除 upgradeDir，调用方须在确认 old 已退出后另行调用 cleanupUpgradeStageDir。
 func announceRestoredUpgradeHome() {
-	restored := restoreUpgradeHomeEnv()
-	if len(restored) == 0 {
+	if restored := restoreUpgradeHomeEnv(); len(restored) > 0 {
+		fmt.Fprintf(stderrLog(), "升级隔离结束：已还原 %s（后续 exec 子进程恢复使用真实用户目录）\n", strings.Join(restored, "/"))
+	}
+}
+
+func consumeUpgradeStageEnv() (dir string, oldPID int) {
+	dir = strings.TrimSpace(os.Getenv(upgradeStageDirEnv))
+	rawPID := strings.TrimSpace(os.Getenv(upgradeWaitOldPIDEnv))
+	if dir != "" {
+		_ = os.Unsetenv(upgradeStageDirEnv)
+	}
+	if rawPID != "" {
+		_ = os.Unsetenv(upgradeWaitOldPIDEnv)
+	}
+	oldPID, _ = strconv.Atoi(rawPID)
+	if !strings.HasPrefix(filepath.Base(filepath.Clean(dir)), ".remote-assist-upgrade-") {
+		dir = ""
+	}
+	return dir, oldPID
+}
+
+func removeUpgradeStageDirAsync(dir string) {
+	detachUpgradeStdio()
+	go func(p string) {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if err := os.RemoveAll(p); err == nil {
+				return
+			}
+			if _, serr := os.Stat(p); os.IsNotExist(serr) {
+				return
+			}
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}(dir)
+}
+
+// cleanupUpgradeStageDir 由标准锁交接完成的继任 share 调用：此时 old 已退出、升级已提交，
+// 立即解绑临时 new.log 句柄并删除整个 .remote-assist-upgrade-* 暂存目录。
+func cleanupUpgradeStageDir() {
+	dir, _ := consumeUpgradeStageEnv()
+	if dir == "" {
 		return
 	}
-	fmt.Fprintf(stderrLog(), "升级隔离结束：已还原 %s（后续 exec 子进程恢复使用真实用户目录）\n", strings.Join(restored, "/"))
+	removeUpgradeStageDirAsync(dir)
+}
+
+// cleanupUpgradeStageDirAfterOldExit 由 --new-instance 升级继任 share 调用：启动时仅消费环境
+// 变量避免被孙进程继承，然后在后台等待 oldPID 真正退出（即升级已 commit 结束 old）后再解绑
+// new.log 并清理暂存目录；若握手失败回滚，本进程会先被终止，绝不会提前破坏 code.json 或回滚包。
+func cleanupUpgradeStageDirAfterOldExit() {
+	dir, oldPID := consumeUpgradeStageEnv()
+	if dir == "" || oldPID <= 1 {
+		return
+	}
+	go func(p string, pid int) {
+		waitProcessExit(pid, 3*time.Minute)
+		// 若 3 分钟后 old 仍在运行（如升级未 commit），不强行删除暂存目录。
+		if isProcessAlive(pid) {
+			return
+		}
+		removeUpgradeStageDirAsync(p)
+	}(dir, oldPID)
 }

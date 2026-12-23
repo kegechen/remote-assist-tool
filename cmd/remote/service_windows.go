@@ -9,8 +9,10 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -725,7 +727,11 @@ func runServiceExec(args []string) error {
 		log.SetOutput(lf)
 	}
 
+	// 服务启动时顺手清理早前升级遗留且已无进程占用的旧 exe 备份与旧锁文件。
+	go selfupdate.CleanupOldBackups(exePath)
+
 	h := &shareService{
+		svcName:   svcName,
 		exePath:   exePath,
 		shareArgs: shareArgs,
 		workDir:   filepath.Dir(exePath),
@@ -736,6 +742,7 @@ func runServiceExec(args []string) error {
 // shareService 运行在 Session 0（LocalSystem），负责把实际的 `share` 子进程
 // 以 SYSTEM 令牌拉起到当前活跃图形会话（Console Session）中，并在会话切换或子进程退出时自动拉起。
 type shareService struct {
+	svcName   string
 	exePath   string
 	shareArgs []string
 	workDir   string
@@ -745,27 +752,39 @@ func (s *shareService) Execute(_ []string, r <-chan svc.ChangeRequest, changes c
 	const accepts = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange
 	changes <- svc.Status{State: svc.StartPending}
 	changes <- svc.Status{State: svc.Running, Accepts: accepts}
-	log.Printf("[service] started; exe=%s args=%v", s.exePath, s.shareArgs)
+	log.Printf("[service] started; name=%s exe=%s args=%v", s.svcName, s.exePath, s.shareArgs)
 
 	var (
-		childHandle  windows.Handle
-		childPID     uint32
-		childSession uint32 = noActiveSessionID
-		childDone    chan struct{}
-		restartTimer *time.Timer
-		restartCh    <-chan time.Time
+		childHandle         windows.Handle
+		childPID            uint32
+		childSession        uint32 = noActiveSessionID
+		childDone           chan struct{}
+		restartTimer        *time.Timer
+		restartCh           <-chan time.Time
+		restartingForUpdate bool
 	)
 
 	stopChild := func() {
 		if childHandle == 0 {
 			return
 		}
-		log.Printf("[service] terminating share child pid=%d session=%d", childPID, childSession)
-		_ = windows.TerminateProcess(childHandle, 0)
-		if childDone != nil {
+		log.Printf("[service] stopping share child pid=%d session=%d", childPID, childSession)
+		// 先礼貌发优雅退出事件让 share 释放键鼠并正常关连接，3 秒未退再强制结束。
+		exitedGracefully := false
+		if trySignalGracefulExit(int(childPID)) && childDone != nil {
 			select {
 			case <-childDone:
-			case <-time.After(3 * time.Second):
+				exitedGracefully = true
+			case <-time.After(gracefulExitDefaultTimeout):
+			}
+		}
+		if !exitedGracefully {
+			_ = windows.TerminateProcess(childHandle, 0)
+			if childDone != nil {
+				select {
+				case <-childDone:
+				case <-time.After(3 * time.Second):
+				}
 			}
 		}
 		_ = windows.CloseHandle(childHandle)
@@ -832,20 +851,39 @@ func (s *shareService) Execute(_ []string, r <-chan svc.ChangeRequest, changes c
 				log.Printf("[service] stopped")
 				return false, 0
 			case svc.SessionChange:
-				ensureChild()
+				if !restartingForUpdate {
+					ensureChild()
+				}
 			}
 		case <-childDone:
-			log.Printf("[service] share child pid=%d exited unexpectedly, will restart", childPID)
+			var exitCode uint32
 			if childHandle != 0 {
+				_ = windows.GetExitCodeProcess(childHandle, &exitCode)
 				_ = windows.CloseHandle(childHandle)
 				childHandle = 0
 				childPID = 0
 				childSession = noActiveSessionID
 			}
 			childDone = nil
-			armRestart(2 * time.Second)
+			if exitCode == selfUpdateServiceRestartExitCode {
+				// 子进程已完成自升级换文件：通过已换好的新版 exe 拉起脱离助手执行完整 SCM 重启
+				// （stop → 当场删除旧 exe 备份 → start），让 Session 0 宿主进程也同步升级到新版。
+				// 同时保底 8 秒后若服务仍未停止则重拉子进程，绝不让服务失联。
+				log.Printf("[service] share child requested full service restart after self-update; launching restart helper")
+				if err := launchServiceRestartHelper(s.exePath, s.svcName); err != nil {
+					log.Printf("[service] launch restart helper failed (%v), falling back to child restart", err)
+					armRestart(2 * time.Second)
+				} else {
+					restartingForUpdate = true
+					armRestart(8 * time.Second)
+				}
+			} else {
+				log.Printf("[service] share child exited (code=%d), will restart", exitCode)
+				armRestart(2 * time.Second)
+			}
 		case <-restartCh:
 			restartCh = nil
+			restartingForUpdate = false
 			ensureChild()
 		case <-poll.C:
 			if restartCh == nil || (childHandle != 0 && windows.WTSGetActiveConsoleSessionId() != childSession) {
@@ -930,4 +968,88 @@ func spawnInSessionAsSystem(exePath string, args []string, workDir string, sessi
 	}
 	_ = windows.CloseHandle(pi.Thread)
 	return pi.Process, pi.ProcessId, nil
+}
+
+// launchServiceRestartHelper 在服务子进程自升级换好文件后，用已换上的新版 exe 启动一个脱离会话的
+// 短命助手，执行「停服务（释放旧 Session 0 宿主进程映射）→ 当场删除旧 exe 备份 → 启动新版服务」。
+func launchServiceRestartHelper(exePath, svcName string) error {
+	if exePath == "" || svcName == "" {
+		return errors.New("service exePath and svcName are required")
+	}
+	cmd := exec.Command(exePath, "upgrade-finalize", "--action", "restart-service", "--service", svcName, "--target", exePath)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW,
+		HideWindow:    true,
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+// restartWindowsServiceAndCleanup 供 `upgrade-finalize --action restart-service` 使用：
+// 停止指定 Windows 服务 → 等待彻底停止 → 清理同目录已无占用的旧 exe 备份 → 带退避重试重新启动服务。
+// 关键日志写入 ProgramData\RemoteAssist\service.log，避免无人值守故障无据可查。
+func restartWindowsServiceAndCleanup(svcName, targetExe string) error {
+	if strings.TrimSpace(svcName) == "" {
+		return errors.New("service name is required")
+	}
+	dataDir := defaultServiceDataDir()
+	_ = os.MkdirAll(dataDir, 0o755)
+	if lf, lerr := os.OpenFile(filepath.Join(dataDir, "service.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); lerr == nil {
+		defer lf.Close()
+		log.SetOutput(lf)
+	}
+	log.Printf("[service-restart-helper] starting full restart for service=%s target=%s", svcName, targetExe)
+
+	m, err := connectSCM(scmAccessManage)
+	if err != nil {
+		log.Printf("[service-restart-helper] connectSCM failed: %v", err)
+		return err
+	}
+	defer closeSCM(m)
+
+	s, err := requireService(m, svcName, svcAccessStop|svcAccessStart)
+	if err != nil {
+		log.Printf("[service-restart-helper] open service failed: %v", err)
+		return err
+	}
+	defer s.Close()
+
+	if err := stopServiceAndWait(s, 30*time.Second); err != nil {
+		log.Printf("[service-restart-helper] stop service failed: %v", err)
+		return fmt.Errorf("停止服务 %s 失败: %w", svcName, err)
+	}
+	if targetExe != "" {
+		// SCM 汇报 Stopped 后旧服务宿主进程还需数毫秒完成 ExitProcess 释放 exe 映射，
+		// 短暂重试直至同目录旧备份全部删净。
+		deadline := time.Now().Add(3 * time.Second)
+		for selfupdate.CleanupOldBackups(targetExe) > 0 && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	// s.Start() 在刚换 exe 后可能撞上杀软实时扫描或 SCM 短暂锁库，必须带退避重试，
+	// 绝不能单次失败就退出让无人值守服务永久停死在 STOPPED。
+	startDeadline := time.Now().Add(30 * time.Second)
+	var lastStartErr error
+	for attempt := 1; ; attempt++ {
+		err := s.Start()
+		if err == nil || errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			log.Printf("[service-restart-helper] service %s started successfully (attempt=%d)", svcName, attempt)
+			return nil
+		}
+		lastStartErr = err
+		log.Printf("[service-restart-helper] start service %s attempt %d failed: %v", svcName, attempt, err)
+		if time.Now().After(startDeadline) {
+			return fmt.Errorf("重新启动服务 %s 失败: %w", svcName, lastStartErr)
+		}
+		wait := 500 * time.Millisecond
+		if attempt >= 4 {
+			wait = time.Second
+		}
+		time.Sleep(wait)
+	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -118,5 +119,29 @@ func applyEnvForTest(t *testing.T, env []string) {
 			continue
 		}
 		t.Setenv(item[:idx], item[idx+1:])
+	}
+}
+
+// TestAnnounceRestoredUpgradeHomeKeepsStageDirForNewInstance 回归：--new-instance 继任者在启动瞬间
+// 还原 HOME，但绝不能在此时删掉 upgradeDir（握手所需的 code.json / new.pid 与回滚包都在里面）。
+func TestAnnounceRestoredUpgradeHomeKeepsStageDirForNewInstance(t *testing.T) {
+	stageDir := filepath.Join(t.TempDir(), ".remote-assist-upgrade-keep")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(stageDir, "new.pid")
+	if err := os.WriteFile(pidFile, []byte("12345\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(upgradeOrigHomeEnv, string(upgradeEnvPresent)+t.TempDir())
+	t.Setenv(upgradeStageDirEnv, stageDir)
+	t.Setenv(upgradeWaitOldPIDEnv, "999999")
+
+	announceRestoredUpgradeHome()
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Fatalf("announceRestoredUpgradeHome 不得提前删除暂存目录中的文件: %v", err)
+	}
+	if os.Getenv(upgradeStageDirEnv) != stageDir {
+		t.Fatal("announceRestoredUpgradeHome 不应提前消费 REMOTE_UPGRADE_STAGE_DIR")
 	}
 }

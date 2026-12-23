@@ -111,8 +111,11 @@ func runUpgradeStage(args []string) error {
 		return fmt.Errorf("open log: %w", err)
 	}
 	cmd := exec.Command(*target, shareArgs...)
-	// 先存原值再改写：隔离只服务于握手期的 ClientID 独立，继任者抢到实例锁后会还原。
+	// 先存原值再改写：隔离只服务于握手期的 ClientID 独立，继任者抢到实例锁后会还原；
+	// 同时把暂存目录传给继任者，待 old 退出、升级提交后由继任者解绑 new.log 句柄并删净暂存目录。
 	stagedEnv := stashOrigHomeEnv(os.Environ(), "HOME", "USERPROFILE")
+	stagedEnv = replaceEnv(stagedEnv, upgradeStageDirEnv, filepath.Dir(*codeFile))
+	stagedEnv = replaceEnv(stagedEnv, upgradeWaitOldPIDEnv, strconv.Itoa(*oldPID))
 	cmd.Env = replaceEnv(replaceEnv(stagedEnv, "HOME", *home), "USERPROFILE", *home)
 	if *cwd != "" {
 		cmd.Dir = *cwd
@@ -203,14 +206,18 @@ func startServiceControllerShare(fs *flag.FlagSet, oldPID int, codeFile, pidFile
 
 func runUpgradeFinalize(args []string) error {
 	fs := flag.NewFlagSet("upgrade-finalize", flag.ContinueOnError)
-	action := fs.String("action", "", "commit, rollback or cleanup")
+	action := fs.String("action", "", "commit, rollback, cleanup, stop-pid or restart-service")
 	oldPID := fs.Int("old-pid", 0, "old share PID")
 	newPID := fs.Int("new-pid", 0, "new share PID")
+	pid := fs.Int("pid", 0, "stop-pid: process ID to stop gracefully")
 	pidFile := fs.String("pid-file", "", "new share PID file")
 	target := fs.String("target", "", "installed executable path")
 	backup := fs.String("backup", "", "old executable backup path")
 	failed := fs.String("failed", "", "failed candidate path")
 	path := fs.String("path", "", "cleanup: file to delete")
+	cleanupDir := fs.String("cleanup-dir", "", "commit: optional upgrade staging directory to remove best-effort")
+	serviceName := fs.String("service", "", "restart-service: Windows service name")
+	expectedExe := fs.String("expected-exe", "", "stop-pid: optional expected executable path to guard against PID reuse")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -220,15 +227,30 @@ func runUpgradeFinalize(args []string) error {
 			return errors.New("path is required for cleanup")
 		}
 		return removeOrScheduleDelete(*path)
+	case "stop-pid":
+		if *pid <= 1 {
+			return errors.New("pid is required for stop-pid")
+		}
+		return signalGracefulExitAndWait(*pid, gracefulExitDefaultTimeout, *expectedExe)
+	case "restart-service":
+		if strings.TrimSpace(*serviceName) == "" {
+			return errors.New("service is required for restart-service")
+		}
+		return restartWindowsServiceAndCleanup(*serviceName, *target)
 	case "commit":
 		if *oldPID <= 1 || *backup == "" {
 			return errors.New("old-pid and backup are required for commit")
 		}
-		if err := terminateProcessAndWait(*oldPID); err != nil {
+		if err := signalGracefulExitAndWait(*oldPID, gracefulExitDefaultTimeout, *backup, *target); err != nil {
 			return fmt.Errorf("terminate old share: %w", err)
 		}
 		if err := removeWithRetry(*backup, 5*time.Second); err != nil {
 			return fmt.Errorf("remove old executable backup: %w", err)
+		}
+		if dir := strings.TrimSpace(*cleanupDir); dir != "" && strings.HasPrefix(filepath.Base(filepath.Clean(dir)), ".remote-assist-upgrade-") {
+			// best-effort 清理升级暂存目录中的候选二进制、code.json、home 等（new.log 若仍被新 share
+			// 占用，会由新 share 接管标准锁后在 cleanupUpgradeStageDir 中解绑并删除整个目录）。
+			_ = os.RemoveAll(dir)
 		}
 		return nil
 	case "rollback":
@@ -314,28 +336,7 @@ func rollbackInstalledCandidate(target, backup string) error {
 }
 
 func terminateProcessAndWait(pid int) error {
-	handle, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, uint32(pid))
-	if err != nil {
-		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-			return nil
-		}
-		return err
-	}
-	defer windows.CloseHandle(handle)
-	if status, waitErr := windows.WaitForSingleObject(handle, 0); waitErr == nil && status != uint32(windows.WAIT_TIMEOUT) {
-		return nil
-	}
-	if err := windows.TerminateProcess(handle, 1); err != nil {
-		return err
-	}
-	status, err := windows.WaitForSingleObject(handle, 10_000)
-	if err != nil {
-		return err
-	}
-	if status == uint32(windows.WAIT_TIMEOUT) {
-		return errors.New("timed out waiting for process exit")
-	}
-	return nil
+	return signalGracefulExitAndWait(pid, gracefulExitDefaultTimeout)
 }
 
 // removeOrScheduleDelete 删文件；删不掉（例如服务监管进程仍映射着旧 exe，运行中的映像

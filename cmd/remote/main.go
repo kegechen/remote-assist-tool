@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -270,8 +271,9 @@ func runShare(args []string) {
 				}
 				acquired <- result.Lock
 				// 拿到标准锁 == old 已退出，HOME/USERPROFILE 的升级隔离到此结束，
-				// 还原成真实家目录，否则之后所有 exec 子进程的 ~ 都指向升级暂存目录。
+				// 还原成真实家目录，随后解绑临时日志句柄并清净升级暂存目录。
 				announceRestoredUpgradeHome()
+				cleanupUpgradeStageDir()
 			}()
 		} else {
 			instanceLock, err := client.AcquireShareInstanceLockFor(lockDaemon)
@@ -281,10 +283,10 @@ func runShare(args []string) {
 			defer instanceLock.Close()
 		}
 	} else if isUpgradeSuccessor {
-		// --new-instance 的继任者不参与锁交接，没有那个还原点。它也不需要隔离：
-		// registrationClientID 在该模式下返回进程内随机 ID（share.go:374），与 HOME 无关，
-		// 所以启动即可还原，不会和仍在运行的 old 撞 ClientID。
+		// --new-instance 的继任者不参与锁交接，可立即还原 HOME；但暂存目录（含握手期所需的
+		// code.json、new.pid 与候选二进制）必须等到 oldPID 真正退出（升级已 commit）后才清理。
 		announceRestoredUpgradeHome()
+		cleanupUpgradeStageDirAfterOldExit()
 	}
 
 	// Standalone (LAN) 模式：进程内启动 relay，share 连 loopback；
@@ -386,10 +388,18 @@ func runShare(args []string) {
 		Transport:    *transport,
 	}
 
+	// 新进程启动后异步清理上一代旧 exe 备份与同目录残留 .selfupdate.lock / .old-*。
+	startPendingOldCleanup(selfUpdateTarget())
+	stopGraceful := startGracefulExitListener(isServiceManaged, func() {
+		selfUpdateExit(closeLog, 0)
+	})
+	defer stopGraceful()
+
 	share := client.NewShareModeWithDaemon(cfg, *sshAddr, *newInstance, isServiceManaged, sbCfg, *codeFile, *codeFileMirror)
 	relayMode.apply(share)
 	// 自升级：默认关闭；开启后由 relay 下发的 UpdateInfo 触发下载。服务 share 换文件后
-	// 直接退出、由服务监管拉起新版；普通 share 换文件后拉起继承原参数的继任者。
+	// 以专用退出码退出、由服务监管重启到新版并当场清净旧备份；普通 share 换文件后拉起继任者
+	// 并由继任者等本进程退出后秒删旧备份。
 	suMode, suErr := selfupdate.ParseMode(*selfUpdateMode)
 	if suErr != nil {
 		fmt.Fprintf(stderrLog(), "Error: %v\n", suErr)
@@ -402,17 +412,24 @@ func runShare(args []string) {
 			fmt.Fprintln(stderrLog(), "自升级在 --standalone / --no-auth / --plain 下不可用，已忽略 --self-update")
 		default:
 			if target := selfUpdateTarget(); target != "" {
-				var beforeExit func() error
+				var beforeExit func(backupPath string) error
 				if !isServiceManaged {
-					beforeExit = func() error { return spawnShareSuccessor(target) }
+					beforeExit = func(backupPath string) error {
+						return spawnShareSuccessor(target, os.Getpid(), backupPath)
+					}
 				}
 				fmt.Fprintln(stderrLog(), selfupdate.Describe(suMode, true))
 				apply := switchApply(suMode, target, beforeExit)
-				// auto 换好文件后主动退出：服务 share 交给服务监管拉起新版，普通 share 的继任者
-				// 已由 beforeExit 拉起。stage 不退出（下次启动生效）。
+				// auto 换好文件后主动退出：Windows 服务 share 以退出码 42 通知 Session 0 宿主完整重启服务
+				// 并清理旧 exe；Linux systemd 服务以 0 正常退出交由 Restart=always 拉起新版；普通 share
+				// 以 0 交棒给已拉起的继任者秒删旧 exe。stage 不退出（下次启动生效）。
 				var onExit func()
 				if suMode == selfupdate.ModeAuto {
-					onExit = func() { selfUpdateExit(closeLog) }
+					exitCode := 0
+					if runtime.GOOS == "windows" && isServiceManaged {
+						exitCode = selfUpdateServiceRestartExitCode
+					}
+					onExit = func() { selfUpdateExit(closeLog, exitCode) }
 				}
 				if r := newSelfUpdateRunner(suMode, isServiceManaged, share.Idle, apply, onExit); r != nil {
 					share.SetSelfUpdate(r)
