@@ -204,6 +204,14 @@ body.log-resizing{user-select:none;cursor:row-resize}
 #tree{flex:1;overflow:auto;padding:4px 6px}
 .tdir,.tfile{padding:0 6px;height:24px;cursor:pointer;white-space:nowrap;border-radius:var(--r-sm);font-size:12.5px;display:flex;align-items:center;gap:5px;transition:background .08s}
 .tdir{user-select:none}
+.tdir.tdrv{height:auto;padding:5px 6px;flex-direction:column;align-items:stretch;gap:3px}
+.tdir.tdrv .drv-top{display:flex;align-items:center;gap:5px;min-width:0}
+.tdir.tdrv .drv-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.tdir.tdrv .drv-meta{display:flex;align-items:center;gap:7px;padding-left:17px}
+.tdir.tdrv .drv-bar{flex:1;height:4px;border-radius:2px;background:var(--line-hi);overflow:hidden;min-width:36px}
+.tdir.tdrv .drv-fill{height:100%;border-radius:2px;background:var(--accent)}
+.tdir.tdrv .drv-fill.full{background:var(--err)}
+.tdir.tdrv .drv-sp{flex:none;font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
 .tdir:hover,.tfile:hover{background:var(--fill-hover)}
 .tdir .arr{display:inline-block;width:12px;text-align:center;color:var(--dim);font-size:10px;flex-shrink:0}
 .tdir .arr.open::after{content:"\25BE"}
@@ -305,7 +313,11 @@ body.log-resizing{user-select:none;cursor:row-resize}
 #desk-box:fullscreen #deskCv{border-radius:0;box-shadow:none}
 #desk-box:fullscreen #deskCurCv{border-radius:0}
 #desk-box:fullscreen #desk-bar{--text:#e8edf5;--muted:#a4b0c2;--dim:#8490a3;--fill:rgba(255,255,255,.09);--fill-hover:rgba(255,255,255,.16);--field:rgba(0,0,0,.35);--line:rgba(255,255,255,.14);--line-hi:rgba(255,255,255,.24);position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:40;max-width:96vw;padding:6px 12px;gap:6px 10px;border:1px solid rgba(255,255,255,.16);border-top:0;border-radius:0 0 12px 12px;background:rgba(22,24,30,.92);color:var(--text);backdrop-filter:blur(8px);box-shadow:0 8px 28px rgba(0,0,0,.55);transition:transform .2s ease;flex-wrap:nowrap}
-#desk-box:fullscreen #desk-bar #deskWho,#desk-box:fullscreen #desk-bar .dk-ctrls,#desk-box:fullscreen #desk-bar #deskGo,#desk-box:fullscreen #desk-bar #deskFit,#desk-box:fullscreen #desk-bar #deskKeys,#desk-box:fullscreen #desk-bar #deskMore,#desk-box:fullscreen #desk-bar .dk-more{display:none}
+#desk-box:fullscreen #desk-bar #deskWho,#desk-box:fullscreen #desk-bar .dk-ctrls .dk-lbl,#desk-box:fullscreen #desk-bar #deskGo,#desk-box:fullscreen #desk-bar #deskFit,#desk-box:fullscreen #desk-bar #deskKeys,#desk-box:fullscreen #desk-bar #deskMore,#desk-box:fullscreen #desk-bar .dk-more{display:none}
+#desk-box:fullscreen #desk-bar .dk-ctrls{gap:6px;flex-wrap:nowrap}
+#desk-box:fullscreen #desk-bar select{height:26px;padding:0 24px 0 9px;background-color:rgba(28,31,40,.92);color:#e8edf5}
+#desk-box:fullscreen #desk-bar select option{background:#1c1f28;color:#e8edf5}
+#desk-box:fullscreen #deskHud{top:12px;right:14px}
 #desk-box:fullscreen #deskInfo{--text:#e8edf5;--muted:#a4b0c2;--dim:#8490a3;--line:rgba(255,255,255,.14);--pop-solid:rgba(22,24,30,.96);border-color:rgba(255,255,255,.18)}
 #desk-box:fullscreen #desk-bar.fs-hide{transform:translate(-50%,-100%)}
 #desk-box:fullscreen #desk-bar.fs-hide::after{content:"";position:absolute;left:50%;bottom:-6px;transform:translateX(-50%);width:52px;height:4px;border-radius:2px;background:rgba(255,255,255,.35)}
@@ -418,6 +430,18 @@ body.log-resizing{user-select:none;cursor:row-resize}
 #desk-view.ro .h-off,#desk-view.ro .h-on{display:none}
 #desk-view.ro .h-ro{display:inline-flex;color:#f0d58a}
 #desk-view:not([data-s=live]) #deskHint{display:none}
+/* 右上角实时信息浮层：半透明毛玻璃，完全穿透鼠标操作（pointer-events:none），显示延迟/帧率/码率/分辨率 */
+#deskHud{position:absolute;top:14px;right:16px;z-index:2;display:flex;flex-direction:column;gap:3px;padding:6px 10px;border-radius:10px;background:rgba(18,20,26,.58);border:1px solid rgba(255,255,255,.14);color:#e8edf5;font-size:11px;line-height:1.35;font-variant-numeric:tabular-nums;backdrop-filter:blur(10px) saturate(140%);-webkit-backdrop-filter:blur(10px) saturate(140%);box-shadow:0 4px 16px rgba(0,0,0,.28);pointer-events:none;user-select:none;white-space:nowrap}
+#deskHud .hd-row{display:flex;align-items:center;gap:6px}
+#deskHud .hd-dot{width:6px;height:6px;border-radius:50%;background:#8490a3;flex:none}
+#deskHud[data-s=ok] .hd-dot{background:#52d17a}
+#deskHud[data-s=warn] .hd-dot{background:#f0b84c}
+#deskHud[data-s=bad] .hd-dot{background:#f06a6a}
+#deskHud .hd-mode{font-weight:600;color:#fff}
+#deskHud .hd-res{color:#c6d0e0;margin-left:auto}
+#deskHud .hd-sep{opacity:.42}
+#deskHud .hd-rtt.good{color:#7ee09b}#deskHud .hd-rtt.warn{color:#f5c969}#deskHud .hd-rtt.bad{color:#ff8484}
+#desk-view:not([data-s=live]) #deskHud{display:none}
 .dk-stat{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;padding:0 4px}
 .dk-stat:empty{display:none}
 .dk-ov{position:absolute;left:0;top:0;right:0;bottom:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center;z-index:2;color:var(--text)}
@@ -517,7 +541,7 @@ body.log-resizing{user-select:none;cursor:row-resize}
         <div id="term-box"><div id="pty-keys" role="toolbar" aria-label="终端快捷键"><button type="button" id="ptyK-ctrl-c" data-b="3" title="发送 Ctrl+C（中断）">Ctrl+C</button><button type="button" id="ptyK-ctrl-d" data-b="4" title="发送 Ctrl+D（EOF）">Ctrl+D</button><button type="button" id="ptyK-ctrl-z" data-b="26" title="发送 Ctrl+Z（挂起）">Ctrl+Z</button><button type="button" id="ptyK-esc" data-b="27" title="发送 Esc">Esc</button><button type="button" id="ptyK-tab" data-b="9" title="发送 Tab">Tab</button><span class="pk-msg" id="ptyKeyMsg" role="status" aria-live="polite"></span></div><div id="term-output"><div id="term-log"></div><div class="input-row"><span class="prompt" id="termPrompt">$</span><input id="termInput" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="命令输入"></div></div><div id="term-status"><span id="term-state" class="meta">未连接</span><button id="termStop" class="sec" type="button">中断 (Ctrl+C)</button><span class="spacer"></span><span class="meta" id="termNote"></span></div></div>
         <div id="search-box"><div class="sp"><label>正则:</label><input id="grepPattern" placeholder="TODO"><label>目录:</label><input id="grepRoot" placeholder="C:\\"><button class="sm" id="grepRun">搜索</button></div><div id="search-output"></div></div>
         <div id="proc-box"><div id="proc-bar"><input id="procQ" placeholder="搜索名称 / 命令行 / 用户 / PID" aria-label="搜索进程"><select id="procSize" aria-label="每页条数"><option value="20">每页 20</option><option value="50">每页 50</option><option value="100">每页 100</option></select><button class="sm" id="procRefresh" type="button">刷新</button><span class="meta" id="procMeta"></span></div><div id="proc-wrap"><table id="procTable"><colgroup id="procCols"></colgroup><thead id="procHead"></thead><tbody id="procBody"></tbody></table></div><div id="procPager"><button class="sm" id="procPrev" type="button">‹ 上一页</button><span class="meta" id="procPage"></span><button class="sm" id="procNext" type="button">下一页 ›</button></div></div>
-        <div id="desk-box"><div id="desk-bar"><div class="dk-grp dk-status-grp"><button type="button" class="dk-sig" id="deskSig" data-s="idle" data-state="idle" aria-haspopup="true" aria-expanded="false" aria-controls="deskInfo" title="连接状态与信号详情"><i class="dk-dot"></i><svg class="dk-sig-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13v-2.6M5.9 13V8.4M9.3 13V5.6M12.7 13V2.8"/></svg><span id="deskPillTxt">未连接</span><span class="dk-sig-sep" aria-hidden="true">·</span><span id="deskClock">00:00:00</span></button><span id="deskWho" title="远端主机"></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">清晰度</span><select id="deskW" aria-label="清晰度" title="清晰度"><option value="0" selected>自动</option><option value="1280">流畅</option><option value="1920">高清</option><option value="2560">超清</option><option value="3840">原画</option></select><span class="dk-lbl">帧率</span><select id="deskFps" aria-label="帧率" title="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option><option value="60">60</option></select><span class="dk-stat dk-hide" id="deskStat" aria-live="off"></span></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskShot" title="截取当前画面并保存为 PNG">截屏</button><button class="dk-btn" id="deskRec" title="录屏（H.264/H.265 零重编码导出 MP4，JPEG 模式用 WebM）">录屏</button><button class="dk-btn" id="deskUpload" title="上传文件到远端桌面（也可直接把文件拖进画面）">传文件</button><input type="file" id="deskFileIn" multiple hidden><button class="dk-btn" id="deskFull" title="全屏（顶部悬停唤出工具栏，支持拦截系统键）"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label><button type="button" class="dk-btn dk-more-btn" id="deskMore" data-open="false" aria-expanded="false" aria-controls="deskMoreRow" title="展开更多工具"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6"/></svg><span id="deskMoreTxt">更多</span></button></div><div class="dk-grp dk-more" id="deskMoreRow"><span class="dk-lbl dk-hide" id="deskDispLbl">显示器</span><select id="deskDisp" class="dk-hide" aria-label="显示器"><option value="0">显示器 1（主）</option></select><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><span class="dk-sep"></span><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><span id="deskKeyBtns" class="dk-keys-edit" role="group" aria-label="快捷键按钮"></span><button type="button" class="dk-btn" id="deskKeysEdit" title="编辑快捷键：增删快捷键，或点软键盘挑选按键" aria-haspopup="dialog" aria-expanded="false" aria-controls="deskKeysPanel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5l8-8 2 2-8 8H2.5z"/><path d="M10 3.5l2 2"/></svg>编辑</button></div></div><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="deskInfo" class="dk-pop" role="dialog" aria-label="连接状态" hidden></div><div id="deskKeysPanel" class="dk-keys-panel" role="dialog" aria-label="编辑快捷键" hidden><div class="hd"><span>编辑快捷键</span><button type="button" class="x" id="deskKeysClose" aria-label="关闭">×</button></div><div class="hint">点「录制」后按下一个组合键，或直接在下方软键盘上点按键（可连续点单键，再点「添加」）。组合键必须至少含一个修饰键（Ctrl / Alt / Shift / Win，含右侧键），单键只允许 Esc、Tab、F1–F24 等系统键；Ctrl+Alt+Del 由系统安全桌面独占、普通注入伪造不了，因此不作为快捷键提供。配置保存在本机浏览器。</div><div class="dk-capture" id="deskKeyCapture" role="button" tabindex="0" aria-label="录制快捷键"><span class="kbd" id="deskKeyCaptureTxt">录制</span><span class="msg" id="deskKeyCaptureMsg">点此并按下组合键</span></div><div class="dk-kl" id="deskKeyList"></div><div class="dk-kb" id="deskKbSoft"></div><div class="ft"><span class="err" id="deskKeysErr"></span><button type="button" class="dk-btn" id="deskKeysClear">清空组合</button><button type="button" class="dk-btn" id="deskKeysAdd">添加</button><button type="button" class="dk-btn" id="deskKeysReset">恢复默认</button></div></div><div id="desk-view" data-s="idle"><div id="deskStage"><canvas id="deskCv" width="640" height="360"></canvas><canvas id="deskCurCv" width="640" height="360"></canvas></div><div id="deskKb" tabindex="0" role="application" aria-label="remote keyboard input"></div><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
+        <div id="desk-box"><div id="desk-bar"><div class="dk-grp dk-status-grp"><button type="button" class="dk-sig" id="deskSig" data-s="idle" data-state="idle" aria-haspopup="true" aria-expanded="false" aria-controls="deskInfo" title="连接状态与信号详情"><i class="dk-dot"></i><svg class="dk-sig-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13v-2.6M5.9 13V8.4M9.3 13V5.6M12.7 13V2.8"/></svg><span id="deskPillTxt">未连接</span><span class="dk-sig-sep" aria-hidden="true">·</span><span id="deskClock">00:00:00</span></button><span id="deskWho" title="远端主机"></span></div><div class="dk-grp dk-ctrls"><span class="dk-lbl">清晰度</span><select id="deskW" aria-label="清晰度" title="清晰度"><option value="0" selected>自动</option><option value="1280">流畅</option><option value="1920">高清</option><option value="2560">超清</option><option value="3840">原画</option></select><span class="dk-lbl">帧率</span><select id="deskFps" aria-label="帧率" title="帧率"><option value="0" selected>自动</option><option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="30">30</option><option value="60">60</option></select><span class="dk-stat dk-hide" id="deskStat" aria-live="off"></span></div><div class="dk-grp dk-acts"><button class="dk-btn" id="deskGo" title="刷新 / 重新连接"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>刷新</button><button class="dk-btn" id="deskShot" title="截取当前画面并保存为 PNG">截屏</button><button class="dk-btn" id="deskRec" title="录屏（H.264/H.265 零重编码导出 MP4，JPEG 模式用 WebM）">录屏</button><button class="dk-btn" id="deskUpload" title="上传文件到远端桌面（也可直接把文件拖进画面）">传文件</button><input type="file" id="deskFileIn" multiple hidden><button class="dk-btn" id="deskFull" title="全屏（顶部悬停唤出工具栏，支持拦截系统键）"><svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>全屏</button><label class="dk-sw" title="关闭后只看画面，不向对端发送鼠标键盘"><input type="checkbox" id="deskCtl" checked><span>允许操控</span></label><button type="button" class="dk-btn dk-more-btn" id="deskMore" data-open="false" aria-expanded="false" aria-controls="deskMoreRow" title="展开更多工具"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6"/></svg><span id="deskMoreTxt">更多</span></button></div><div class="dk-grp dk-more" id="deskMoreRow"><span class="dk-lbl dk-hide" id="deskDispLbl">显示器</span><select id="deskDisp" class="dk-hide" aria-label="显示器"><option value="0">显示器 1（主）</option></select><button class="dk-btn" id="deskFit" aria-pressed="false" title="切换适应窗口 / 原始大小"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 8h5"/></svg><span id="deskFitTxt">适应窗口</span></button><span class="dk-sep"></span><div class="dk-grp dk-keys" id="deskKeys" role="group" aria-label="发送快捷键"><span class="dk-lbl">快捷键</span><span id="deskKeyBtns" class="dk-keys-edit" role="group" aria-label="快捷键按钮"></span><button type="button" class="dk-btn" id="deskKeysEdit" title="编辑快捷键：增删快捷键，或点软键盘挑选按键" aria-haspopup="dialog" aria-expanded="false" aria-controls="deskKeysPanel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5l8-8 2 2-8 8H2.5z"/><path d="M10 3.5l2 2"/></svg>编辑</button></div></div><select id="deskQ" class="dk-hide" aria-label="画质"><option value="0" selected>自动</option><option value="40">低</option><option value="60">中</option><option value="80">高</option></select></div><div id="deskInfo" class="dk-pop" role="dialog" aria-label="连接状态" hidden></div><div id="deskKeysPanel" class="dk-keys-panel" role="dialog" aria-label="编辑快捷键" hidden><div class="hd"><span>编辑快捷键</span><button type="button" class="x" id="deskKeysClose" aria-label="关闭">×</button></div><div class="hint">点「录制」后按下一个组合键，或直接在下方软键盘上点按键（可连续点单键，再点「添加」）。组合键必须至少含一个修饰键（Ctrl / Alt / Shift / Win，含右侧键），单键只允许 Esc、Tab、F1–F24 等系统键；Ctrl+Alt+Del 由系统安全桌面独占、普通注入伪造不了，因此不作为快捷键提供。配置保存在本机浏览器。</div><div class="dk-capture" id="deskKeyCapture" role="button" tabindex="0" aria-label="录制快捷键"><span class="kbd" id="deskKeyCaptureTxt">录制</span><span class="msg" id="deskKeyCaptureMsg">点此并按下组合键</span></div><div class="dk-kl" id="deskKeyList"></div><div class="dk-kb" id="deskKbSoft"></div><div class="ft"><span class="err" id="deskKeysErr"></span><button type="button" class="dk-btn" id="deskKeysClear">清空组合</button><button type="button" class="dk-btn" id="deskKeysAdd">添加</button><button type="button" class="dk-btn" id="deskKeysReset">恢复默认</button></div></div><div id="desk-view" data-s="idle"><div id="deskStage"><canvas id="deskCv" width="640" height="360"></canvas><canvas id="deskCurCv" width="640" height="360"></canvas></div><div id="deskKb" tabindex="0" role="application" aria-label="remote keyboard input"></div><div class="dk-chip" id="deskHint"><span class="h-off"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2l8 6-3.5.8L7 12.5z"/></svg>点击画面开始操控</span><span class="h-on"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.5 9.5h7"/></svg>键盘已捕获</span><span class="h-ro"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/></svg>只看不控</span></div><div id="deskHud" data-s="idle" aria-live="off"><div class="hd-row"><i class="hd-dot"></i><span class="hd-mode" id="deskHudMode">—</span><span class="hd-res" id="deskHudRes">—</span></div><div class="hd-row"><span class="hd-rtt" id="deskHudRtt">—</span><span class="hd-sep">·</span><span id="deskHudFps">—</span><span class="hd-sep">·</span><span id="deskHudBit">—</span></div></div><div id="deskToast"></div><div class="dk-ov" id="deskOv"><div class="dk-ic"><svg class="ic-n" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5M8 11v3"/></svg><svg class="ic-e" viewBox="0 0 16 16"><path d="M8 1.8l6.6 11.4H1.4z"/><path d="M8 6.5v3M8 11.3v.2"/></svg><svg class="sp" viewBox="0 0 16 16"><path d="M8 1.8a6.2 6.2 0 1 1-6.2 6.2"/></svg></div><div id="deskMsg"></div><button id="deskRetry"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13 2v3h-3"/></svg>重试</button></div></div></div>
         <div id="file-box"><div id="file-hdr"><span class="path" id="fpath"></span><span class="info" id="finfo"></span><button class="sm image-tool" id="fZoomOut" title="缩小" aria-label="缩小">−</button><button class="sm image-tool" id="fZoomFit" title="适合窗口">适配</button><button class="sm image-tool" id="fZoomIn" title="放大" aria-label="放大">+</button><button class="sm image-tool" id="fDownload" title="另存为" aria-label="另存为">⇩</button><button class="sm" id="fEdit" style="display:none">编辑</button><button class="sm" id="fSave" style="display:none">保存</button><button class="sm" id="fCancel" style="display:none">取消</button></div><div id="file-content"></div><div id="file-editor"><textarea id="fEditor"></textarea></div></div>
       </div>
     </div>
@@ -2356,12 +2380,50 @@ async function probeUnixStartPath(){
   const r=await api('/api/call',{tool:'exec',args:{argv:['sh','-c',script],timeout_ms:8000}});
   if(!r.ok)return'/';const d=parseMCP(r.result);return unixStartPathFromProbe(d.stdout||'');
 }
+function formatDriveBytes(n){
+  if(typeof n!=='number'||!isFinite(n)||n<0)return '';
+  const KB=1024,MB=KB*1024,GB=MB*1024,TB=GB*1024;
+  const fmt=(v,u)=>v>=100?Math.round(v)+u:(v>=10?v.toFixed(1)+u:v.toFixed(v>=1?1:2)+u);
+  if(n>=TB)return fmt(n/TB,'TB');
+  if(n>=GB)return fmt(n/GB,'GB');
+  if(n>=MB)return fmt(n/MB,'MB');
+  if(n>=KB)return Math.round(n/KB)+'KB';
+  return Math.round(n)+'B';
+}
+function parseWinDrives(stdout){
+  const raw=String(stdout||'').trim();
+  if(!raw)return[];
+  const normLabel=s=>String(s||'').replace(/[\s\u00a0\u2000-\u200b\u3000]+/g,' ').trim();
+  const out=[],seen=new Set();
+  const pushOne=(n,l,f,t)=>{
+    const letter=String(n||'').trim().replace(/[:\\\/]+$/,'').toUpperCase();
+    if(!/^[A-Z]$/.test(letter)||seen.has(letter))return;
+    seen.add(letter);
+    const fn=Number(f),tn=Number(t);
+    out.push({letter,label:normLabel(l),free:isFinite(fn)&&fn>=0?fn:-1,total:isFinite(tn)&&tn>0?tn:-1});
+  };
+  const jIdx=raw.search(/[\[{]/);
+  if(jIdx>=0){
+    try{
+      const parsed=JSON.parse(raw.slice(jIdx));
+      const arr=Array.isArray(parsed)?parsed:[parsed];
+      for(const item of arr){if(item&&typeof item==='object')pushOne(item.n,item.l,item.f,item.t)}
+      if(out.length)return out;
+    }catch{}
+  }
+  for(const line of raw.split(/\r?\n/)){
+    const s=line.trim();
+    if(/^[A-Z]$/i.test(s))pushOne(s,'',-1,-1);
+  }
+  return out;
+}
 async function loadDrives(){
   if(!connected)return;const generation=++driveLoadGeneration,tree=$('#tree');tree.innerHTML='<div class="tloading">加载中...</div>';
-  const r=await api('/api/call',{tool:'exec',args:{argv:['powershell','-c','Get-PSDrive -PSProvider FileSystem | Select -ExpandProperty Name']}});
+  const psScript="[Console]::OutputEncoding=New-Object Text.UTF8Encoding($false);[IO.DriveInfo]::GetDrives()|%{ $n=$_.Name.TrimEnd('\\:');if($n -match '^[A-Za-z]$'){ $l='';$f=-1;$t=-1;if($_.IsReady){try{$l=$_.VolumeLabel;$f=$_.AvailableFreeSpace;$t=$_.TotalSize}catch{}} [PSCustomObject]@{n=$n;l=$l;f=$f;t=$t} } }|ConvertTo-Json -Compress";
+  const r=await api('/api/call',{tool:'exec',args:{argv:['powershell','-NoProfile','-NonInteractive','-Command',psScript]}});
   if(generation!==driveLoadGeneration)return;tree.innerHTML='';
-  if(r.ok){const d=parseMCP(r.result);const lines=(d.stdout||'').split(/\r?\n/).map(s=>s.trim()).filter(s=>s&&/^[A-Z]$/i.test(s));
-    if(lines.length>0){remoteOS='windows';for(const l of lines)addDirNode(tree,l.toUpperCase()+':\\',null,false);return}}
+  if(r.ok){const d=parseMCP(r.result);const drives=parseWinDrives(d.stdout||'');
+    if(drives.length>0){remoteOS='windows';for(const drv of drives)addDirNode(tree,drv.letter+':\\',true,false,drv);return}}
   remoteOS='unix';
   const preferred=await probeUnixStartPath(),candidates=[preferred,'/','.'].filter((p,i,a)=>p&&a.indexOf(p)===i);
   let startPath='',lastError='';
@@ -2370,11 +2432,34 @@ async function loadDrives(){
   if(!startPath){tree.innerHTML='<div class="tloading">默认目录不可访问'+(lastError?'：'+esc(dropFromErr(lastError)||lastError):'')+'</div>';return}
   $('#treePath').value=startPath;addDirNode(tree,startPath,true,true);
 }
-function addDirNode(parent,path,isRoot,isExpanded){
+function addDirNode(parent,path,isRoot,isExpanded,driveInfo){
   const name=path.replace(/[\\\/]$/,'');
-  const nd=document.createElement('div');nd.className='tdir';nd.dataset.path=path;nd.dataset.kind='dir';
-  const arrow=document.createElement('span');arrow.className='arr closed';nd.appendChild(arrow);
-  const label=name.split(/[\\/]/).pop()||path;nd.appendChild(mkIco(isRoot?'drv':'dir'));nd.appendChild(document.createTextNode(label));
+  const nd=document.createElement('div');nd.className=driveInfo?'tdir tdrv':'tdir';nd.dataset.path=path;nd.dataset.kind='dir';
+  const arrow=document.createElement('span');arrow.className='arr closed';
+  if(driveInfo){
+    const top=document.createElement('div');top.className='drv-top';
+    top.appendChild(arrow);top.appendChild(mkIco('drv'));
+    const title=(driveInfo.label||'本地磁盘')+' ('+driveInfo.letter+':)';
+    const nm=document.createElement('span');nm.className='drv-name';nm.textContent=title;top.appendChild(nm);
+    nd.appendChild(top);
+    if(driveInfo.total>0&&driveInfo.free>=0){
+      const freeT=formatDriveBytes(driveInfo.free),totT=formatDriveBytes(driveInfo.total);
+      const usedPct=Math.max(0,Math.min(100,Math.round(((driveInfo.total-driveInfo.free)/driveInfo.total)*100)));
+      const meta=document.createElement('div');meta.className='drv-meta';
+      const bar=document.createElement('span');bar.className='drv-bar';
+      const fill=document.createElement('span');fill.className='drv-fill'+(usedPct>=90?' full':'');fill.style.width=usedPct+'%';
+      bar.appendChild(fill);
+      const sp=document.createElement('span');sp.className='drv-sp';sp.textContent=freeT+'/'+totT;
+      meta.appendChild(bar);meta.appendChild(sp);
+      nd.appendChild(meta);
+      nd.title=title+' — 可用 '+freeT+' / 共 '+totT+'（已用 '+usedPct+'%）';
+    }else{
+      nd.title=title;
+    }
+  }else{
+    nd.appendChild(arrow);
+    const label=name.split(/[\\/]/).pop()||path;nd.appendChild(mkIco(isRoot?'drv':'dir'));nd.appendChild(document.createTextNode(label));
+  }
   parent.appendChild(nd);
   const ch=document.createElement('div');ch.className='tchildren';ch.style.display='none';parent.appendChild(ch);
   let loaded=false;
@@ -2634,6 +2719,7 @@ const DESK_WAIT_MS=800;
 const DESK_DBG=/[?&]dbg=1(&|$)/.test(location.search);
 // 二进制推流帧解析（36 字节固定大端帧头 + 裸编码 payload），所有尺寸/像素均做有界校验。
 const DESK_BIN_HDR=36,DESK_CODEC_JPEG=1,DESK_CODEC_H264=2,DESK_CODEC_H265=3,DESK_FLAG_DELTA=1,DESK_FLAG_KEY=2,DESK_FLAG_UNCHANGED=4;
+let deskRenderHud=null;
 function deskParseBinaryFrame(u8){
   if(!u8||u8.byteLength<DESK_BIN_HDR)return{bad:'二进制帧头不完整'};
   if(u8[0]!==82||u8[1]!==65||u8[2]!==84||u8[3]!==70)return{bad:'二进制帧魔数无效'};
@@ -3041,7 +3127,9 @@ function deskCreateByteBuf(){
     }
   };
 }
-const DESK_DEC_MAX_QUEUE=12;
+// WebCodecs 解码队列上限：压到 5 帧以内，避免拖动窗口/高动态画面时在浏览器解码队列里
+// 积压数百毫秒延迟；队列超限时跳过 delta 并等下一个关键帧立刻恢复。
+const DESK_DEC_MAX_QUEUE=5;
 async function deskDetectVideoCodecs(badSet,width,fps){
   const list=[];
   desk.h265Codec='';desk.h264Codec='';
@@ -3123,8 +3211,10 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
     const dpr=Math.max(1,window.devicePixelRatio||1);
     const view=$('#desk-view');
     const cssW=document.fullscreenElement?(window.screen&&window.screen.width||window.innerWidth||1920):Math.max(view&&view.clientWidth||0,1280);
-    const phys=Math.round(cssW*dpr);
-    let w=Math.min(3840,Math.max(1280,Math.ceil(phys/16)*16));
+    // 自动档默认至少按 1920px 起步（避免非全屏侧边栏缩窄视口导致 1080p 桌面被二次缩小发糊），
+    // 高 DPI / 2K / 4K 屏按实际物理像素最高取到 3840px。
+    const phys=Math.max(1920,Math.round(cssW*dpr));
+    let w=Math.min(3840,Math.ceil(phys/16)*16);
     let q=[85,55,35][lv];
     if(lv>=1)w=Math.min(w,1920);
     if(lv>=2)w=Math.min(w,1280);
@@ -3332,7 +3422,8 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                     }
                   }
                   if(!skipDecode){
-                    tsUs+=33333;
+                    const nowUs=Math.round(performance.now()*1000);
+                    tsUs=nowUs>tsUs?nowUs:(tsUs+1);
                     try{vdec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:tsUs,data:f.payload}))}
                     catch{desDecFail(cName);break}
                     // 退避后的重建：关键帧已喂进去，正常必出一帧 output；到时没出画才算没恢复。
@@ -3372,21 +3463,20 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
               const fpsT=(desk.drawn/sec).toFixed(1),bps=desk.bytes/sec;
               const sw=desk.sw||0,sh=desk.sh||0,cw=cv.width||0,ch=cv.height||0;
               const resT=(cw&&ch&&(cw!==sw||ch!==sh))?(cw+'x'+ch+'（源 '+sw+'x'+sh+'）'):(sw&&sh?(sw+'x'+sh):'');
-              desk.bps=bps;desk.fps=fpsT;desk.res=resT;
+              desk.bps=bps;desk.fps=fpsT;desk.res=resT;desk.cw=cw||sw;desk.ch=ch||sh;desk.mode=curMode;
+              if(typeof deskRenderHud==='function')deskRenderHud();
               const spT=bps>=1048576?(bps/1048576).toFixed(1):(bps/1024).toFixed(0),spU=bps>=1048576?'MB/s':'KB/s';
               $('#deskStat').textContent=fpsT+' fps · '+spT+' '+spU+' · '+resT+' · '+curMode;
-              // 按实测帧率决定档位：推流跑不满设定帧率，说明上行吃紧或远端来不及编码。
-              // 只在「自动」时调档；服务端画质在开流时固定，所以调档要重开流——用独立的时间窗
-              // （statT0）算帧率，不依赖主统计窗口，并且做了滞回，避免阈值附近反复重连。
-              // 画面静止（或推流断了）时帧率本来就低，那不是链路慢，不能据此降档。
-              // 静止期间窗口原地挂起（重置起点但不计数），等到重新出画面才起算，
-              // 避免恢复后拿一个只有几百毫秒的窗口算出虚高帧率。
+              // 自动档分辨率调控仅适用于 JPEG 推流：
+              // H.264/H.265 已有服务端 ABR（真实发送背压 + 数据报坏帧率反馈）平滑控码率，
+              // 且桌面流是变化驱动（静止/轻办公时真实帧率本就远低于 60fps），前端按低 FPS 降档
+              // 会把正常办公画面一脚踢到 1280px 模糊档并几乎无法回升（需连续 6 秒 51fps 才能升）。
               const qAuto=!+$('#deskQ').value;
-              // 只有分辨率与画质都是「自动」时才按帧率自动降/升档；用户手动选了分辨率或
-              // 画质后不再自动改档重开流（否则选原画 60fps 会因 30fps 上限被误判慢而一路
-              // 降到 1280x720，还会周期性重连黑屏闪烁）。
-              const autoLevel=qAuto&&!+$('#deskW').value;
-              if(!autoLevel){upStreak=0;downStreak=0;statT0=now;desk.drawnWin=0;lastFrameAt=now}
+              const autoLevel=qAuto&&!+$('#deskW').value&&curMode==='JPEG';
+              if(curMode!=='JPEG'&&level>0){
+                level=0;upStreak=0;downStreak=0;statT0=now;desk.drawnWin=0;
+                if(qAuto&&!+$('#deskW').value)onChange();
+              }else if(!autoLevel){upStreak=0;downStreak=0;statT0=now;desk.drawnWin=0;lastFrameAt=now}
               else{
                 // 文件上传期间带宽被临时占用，暂停自动降档窗口，避免反复中止重开桌面流导致卡顿。
                 const active=now-lastFrameAt<1500&&!(desk.uploading>0);
@@ -3557,7 +3647,8 @@ async function deskStart(){
       const sw=deskInt(d.screen_width||desk.sw,0,DESK_MAX_DIM,0),sh=deskInt(d.screen_height||desk.sh,0,DESK_MAX_DIM,0);
       const cw=cv.width||0,ch=cv.height||0;
       const resT=(cw&&ch&&(cw!==sw||ch!==sh))?(cw+'x'+ch+'（源 '+sw+'x'+sh+'）'):(sw&&sh?(sw+'x'+sh):'');
-      desk.bps=bps;desk.fps=fpsT;desk.res=resT;desk.mode='JPEG(轮询)';
+      desk.bps=bps;desk.fps=fpsT;desk.res=resT;desk.cw=cw||sw;desk.ch=ch||sh;desk.mode='JPEG(轮询)';
+      if(typeof deskRenderHud==='function')deskRenderHud();
       const spT=bps>=1048576?(bps/1048576).toFixed(1):(bps/1024).toFixed(0),spU=bps>=1048576?'MB/s':'KB/s';
       const lowT=anyAuto&&level?' · 已降质':'',stillT=still>=5?' · 静止':'';
       const st=fpsT+' fps · '+spT+' '+spU+' · '+sw+'x'+sh+stillT+lowT;
@@ -3616,9 +3707,10 @@ function deskPush(ev,force){
   desk.lastInput=performance.now(); // 有操作：帧循环退出“静止降频”
   const q=desk.queue;
   if(ev.type==='move'&&q.length&&q[q.length-1].type==='move')q[q.length-1]=ev;else q.push(ev);
-  // 纯鼠标移动做 16ms 合并节流（与 60Hz 对齐，减少多余包）；点击/按键 0ms 立刻刷出
+  // 普通鼠标移动做 16ms 合并节流；按住按键拖拽窗口时缩至 8ms（120Hz）以降低拖拽跟手延迟。
   if(ev.type==='move'&&q.length===1){
-    if(!deskMoveTimer)deskMoveTimer=setTimeout(()=>{deskMoveTimer=0;deskFlush()},16);
+    const gap=(desk.downBtns&&desk.downBtns.size)?8:16;
+    if(!deskMoveTimer)deskMoveTimer=setTimeout(()=>{deskMoveTimer=0;deskFlush()},gap);
     return;
   }
   if(deskMoveTimer){clearTimeout(deskMoveTimer);deskMoveTimer=0}
@@ -4057,10 +4149,14 @@ async function deskFlush(){
   view.addEventListener('dragleave',e=>{if(e.target===view)view.classList.remove('dragover')});
   view.addEventListener('drop',e=>{e.preventDefault();view.classList.remove('dragover');if(connected&&e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length)deskUploadFiles(Array.from(e.dataTransfer.files))});
   let fsHideTimer=null,fsHoverBar=false;
+  const fsSelectFocused=()=>{const ae=document.activeElement;return !!(ae&&bar.contains(ae)&&ae.tagName==='SELECT')};
   const fsShowBar=()=>{if(document.fullscreenElement!==box)return;bar.classList.remove('fs-hide');if(fsHideTimer){clearTimeout(fsHideTimer);fsHideTimer=null}};
-  const fsArmHide=()=>{const inf=$('#deskInfo');if(document.fullscreenElement!==box||fsHoverBar||(inf&&!inf.hidden))return;if(fsHideTimer)clearTimeout(fsHideTimer);fsHideTimer=setTimeout(()=>{const inf2=$('#deskInfo');if(document.fullscreenElement===box&&!fsHoverBar&&(!inf2||inf2.hidden))bar.classList.add('fs-hide')},1500)};
+  const fsArmHide=()=>{const inf=$('#deskInfo');if(document.fullscreenElement!==box||fsHoverBar||fsSelectFocused()||(inf&&!inf.hidden))return;if(fsHideTimer)clearTimeout(fsHideTimer);fsHideTimer=setTimeout(()=>{const inf2=$('#deskInfo');if(document.fullscreenElement===box&&!fsHoverBar&&!fsSelectFocused()&&(!inf2||inf2.hidden))bar.classList.add('fs-hide')},1500)};
   bar.addEventListener('mouseenter',()=>{fsHoverBar=true;fsShowBar()});
   bar.addEventListener('mouseleave',()=>{fsHoverBar=false;fsArmHide()});
+  bar.addEventListener('focusin',()=>{if(fsSelectFocused())fsShowBar()});
+  bar.addEventListener('focusout',()=>{setTimeout(fsArmHide,0)});
+  ['#deskW','#deskFps'].forEach(sel=>{const el=$(sel);if(el)el.addEventListener('change',()=>{if(document.fullscreenElement===box){try{el.blur()}catch{}const k=$('#deskKb');if(k&&k.focus)k.focus();fsArmHide()}})});
   box.addEventListener('mousemove',e=>{if(document.fullscreenElement!==box)return;if(e.clientY<=10){fsShowBar()}else if(!fsHoverBar&&!bar.classList.contains('fs-hide')&&!fsHideTimer){fsArmHide()}});
   document.addEventListener('fullscreenchange',()=>{
     const inFs=document.fullscreenElement===box;
@@ -4263,11 +4359,39 @@ async function deskFlush(){
     info.style.left=Math.max(8,Math.min(window.innerWidth-366,r.left-8))+'px';
     info.style.top=Math.min(Math.max(8,window.innerHeight-300),r.bottom+8)+'px';
   }
-  function render(){if(info.hidden)return;info.innerHTML=rows();const x=$('#deskInfoX');if(x)x.onclick=()=>hide()}
-  let netTimer=0;
+  function fmtBitrate(bps){
+    if(!bps)return '—';
+    const mbps=bps*8/1e6;
+    if(mbps>=1)return mbps.toFixed(1)+' Mbps';
+    return Math.round(bps*8/1000)+' Kbps';
+  }
+  function renderHud(){
+    const hud=$('#deskHud');if(!hud)return;
+    const lv=signalLevel();
+    hud.dataset.s=lv;
+    const mEl=$('#deskHudMode'),rEl=$('#deskHudRes'),rttEl=$('#deskHudRtt'),fpsEl=$('#deskHudFps'),bitEl=$('#deskHudBit');
+    if(mEl)mEl.textContent=desk.mode||'—';
+    const rw=desk.cw||desk.sw||0,rh=desk.ch||desk.sh||0;
+    if(rEl)rEl.textContent=(rw&&rh)?(rw+'×'+rh):(desk.res||'—');
+    if(rttEl){
+      const rtt=desk.rtt;
+      const hasRtt=typeof rtt==='number'&&isFinite(rtt)&&(rtt>0||(rtt===0&&desk.rttKnown));
+      rttEl.textContent=hasRtt?(rtt+' ms'):'— ms';
+      rttEl.className='hd-rtt'+(!hasRtt?'':(rtt>=200?' bad':(rtt>=80?' warn':' good')));
+    }
+    if(fpsEl)fpsEl.textContent=desk.fps?(desk.fps+' fps'):'— fps';
+    if(bitEl)bitEl.textContent=fmtBitrate(desk.bps);
+  }
+  deskRenderHud=renderHud;
+  function render(){renderHud();if(info.hidden)return;info.innerHTML=rows();const x=$('#deskInfoX');if(x)x.onclick=()=>hide()}
+  let netTimer=0,netBusy=false;
   async function refreshNet(){
-    const r=await api('/api/status',{});
-    if(r&&typeof r.latency_ms==='number'){desk.rtt=r.latency_ms;if(!info.hidden)render()}
+    if(netBusy)return;
+    netBusy=true;
+    try{
+      const r=await api('/api/status',{});
+      if(r&&typeof r.latency_ms==='number'){desk.rtt=r.latency_ms;desk.rttKnown=true;renderHud();if(!info.hidden)render()}
+    }finally{netBusy=false}
   }
   function show(){if(!connected){deskToast('尚未连接对端');return}info.hidden=false;sig.setAttribute('aria-expanded','true');place();render();refreshNet();if(!netTimer)netTimer=setInterval(refreshNet,3000)}
   function hide(){info.hidden=true;sig.setAttribute('aria-expanded','false');if(netTimer){clearInterval(netTimer);netTimer=0}}
@@ -4280,10 +4404,11 @@ async function deskFlush(){
   let tick=0;
   setInterval(()=>{
     tick++;
-    // 面板关闭时也每 10 秒采一次 RTT，保证 📶 颜色能跟随链路变化（探针是一次 stat 往返）
-    if(tick%10===0&&!netTimer&&connected&&activeTab==='desk')refreshNet();
+    // 桌面页活跃且在前台时每 3 秒静默采一次 RTT（防重入），让右上角 HUD 与信号胶囊延迟保持最新
+    if(tick%3===0&&!netTimer&&connected&&activeTab==='desk'&&document.hidden!==true)refreshNet();
     if(clock)clock.textContent=clockText();
     if(sig)sig.dataset.s=signalLevel();
+    renderHud();
     if(!info.hidden)render();
   },1000);
   setOpen(false);

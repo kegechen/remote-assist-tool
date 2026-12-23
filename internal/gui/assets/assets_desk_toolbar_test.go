@@ -37,6 +37,13 @@ func TestWebAssetsDeskToolbar(t *testing.T) {
 	if opens != closes {
 		t.Fatalf("#desk-bar 到 #desk-view 之间的 div 标签未闭合: open=%d close=%d（会导致画面和工具栏排在同一行）", opens, closes)
 	}
+	// 全屏工具栏必须保留画质/帧率入口（不再隐藏 .dk-ctrls），且右上角提供穿透鼠标的毛玻璃 HUD。
+	if strings.Contains(html, "#desk-box:fullscreen #desk-bar .dk-ctrls,") {
+		t.Fatal("全屏模式下不应隐藏 .dk-ctrls（清晰度与帧率选择入口）")
+	}
+	if !strings.Contains(html, `id="deskHud"`) || !strings.Contains(html, "#deskHud{") || !strings.Contains(html, "pointer-events:none") {
+		t.Fatal("缺少右上角实时毛玻璃 HUD（#deskHud）或未设置 pointer-events:none")
+	}
 	var src strings.Builder
 	for _, b := range blocks {
 		src.WriteString(b)
@@ -47,6 +54,9 @@ globalThis.__desk = typeof desk !== 'undefined' ? desk : null;
 globalThis.__deskState = typeof deskState !== 'undefined' ? deskState : null;
 globalThis.__deskHEVC = typeof deskHEVCCodecStrings !== 'undefined' ? deskHEVCCodecStrings : null;
 globalThis.__deskH264 = typeof deskH264CodecStrings !== 'undefined' ? deskH264CodecStrings : null;
+globalThis.__deskRenderHud = typeof deskRenderHud === 'function' ? deskRenderHud : null;
+globalThis.__parseWinDrives = typeof parseWinDrives === 'function' ? parseWinDrives : null;
+globalThis.__formatDriveBytes = typeof formatDriveBytes === 'function' ? formatDriveBytes : null;
 globalThis.__setPeer = function (h) { peerHost = h; connected = true; };
 `)
 
@@ -140,6 +150,31 @@ for (const kw of ['远端系统', 'alice@workstation', '网络延时', '帧延�
 }
 need(/0\.[0-9]%/.test(html), '丢包率未显示百分比');
 need(/3\.0 MB\/s/.test(html), '带宽未换算为 MB/s');
+
+// 6) 右上角实时 HUD：自动同步模式、延迟、帧率、码率、分辨率与信号等级
+globalThis.__desk.cw = 1920; globalThis.__desk.ch = 1080;
+if (typeof globalThis.__deskRenderHud === 'function') globalThis.__deskRenderHud();
+need(q('#deskHud').dataset.s === 'ok', 'HUD 信号等级应为 ok，实际 ' + q('#deskHud').dataset.s);
+need(q('#deskHudMode').textContent === 'H.265', 'HUD 模式应为 H.265，实际 ' + q('#deskHudMode').textContent);
+need(q('#deskHudRtt').textContent === '20 ms', 'HUD 延迟应为 20 ms，实际 ' + q('#deskHudRtt').textContent);
+need(q('#deskHudFps').textContent === '24.5 fps', 'HUD 帧率应为 24.5 fps，实际 ' + q('#deskHudFps').textContent);
+need(/Mbps/.test(q('#deskHudBit').textContent), 'HUD 码率应换算为 Mbps，实际 ' + q('#deskHudBit').textContent);
+need(q('#deskHudRes').textContent === '1920×1080', 'HUD 分辨率应为 1920×1080，实际 ' + q('#deskHudRes').textContent);
+
+// 7) Windows 磁盘卷标与容量解析/格式化（单对象、数组、Unicode 空白清洗与旧文本回退）
+{
+  const P = globalThis.__parseWinDrives, F = globalThis.__formatDriveBytes;
+  need(typeof P === 'function' && typeof F === 'function', '应导出 parseWinDrives 与 formatDriveBytes');
+  const arr = P('[{"n":"c","l":"Windows","f":23730000000,"t":187904819200},{"n":"E","l":"CN\\u2000\\u2000","f":0,"t":4069376}]');
+  need(arr.length === 2 && arr[0].letter === 'C' && arr[0].label === 'Windows', 'JSON 数组磁盘解析异常: ' + JSON.stringify(arr));
+  need(arr[1].letter === 'E' && arr[1].label === 'CN', '卷标 Unicode 空白应清洗: ' + JSON.stringify(arr[1]));
+  const single = P('{"n":"C","l":"","f":1073741824,"t":10737418240}');
+  need(single.length === 1 && single[0].letter === 'C' && single[0].label === '', '单盘 JSON 对象解析异常: ' + JSON.stringify(single));
+  const legacy = P('C\nD\n');
+  need(legacy.length === 2 && legacy[0].letter === 'C' && legacy[1].free === -1, '纯字母行回退解析异常: ' + JSON.stringify(legacy));
+  need(F(23730000000) === '22.1GB' && F(187904819200) === '175GB', 'GB 格式化不符预期: ' + F(23730000000) + '/' + F(187904819200));
+  need(F(1099511627776 * 2) === '2.0TB', 'TB 格式化不符预期: ' + F(1099511627776 * 2));
+}
 
 if (fail) process.exit(1);
 say('DESK TOOLBAR OK');
