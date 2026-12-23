@@ -1179,3 +1179,58 @@ func TestRunnerAbandonsChecksumMismatchImmediately(t *testing.T) {
 		}
 	}
 }
+
+// TestInstallSwappingLeavesNoLockFileBesideTarget 验证替换完成后可执行文件同目录
+// 不再残留 .selfupdate.lock 垃圾文件，且 CleanupOldBackups：
+//   - 清理历史遗留的 .selfupdate.lock、.selfupdate-old-* 与超过 backupStale 的 .old-*；
+//   - 绝不抢删新鲜的 .old-*（可能是进行中 WebUI 服务升级的回滚救命备份）；
+//   - 支持含 `[` / `]` glob 元字符的安装路径。
+func TestInstallSwappingLeavesNoLockFileBesideTarget(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "app[1]")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "remote.exe")
+	cand := filepath.Join(t.TempDir(), "cand.exe")
+	if err := os.WriteFile(target, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cand, []byte("v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := InstallSwappingWithBackup(cand, target)
+	if err != nil {
+		t.Fatalf("InstallSwappingWithBackup: %v", err)
+	}
+	if backup != "" {
+		t.Fatalf("未运行目标替换后应已当场删除备份，实际返回 %q", backup)
+	}
+	if _, err := os.Stat(target + ".selfupdate.lock"); !os.IsNotExist(err) {
+		t.Fatalf("目标目录不应再生成 .selfupdate.lock 文件")
+	}
+
+	legacyLock := target + ".selfupdate.lock"
+	selfOld := target + ".selfupdate-old-99999-1"
+	freshWebOld := target + ".old-fresh123"
+	staleWebOld := target + ".old-stale456"
+	for _, p := range []string{legacyLock, selfOld, freshWebOld, staleWebOld} {
+		if err := os.WriteFile(p, []byte("legacy"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-2 * backupStale)
+	if err := os.Chtimes(staleWebOld, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if rem := CleanupOldBackups(target); rem != 0 {
+		t.Fatalf("CleanupOldBackups remaining=%d, want 0", rem)
+	}
+	for _, p := range []string{legacyLock, selfOld, staleWebOld} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("历史残留 %s 应被清理", p)
+		}
+	}
+	if _, err := os.Stat(freshWebOld); err != nil {
+		t.Fatalf("新鲜 WebUI 升级回滚备份 %s 绝不能被启动清理抢删: %v", freshWebOld, err)
+	}
+}

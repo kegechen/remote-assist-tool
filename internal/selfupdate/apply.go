@@ -76,9 +76,18 @@ func Installer(candidate, target string) error {
 const backupStale = time.Hour
 
 func InstallSwapping(candidate, target string) error {
+	_, err := InstallSwappingWithBackup(candidate, target)
+	return err
+}
+
+// InstallSwappingWithBackup 同 InstallSwapping，但返回尚未删除的旧版本备份路径：
+// 若旧文件已当场删除（如 Unix 或未被运行中进程占用），backupPath 为空串；
+// 若 Windows 上因当前进程自身映射而暂无法删除，则把 backupPath 交回调用方，
+// 供继任进程在旧进程退出后立即秒删，避免残留在程序目录中。
+func InstallSwappingWithBackup(candidate, target string) (string, error) {
 	lock, err := lockTarget(target)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer lock.Close()
 
@@ -87,39 +96,127 @@ func InstallSwapping(candidate, target string) error {
 	renamedOld := false
 	if _, err := os.Stat(target); err == nil {
 		if err := os.Rename(target, backup); err != nil {
-			return fmt.Errorf("备份旧版本失败: %w", err)
+			return "", fmt.Errorf("备份旧版本失败: %w", err)
 		}
 		renamedOld = true
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("检查旧版本失败: %w", err)
+		return "", fmt.Errorf("检查旧版本失败: %w", err)
 	}
 	if err := Installer(candidate, target); err != nil {
 		if renamedOld {
 			_ = os.Remove(target)
 			_ = os.Rename(backup, target)
 		}
-		return err
+		return "", err
 	}
-	// 旧文件可能仍被运行中的进程映射（Windows），删不掉属正常，留着下次清理。
-	_ = os.Remove(backup)
-	return nil
+	if !renamedOld {
+		return "", nil
+	}
+	// 旧文件可能仍被运行中的进程映射（Windows），删不掉时返回路径交给继任者秒删。
+	if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return backup, nil
+	}
+	return "", nil
+}
+
+// CleanupOldBackups 在持跨进程替换锁的前提下清理 target 同目录中已无进程占用的旧备份与历史
+// 残留锁文件，返回未能删除的旧备份数量。
+//
+// 安全边界：
+//   - 对 `*.selfupdate-old-*`（受 targetLock 保护）：持锁期间没有任何并发 selfupdate 处于回滚
+//     临界区，且 Windows 活进程映射的文件会被 OS 拒绝删除，可直接尝试清理。
+//   - 对 WebUI 升级事务生成的 `*.old-*` / `*.failed-*`（WebUI 事务跨重启、不持有 targetLock）：
+//     仅清理修改时间已超过 backupStale（1 小时）的历史遗留，绝不抢删进行中 WebUI 升级用于回滚
+//     的救命备份。
+//   - 使用 os.ReadDir + 精确前缀匹配（不用 filepath.Glob），免疫路径含 `[` / `]` 等元字符。
+func CleanupOldBackups(target string) int {
+	if target == "" {
+		return 0
+	}
+	dir := filepath.Dir(target)
+	base := filepath.Base(target)
+	selfOldPrefix := base + ".selfupdate-old-"
+	webOldPrefix := base + ".old-"
+	webFailedPrefix := base + ".failed-"
+	legacyLockName := base + ".selfupdate.lock"
+
+	// 快速无锁预检：若目录里根本没有任何待清理文件，直接返回，避免无谓创建/获取跨进程锁。
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	hasCandidate := false
+	for _, e := range entries {
+		name := e.Name()
+		if name == legacyLockName ||
+			strings.HasPrefix(name, selfOldPrefix) ||
+			strings.HasPrefix(name, webOldPrefix) ||
+			strings.HasPrefix(name, webFailedPrefix) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return 0
+	}
+
+	lock, err := lockTarget(target)
+	if err != nil {
+		return 0
+	}
+	defer lock.Close()
+
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	remaining := 0
+	for _, e := range entries {
+		name := e.Name()
+		full := filepath.Join(dir, name)
+		switch {
+		case name == legacyLockName:
+			_ = os.Remove(full)
+		case strings.HasPrefix(name, selfOldPrefix):
+			if rerr := os.Remove(full); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				remaining++
+			}
+		case strings.HasPrefix(name, webOldPrefix), strings.HasPrefix(name, webFailedPrefix):
+			fi, serr := os.Stat(full)
+			if serr != nil || time.Since(fi.ModTime()) < backupStale {
+				continue
+			}
+			if rerr := os.Remove(full); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				remaining++
+			}
+		}
+	}
+	return remaining
 }
 
 // removeStaleBackups 清理同目录下早前升级留下的备份文件。只删两种：本进程自己留下的，
 // 以及修改时间超过 backupStale 的（进程早已退出的残留）。别的进程刚建的备份不动。
 func removeStaleBackups(target string) {
-	matches, err := filepath.Glob(target + ".selfupdate-old-*")
+	dir := filepath.Dir(target)
+	base := filepath.Base(target)
+	prefix := base + ".selfupdate-old-"
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	mine := fmt.Sprintf(".selfupdate-old-%d-", os.Getpid())
-	for _, m := range matches {
-		if !strings.Contains(m, mine) {
-			if fi, err := os.Stat(m); err != nil || time.Since(fi.ModTime()) < backupStale {
+	mine := fmt.Sprintf("%s%d-", prefix, os.Getpid())
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if !strings.HasPrefix(name, mine) {
+			if fi, serr := os.Stat(full); serr != nil || time.Since(fi.ModTime()) < backupStale {
 				continue
 			}
 		}
-		_ = os.Remove(m)
+		_ = os.Remove(full)
 	}
 }
 
