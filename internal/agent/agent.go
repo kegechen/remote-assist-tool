@@ -629,16 +629,21 @@ type chunkSink struct {
 	dgramErr       atomic.Bool
 	dgramWasActive atomic.Bool  // 至少成功发出过一帧数据报（用于“数据报通道启用”只记一次日志）
 	dgramParity    atomic.Int32 // 期望校验比例：每 32 数据片的校验片数（0 = DefaultParityShards），按帧大小等比缩放
+	dgramMinParity atomic.Int32 // 突发丢包最低校验片数保底（由 MaxRunLost 驱动，上限 dgramMaxBurstMinParity）
+	dgramNeedKey   atomic.Bool  // 对端 PLI 或切换数据报路径后请求立刻出关键帧
 
 	// 数据报反馈统计（applyDeskReport / DatagramStats 跨 goroutine 访问）。
-	reportMu    sync.Mutex
-	repLastOK   uint32
-	repLastBad  uint32
-	repSeen     bool
-	repSeq      uint64  // 每次采纳有效反馈递增，供 ABR 避免重复消费同一份 500ms 报告
-	repLoss     float64 // 近期坏帧率 EWMA（%）
-	repClean    int     // 连续干净窗口数（用于回落 FEC）
-	repHighLoss int     // 连续坏帧率 ≥50% 的窗口数（持续不降即回退可靠流）
+	reportMu          sync.Mutex
+	repLastOK         uint32
+	repLastBad        uint32
+	repSeen           bool
+	repSeq            uint64    // 每次采纳有效反馈递增，供 ABR 避免重复消费同一份 500ms 报告
+	repLoss           float64   // 近期坏帧率 EWMA（%）
+	repClean          int       // 连续干净窗口数（用于回落 FEC）
+	repHighLoss       int       // 连续坏帧率 ≥50% 的窗口数（持续不降即回退可靠流）
+	repBurstOnly      bool      // 本窗口为非拥塞无线突发丢包（低排队延迟+中等丢包）：优先加 FEC，抑制 ABR 降清晰度
+	repWinMaxRun      uint16    // 本 500ms 周期窗内经 PLIOnly 提前上报的最大连续缺片数，并入下一周期窗判定
+	pathSwitchedUntil time.Time // P2P 切回 relay QUIC 后的恢复宽限期，期间忽略滞后的 Stalled/高丢包报告
 }
 
 // DatagramStats 是数据报通道的当前反馈快照（desktop_stream 的 ABR 据此降档）。
@@ -649,6 +654,9 @@ type DatagramStats struct {
 	ReportSeq uint64  // 单调递增报告序号（仅当有新报告时变化）
 	// Fallback 数据报曾启用过、现已回退到可靠流（发送失败 / 停摆 / 持续高丢帧）。
 	Fallback bool
+	// BurstOnly 本窗口判定为非拥塞无线突发丢包（存在连续缺片但排队延迟低、坏帧率 <25%）：
+	// 发送端已通过提升最小 FEC 校验片数对症防护，ABR 应抑制降档以保住清晰度。
+	BurstOnly bool
 }
 
 // DatagramFeedback 可选接口：流 sink 支持数据报反馈时由工具读取（desktop_stream）。
@@ -662,8 +670,46 @@ type DatagramDropFeedback interface {
 	TakeDatagramDrop() bool
 }
 
+// DatagramKeyframeFeedback 可选接口：接收端经 PLI（NeedKeyframe）或路径切换请求立即出关键帧。
+type DatagramKeyframeFeedback interface {
+	TakeDatagramKeyframeRequest() bool
+}
+
+// DatagramPathFallback 可选接口：当数据报发送器同时维护 P2P 与 relay QUIC 两条路径时，
+// 在 P2P 异常停摆或持续高丢包时优先把 P2P 置入冷却并切回健康的 relay QUIC，保住 60fps。
+type DatagramPathFallback interface {
+	FallbackFromP2P() bool
+}
+
+const (
+	// dgramMaxBurstMinParity 无线突发丢包保底最小校验片数上限（覆盖常见 4~8 包 Wi-Fi 突发）。
+	dgramMaxBurstMinParity = 8
+	// dgramBurstQueueCeilingMs 区分无线突发丢包与真拥塞排队的队列延迟上限（ms）。
+	dgramBurstQueueCeilingMs = 40
+	// dgramPathSwitchGrace P2P 切回 relay QUIC 后的恢复宽限期，避免旧路径的滞后 Stalled 立刻关停数据报。
+	dgramPathSwitchGrace = 3 * time.Second
+)
+
+// tryFallbackFromP2PLocked 尝试将 P2P 数据报平滑切回健康的 relay QUIC（调用方须持 s.reportMu）。
+func (s *chunkSink) tryFallbackFromP2PLocked(reason string) bool {
+	if s.dgramOff.Load() {
+		return false
+	}
+	sender := s.daemon.datagramSender()
+	fb, ok := sender.(DatagramPathFallback)
+	if !ok || !fb.FallbackFromP2P() {
+		return false
+	}
+	s.repHighLoss = 0
+	s.pathSwitchedUntil = time.Now().Add(dgramPathSwitchGrace)
+	s.dgramNeedKey.Store(true)
+	log.Printf("tool | desktop_stream | P2P 数据报%s，已切回 relay QUIC 并请求关键帧 (call=%d)", reason, s.id)
+	return true
+}
+
 // applyDeskReport 吸收 help 的数据报反馈（累计计数，取差值）：坏帧率上升调高 FEC 校验片
-// 数，连续干净窗口回落；报告 Stalled 则立即把本次调用余下帧切回可靠流（单向回退）。
+// 数，连续干净窗口回落；支持 PLI 立即请求关键帧、无线突发丢包保底 FEC，以及优先把异常
+// P2P 路径降级回健康 relay QUIC 后再考虑回退可靠流。
 func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 	// 显式 datagram:false 的调用根本没有数据报通路：旧版 help 仍可能按周期回报
 	// 「数据报停摆」，绝不能因此把本调用标成回退可靠流（也不影响任何状态）。
@@ -677,13 +723,47 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 	if body.FramesOK < s.repLastOK || body.FramesBad < s.repLastBad {
 		return
 	}
-	if body.Stalled {
-		s.dgramOff.Store(true)
+	if body.NeedKeyframe && !s.dgramOff.Load() {
+		s.dgramNeedKey.Store(true)
+	}
+	// 无线突发丢包特征：单块连续缺片 ≥2 时抬高小帧最低校验片数（保底至 MaxRunLost，上限 8），
+	// 防止小 P 帧只有 1 片校验被 2~8 连包突发击穿引发冻结/马赛克。
+	if body.MaxRunLost >= 2 {
+		wantMin := int(body.MaxRunLost)
+		if wantMin > dgramMaxBurstMinParity {
+			wantMin = dgramMaxBurstMinParity
+		}
+		if curMin := int(s.dgramMinParity.Load()); wantMin > curMin {
+			s.dgramMinParity.Store(int32(wantMin))
+		}
+	}
+	// PLIOnly 是缺帧瞬间立即发出的快捷通知，不代表完整 500ms 统计窗：只消费 PLI 与
+	// MaxRunLost（并记录到 repWinMaxRun 供下一周期窗判 BurstOnly），绝不推进 repLastOK/Bad
+	// 或拿 1~2 帧的小样本算丢帧率（避免单帧丢包被放大为 loss=100% 误伤 ABR 与高丢包计数）。
+	if body.PLIOnly {
+		if body.MaxRunLost > s.repWinMaxRun {
+			s.repWinMaxRun = body.MaxRunLost
+		}
+		return
+	}
+	now := time.Now()
+	inSwitchGrace := !s.pathSwitchedUntil.IsZero() && now.Before(s.pathSwitchedUntil)
+	if body.Stalled && !inSwitchGrace {
+		if s.tryFallbackFromP2PLocked("停摆") {
+			inSwitchGrace = true
+		} else {
+			s.dgramOff.Store(true)
+		}
 	}
 	s.repSeen = true
 	dOK := body.FramesOK - s.repLastOK
 	dBad := body.FramesBad - s.repLastBad
 	s.repLastOK, s.repLastBad = body.FramesOK, body.FramesBad
+	winMaxRun := body.MaxRunLost
+	if s.repWinMaxRun > winMaxRun {
+		winMaxRun = s.repWinMaxRun
+	}
+	s.repWinMaxRun = 0
 	total := int(dOK) + int(dBad)
 	cur := int(s.dgramParity.Load())
 	if cur <= 0 {
@@ -699,13 +779,17 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 		if dBad == 0 && s.repLoss < 0.5 {
 			s.repLoss = 0
 		}
-		// 持续一半以上帧都坏：FEC/ABR 已经救不回来了，直接回退可靠流（单向），由
-		// desktop_stream 收到 Fallback 后把帧率收到可靠流上限。
-		if loss >= 0.5 {
+		// 突发 vs 拥塞分离：出现连续缺片（含本窗 PLIOnly 上报的游程）且排队延迟低于阈值、
+		// 坏帧率 <25% 时，判定为非拥塞无线突发，优先靠加 FEC 扛过去，抑制 ABR 降清晰度。
+		s.repBurstOnly = winMaxRun >= 2 && loss < 0.25 && body.QueueMs < dgramBurstQueueCeilingMs
+		// 持续一半以上帧都坏：先尝试把 P2P 切回 relay QUIC，无法切回时才回退可靠流（单向）。
+		if loss >= 0.5 && !inSwitchGrace {
 			s.repHighLoss++
 			if s.repHighLoss >= 3 && !s.dgramOff.Load() {
-				s.dgramOff.Store(true)
-				log.Printf("tool | desktop_stream | 数据报连续 %d 窗坏帧率 ≥50%%（当前 %.0f%%），回退可靠流 (call=%d)", s.repHighLoss, loss*100, s.id)
+				if !s.tryFallbackFromP2PLocked(fmt.Sprintf("连续 %d 窗坏帧率 ≥50%%（当前 %.0f%%）", s.repHighLoss, loss*100)) {
+					s.dgramOff.Store(true)
+					log.Printf("tool | desktop_stream | 数据报连续 %d 窗坏帧率 ≥50%%（当前 %.0f%%），回退可靠流 (call=%d)", s.repHighLoss, loss*100, s.id)
+				}
 			}
 		} else {
 			s.repHighLoss = 0
@@ -721,10 +805,15 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 			s.repClean = 0
 		default:
 			s.repClean++
-			if s.repClean >= 4 && cur > deskfec.DefaultParityShards {
-				next = cur / 2
-				if next < deskfec.DefaultParityShards {
-					next = deskfec.DefaultParityShards
+			if s.repClean >= 4 {
+				if cur > deskfec.DefaultParityShards {
+					next = cur / 2
+					if next < deskfec.DefaultParityShards {
+						next = deskfec.DefaultParityShards
+					}
+				}
+				if curMin := int(s.dgramMinParity.Load()); curMin > 1 {
+					s.dgramMinParity.Store(int32(curMin - 1))
 				}
 				s.repClean = 0
 			}
@@ -738,7 +827,7 @@ func (s *chunkSink) applyDeskReport(body proto.DeskReportBody) {
 // DatagramStats 实现 agent.DatagramFeedback。
 func (s *chunkSink) DatagramStats() DatagramStats {
 	s.reportMu.Lock()
-	seen, loss, seq := s.repSeen, s.repLoss, s.repSeq
+	seen, loss, seq, burstOnly := s.repSeen, s.repLoss, s.repSeq, s.repBurstOnly
 	s.reportMu.Unlock()
 	return DatagramStats{
 		Active:    seen && !s.dgramOff.Load(),
@@ -747,7 +836,8 @@ func (s *chunkSink) DatagramStats() DatagramStats {
 		ReportSeq: seq,
 		// 只要本次调用允许数据报并已关闭数据报通路就算回退（含还没发出首帧就因启动
 		// 停摆回退的情况：此时 dgramWasActive 仍为 false，但帧率同样必须收到 30）。
-		Fallback: s.dgramAllowed && s.dgramOff.Load(),
+		Fallback:  s.dgramAllowed && s.dgramOff.Load(),
+		BurstOnly: burstOnly,
 	}
 }
 
@@ -816,6 +906,10 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 			}
 		}
 	}
+	// 一旦单向回退到可靠流，立即停掉空闲的 dgramPacer 协程并释放队列，不再滞留到 Finish。
+	if s.dgramOff.Load() && s.dgramCh != nil {
+		s.stopDatagramPacerLocked()
+	}
 	// 可靠流统一走 lane 0 单路有序：不再按帧跨 P2P/relay 双 lane 分流。两条路径带宽/
 	// 延迟差异大，相邻 P 帧经不同路径到达时 GUI 重排超时只能跳帧，浏览器参考链一断就是
 	// 整屏马赛克；单路可靠流本身按序无损，光标/心跳/小突发流也都固定 lane 0。多 lane
@@ -846,8 +940,17 @@ func (s *chunkSink) Send(stream string, data []byte) error {
 // 桌面流会把上行和浅发送队列直接打爆；按需分片后 1KB 帧只发 2 片，大帧仍保持约 25%
 // （或反馈调高后的）冗余。
 func datagramShardParams(cipherLen, desiredParity int) (dataShards, parityShards int) {
+	return datagramShardParamsWithMin(cipherLen, desiredParity, 1)
+}
+
+// datagramShardParamsWithMin 在按比例计算 FEC 校验片数的基础上应用突发丢包最小校验片保底
+// minParity（例如 Wi-Fi 突发连丢 4 片时小 P 帧也保证 ≥4 片校验，避免单帧被突发击穿）。
+func datagramShardParamsWithMin(cipherLen, desiredParity, minParity int) (dataShards, parityShards int) {
 	if desiredParity <= 0 {
 		desiredParity = deskfec.DefaultParityShards
+	}
+	if minParity < 1 {
+		minParity = 1
 	}
 	dataShards = (cipherLen + deskfec.ShardPayloadSize - 1) / deskfec.ShardPayloadSize
 	if dataShards < 1 {
@@ -857,8 +960,8 @@ func datagramShardParams(cipherLen, desiredParity int) (dataShards, parityShards
 		dataShards = deskfec.DefaultDataShards
 	}
 	parityShards = (dataShards*desiredParity + deskfec.DefaultDataShards - 1) / deskfec.DefaultDataShards
-	if parityShards < 1 {
-		parityShards = 1
+	if parityShards < minParity {
+		parityShards = minParity
 	}
 	if parityShards > deskfec.MaxParityShards {
 		parityShards = deskfec.MaxParityShards
@@ -876,7 +979,7 @@ func (s *chunkSink) sendDesktopDatagram(sess proto.Session, sender DatagramSende
 	if desiredParity <= 0 {
 		desiredParity = deskfec.DefaultParityShards
 	}
-	k, m := datagramShardParams(cipherLen, desiredParity)
+	k, m := datagramShardParamsWithMin(cipherLen, desiredParity, int(s.dgramMinParity.Load()))
 	blockCount := deskfec.BlocksFor(cipherLen, k)
 	seq := s.dgramSeq + 1
 	sealed, err := proto.AEADSeal(&sess.Key, data, proto.DeskFrameAAD(s.id, seq, cipherLen, blockCount, k, m))
@@ -928,6 +1031,9 @@ func (s *chunkSink) sendDesktopDatagram(sess proto.Session, sender DatagramSende
 
 // TakeDatagramDrop 返回并清除「队列满载丢过整帧」标志（DatagramDropFeedback 可选接口）。
 func (s *chunkSink) TakeDatagramDrop() bool { return s.dgramDropped.Swap(false) }
+
+// TakeDatagramKeyframeRequest 返回并清除「对端 PLI 或切路请求关键帧」标志（DatagramKeyframeFeedback 可选接口）。
+func (s *chunkSink) TakeDatagramKeyframeRequest() bool { return s.dgramNeedKey.Swap(false) }
 
 // dgramPacer 把排队的数据报帧分批摊开发送：一帧几十上百片一次全塞进 QUIC 发送队列会
 // 瞬间打满浅队列/触发丢包，分批加小间隔把突发摊到 ~20ms 内。

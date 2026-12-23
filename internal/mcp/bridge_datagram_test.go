@@ -659,3 +659,95 @@ func TestBridgeHeartbeatDoesNotMaskInitialDatagramBlackhole(t *testing.T) {
 		t.Fatal("从未收到完整数据报帧时，可靠流心跳不得掩盖停摆，必须报告 Stalled")
 	}
 }
+
+// TestBridgeWaitKeyTriggersImmediatePLI 验证缺帧进入 waitKey 时不必死等 500ms 周期定时器，
+// 立即发出带 NeedKeyframe=true 的 DeskReport；收到新关键帧后恢复 NeedKeyframe=false。
+func TestBridgeWaitKeyTriggersImmediatePLI(t *testing.T) {
+	key := streamKey
+	sess := proto.Session{Key: key, Version: proto.ToolProtocolVersionV3, DeskDatagram: true}
+	conn := &stubConn{sent: make(chan *proto.Message, 64)}
+	br := NewBridge(conn, sess)
+	oldInt, oldPLI := dgramReportInterval, dgramPLIMinInterval
+	// 故意拉长周期定时器至 5s，确保收到的 PLI 一定来自立即唤醒而非周期滴答。
+	dgramReportInterval, dgramPLIMinInterval = 5*time.Second, 50*time.Millisecond
+	defer func() { dgramReportInterval, dgramPLIMinInterval = oldInt, oldPLI }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := br.CallToolStream(context.Background(), "desktop_stream", json.RawMessage(`{"max_fps":60}`), func(string, []byte) {})
+		done <- err
+	}()
+
+	var req proto.ToolReq
+	proto.DecodePayload(<-conn.sent, &req)
+	sendAll := func(seq uint32, f []byte) {
+		for _, dg := range sealDesktopDatagramFrame(t, &key, req.ID, seq, f) {
+			br.HandleDatagram(dg)
+		}
+	}
+	// 关键帧 1 建立基线；缺帧 2；帧 3 进 pending，推进 gapSince 后送帧 4 触发 waitKey + 立即 PLI。
+	sendAll(1, makeDesktopFrameFlags("k1", 1200, 1<<1))
+	sendAll(3, makeDesktopFrameFlags("p3", 1200, 0))
+	if v, ok := br.dgramCalls.Load(req.ID); ok {
+		dc := v.(*dgramCall)
+		dc.mu.Lock()
+		dc.gapSince = time.Now().Add(-2 * dgramReorderWait)
+		dc.mu.Unlock()
+	}
+	sendAll(4, makeDesktopFrameFlags("p4", 1200, 0))
+
+	gotPLI := false
+	deadline := time.After(500 * time.Millisecond)
+	for !gotPLI {
+		select {
+		case msg := <-conn.sent:
+			if msg.Type != proto.MsgDeskReport {
+				continue
+			}
+			var r proto.DeskReport
+			if proto.DecodePayload(msg, &r) == nil {
+				if plain, err := proto.AEADOpen(&key, r.Body, proto.DeskReportAAD(r.ID)); err == nil {
+					var body proto.DeskReportBody
+					if json.Unmarshal(plain, &body) == nil && body.NeedKeyframe && body.PLIOnly {
+						gotPLI = true
+					}
+				}
+			}
+		case <-deadline:
+			t.Fatal("进入 waitKey 后 500ms 内未收到立即 PLI（NeedKeyframe=true, PLIOnly=true）报告")
+		}
+	}
+
+	// 收到新关键帧 seq=5 恢复正常后，再发一次周期报告应清除 NeedKeyframe。
+	sendAll(5, makeDesktopFrameFlags("k5", 1200, 1<<1))
+	if v, ok := br.dgramCalls.Load(req.ID); ok {
+		br.sendDeskReport(req.ID, v.(*dgramCall), time.Now(), false)
+	}
+	checkedClear := false
+	deadline2 := time.After(500 * time.Millisecond)
+	for !checkedClear {
+		select {
+		case msg := <-conn.sent:
+			if msg.Type != proto.MsgDeskReport {
+				continue
+			}
+			var r proto.DeskReport
+			if proto.DecodePayload(msg, &r) == nil {
+				if plain, err := proto.AEADOpen(&key, r.Body, proto.DeskReportAAD(r.ID)); err == nil {
+					var body proto.DeskReportBody
+					if json.Unmarshal(plain, &body) == nil && !body.NeedKeyframe {
+						checkedClear = true
+					}
+				}
+			}
+		case <-deadline2:
+			t.Fatal("新关键帧到达后报告应清除 NeedKeyframe 标志")
+		}
+	}
+
+	br.HandleInbound(sealFin(t, req.ID, 0))
+	br.HandleInbound(sealResp(t, req.ID, `{"ok":1}`))
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

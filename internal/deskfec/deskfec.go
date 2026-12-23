@@ -208,6 +208,8 @@ type Completed struct {
 	FrameSeq uint32
 	Header   Header
 	Sealed   []byte
+	// Assembly 从收到本帧首片到整帧全部块恢复完成的耗时（供上层估算链路排队延迟）。
+	Assembly time.Duration
 }
 
 type blockAsm struct {
@@ -239,6 +241,8 @@ type Decoder struct {
 	// highWater 的帧号，避免迟到校验片重复建槽重组。
 	retired map[uint32]struct{}
 	expired atomic.Uint64 // 超时或槽位驱逐丢弃的未完成帧累计（反馈报告里算坏帧）
+	// maxRunLost 自上次 TakeMaxRunLost 以来，单块内观测到的最大连续缺片游程长度。
+	maxRunLost atomic.Int32
 }
 
 // NewDecoder 默认参数：至多 16 帧在途（覆盖 60fps 100ms 重排窗+余量）、1s 超时、总内存上限 16MiB。
@@ -268,19 +272,72 @@ func (d *Decoder) SetLimits(maxInFlight int, ttl time.Duration, maxBytes int) {
 // HighWater 返回已交付的最大 frameSeq。
 func (d *Decoder) HighWater() uint32 { return d.highWater }
 
-func (d *Decoder) dropAssembly(seq uint32, a *frameAsm) {
+// blockMaxMissingRun 统计 shards[0:limit] 中连续为 nil 的最长游程长度。
+func blockMaxMissingRun(shards [][]byte, limit int) int {
+	if limit > len(shards) {
+		limit = len(shards)
+	}
+	best, cur := 0, 0
+	for i := 0; i < limit; i++ {
+		if shards[i] == nil {
+			cur++
+			if cur > best {
+				best = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return best
+}
+
+func (d *Decoder) recordMaxRunLost(run int) {
+	if run <= 0 {
+		return
+	}
+	if run > maxShardsTotal {
+		run = maxShardsTotal
+	}
+	r32 := int32(run)
+	for {
+		old := d.maxRunLost.Load()
+		if r32 <= old {
+			return
+		}
+		if d.maxRunLost.CompareAndSwap(old, r32) {
+			return
+		}
+	}
+}
+
+// TakeMaxRunLost 读取并清零本窗口观测到的最大连续丢片数（并发安全）。
+func (d *Decoder) TakeMaxRunLost() int {
+	return int(d.maxRunLost.Swap(0))
+}
+
+func (d *Decoder) dropAssembly(seq uint32, a *frameAsm, recordLoss bool) {
 	if a.sealed != nil {
 		d.totalBytes -= len(a.sealed)
 		a.sealed = nil
 	} else {
 		for _, b := range a.blocks {
 			if b == nil {
+				if recordLoss && !a.done {
+					d.recordMaxRunLost(a.hdr.DataShards)
+				}
 				continue
 			}
 			if b.done != nil {
 				d.totalBytes -= len(b.done)
 				b.done = nil
 				continue
+			}
+			if recordLoss && !a.done {
+				run := blockMaxMissingRun(b.shards, len(b.shards))
+				if run > a.hdr.DataShards {
+					run = a.hdr.DataShards
+				}
+				d.recordMaxRunLost(run)
 			}
 			for _, s := range b.shards {
 				if s != nil {
@@ -301,7 +358,7 @@ func (d *Decoder) Expire(now time.Time) int {
 	for seq, a := range d.assemblies {
 		// done 的帧在等上层 AEAD 验证（Commit/Reject），不算超时未完成帧。
 		if !a.done && now.Sub(a.created) >= d.ttl {
-			d.dropAssembly(seq, a)
+			d.dropAssembly(seq, a, true)
 			n++
 		}
 	}
@@ -352,7 +409,7 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 				break
 			}
 			wasIncomplete := !oldest.done
-			d.dropAssembly(oldestSeq, oldest)
+			d.dropAssembly(oldestSeq, oldest, wasIncomplete)
 			if wasIncomplete {
 				d.expired.Add(1)
 			}
@@ -392,6 +449,18 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 			d.totalBytes += ShardPayloadSize
 		}
 		if blk.count >= h.DataShards {
+			// 在原地 rsReconstruct 补齐数据片前，统计 0..maxReceivedIdx 之间的最长连续缺片游程：
+			// 不扫 maxReceivedIdx 之后的校验片，避免把正常收齐数据片后尚未到达的尾部校验片误报为丢包。
+			maxIdx := -1
+			for i := len(blk.shards) - 1; i >= 0; i-- {
+				if blk.shards[i] != nil {
+					maxIdx = i
+					break
+				}
+			}
+			if maxIdx >= 0 {
+				d.recordMaxRunLost(blockMaxMissingRun(blk.shards, maxIdx+1))
+			}
 			// rsReconstruct 会在原地补齐 shards[0..k-1] 且保留原校验片 shards[k..k+m-1]，
 			// 因此必须在调用前按当前实际已收片数扣账，避免把恢复出的新片也计成已扣项造成 totalBytes 下溢。
 			prevShardBytes := blk.count * ShardPayloadSize
@@ -430,7 +499,7 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 		remain -= take
 	}
 	if remain != 0 {
-		d.dropAssembly(h.FrameSeq, asm)
+		d.dropAssembly(h.FrameSeq, asm, false)
 		return nil, ErrMalformed
 	}
 	// 释放分块缓冲，只保留拼好的密文，等上层 AEAD 验证后 Commit/Release。
@@ -441,14 +510,18 @@ func (d *Decoder) FeedHeader(h Header, dgram []byte, now time.Time) (*Completed,
 	asm.sealed = sealed
 	asm.done = true
 	d.totalBytes += len(sealed)
-	return &Completed{FrameSeq: h.FrameSeq, Header: asm.hdr, Sealed: sealed}, nil
+	assembly := now.Sub(asm.created)
+	if assembly < 0 {
+		assembly = 0
+	}
+	return &Completed{FrameSeq: h.FrameSeq, Header: asm.hdr, Sealed: sealed, Assembly: assembly}, nil
 }
 
 // Release 在上层 AEAD 验证通过但因乱序暂缓交付时调用：立即释放重组缓冲与在途名额，
 // 不推进 high-water（保留更早缺口帧的接收能力），并把 seq 记入 retired 集合防止迟到校验片重复重组。
 func (d *Decoder) Release(seq uint32) {
 	if a, ok := d.assemblies[seq]; ok {
-		d.dropAssembly(seq, a)
+		d.dropAssembly(seq, a, false)
 	}
 	if seq <= d.highWater {
 		return
@@ -487,13 +560,13 @@ func (d *Decoder) Commit(seq uint32) {
 		}
 		for s, a := range d.assemblies {
 			if s <= d.highWater {
-				d.dropAssembly(s, a)
+				d.dropAssembly(s, a, !a.done)
 			}
 		}
 		return
 	}
 	if a, ok := d.assemblies[seq]; ok {
-		d.dropAssembly(seq, a)
+		d.dropAssembly(seq, a, !a.done)
 	}
 }
 
@@ -501,6 +574,6 @@ func (d *Decoder) Commit(seq uint32) {
 // 触发重组（例如中间人塞了一帧伪造密文、随后真正的分片才到）。
 func (d *Decoder) Reject(seq uint32) {
 	if a, ok := d.assemblies[seq]; ok {
-		d.dropAssembly(seq, a)
+		d.dropAssembly(seq, a, false)
 	}
 }

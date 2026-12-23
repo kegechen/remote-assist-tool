@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -655,4 +656,110 @@ func TestChunkSinkDeskReportZeroTruncateAndIdleSeq(t *testing.T) {
 	if st3 := s.DatagramStats(); st3.LossPct != 0 {
 		t.Fatalf("连续干净窗口后 LossPct 应归零，实际 %.8f", st3.LossPct)
 	}
+}
+
+type fakeFallbackDgramSender struct {
+	fakeDgramSender
+	canFallback atomic.Bool
+	fallbackCnt atomic.Int32
+}
+
+func (f *fakeFallbackDgramSender) FallbackFromP2P() bool {
+	if !f.canFallback.CompareAndSwap(true, false) {
+		return false
+	}
+	f.fallbackCnt.Add(1)
+	return true
+}
+
+// TestChunkSinkPLIBurstFECAndP2PFallback 覆盖：
+// 1. PLI（NeedKeyframe）透传与读取清零；
+// 2. 非拥塞无线突发丢包（MaxRunLost>=2, QueueMs<40, loss<25%）抬高 minParity 保底且标 BurstOnly；
+// 3. P2P 路径停摆时优先可逆降级回 relay QUIC（保持 dgramOff=false 并请求关键帧），无法降级时回退可靠流并立即停 pacer。
+func TestChunkSinkPLIBurstFECAndP2PFallback(t *testing.T) {
+	sess, _ := dgramTestSession()
+	d, _, _ := newLaneTestDaemon(t, sess)
+	sender := &fakeFallbackDgramSender{}
+	sender.canFallback.Store(true)
+	d.SetDatagram(sender)
+	s := &chunkSink{daemon: d, id: 48, dgramAllowed: true}
+
+	// 1. 瞬态 PLIOnly 通知（dOK=0, dBad=1）必须消费 NeedKeyframe 与 MaxRunLost 抬高保底，
+	// 但绝不得拿小样本算出 loss=100% 污染 LossPct 或累加 repHighLoss；且其 MaxRunLost 会并入下一周期窗。
+	s.applyDeskReport(proto.DeskReportBody{
+		FramesOK:     0,
+		FramesBad:    1,
+		NeedKeyframe: true,
+		PLIOnly:      true,
+		MaxRunLost:   4,
+	})
+	if !s.TakeDatagramKeyframeRequest() || s.TakeDatagramKeyframeRequest() {
+		t.Fatal("PLIOnly 的 NeedKeyframe 应可读取一次并清零")
+	}
+	if _, m := datagramShardParamsWithMin(1000, deskfec.DefaultParityShards, int(s.dgramMinParity.Load())); m != 4 {
+		t.Fatalf("PLIOnly 携带 4 连丢后小帧最小校验片应立即抬到 4，实际 %d", m)
+	}
+	if st := s.DatagramStats(); st.LossPct != 0 || st.ReportSeq != 0 {
+		t.Fatalf("PLIOnly 不得污染周期窗口 LossPct 或 ReportSeq: %+v", st)
+	}
+	// 随后的完整 500ms 周期报告（19 OK + 1 Bad = 5% 丢帧，排队 8ms）应继承上文 MaxRunLost=4 判为 BurstOnly。
+	s.applyDeskReport(proto.DeskReportBody{
+		FramesOK:  19,
+		FramesBad: 1,
+		QueueMs:   8,
+	})
+	if st := s.DatagramStats(); !st.BurstOnly || st.LossPct >= 25 {
+		t.Fatalf("完整周期报告应继承 PLIOnly 的连续缺片判 BurstOnly=true 且无 100%% 放大: %+v", st)
+	}
+
+	// 2. 真实排队拥塞（QueueMs=80）不再标 BurstOnly，允许 ABR 降档。
+	s.applyDeskReport(proto.DeskReportBody{
+		FramesOK:   36,
+		FramesBad:  4,
+		MaxRunLost: 3,
+		QueueMs:    80,
+	})
+	if st := s.DatagramStats(); st.BurstOnly {
+		t.Fatalf("高排队延迟拥塞不应标 BurstOnly: %+v", st)
+	}
+
+	// 3. P2P 停摆优先调用 FallbackFromP2P 切回 relay QUIC，不关数据报并主动请求关键帧。
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 36, FramesBad: 4, Stalled: true})
+	if sender.fallbackCnt.Load() != 1 {
+		t.Fatalf("Stalled 应先尝试 FallbackFromP2P，调用次数=%d", sender.fallbackCnt.Load())
+	}
+	if s.dgramOff.Load() {
+		t.Fatal("成功切回 relay QUIC 时不得关闭数据报通道")
+	}
+	if !s.TakeDatagramKeyframeRequest() {
+		t.Fatal("切回 relay QUIC 后应立刻请求关键帧")
+	}
+	// 切路恢复宽限期内滞后的 Stalled 不得误杀刚切回的 relay QUIC。
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 36, FramesBad: 4, Stalled: true})
+	if s.dgramOff.Load() {
+		t.Fatal("恢复宽限期内滞后 Stalled 不应关闭数据报")
+	}
+
+	// 4. 启动 pacer 后模拟宽限期外再次 Stalled 且无法继续降级：回退可靠流并在下一次 Send 立即停掉 pacer。
+	frame := append([]byte("RATF"), make([]byte, 1500)...)
+	if err := s.Send("desktop", frame); err != nil {
+		t.Fatal(err)
+	}
+	s.reportMu.Lock()
+	s.pathSwitchedUntil = time.Now().Add(-time.Second)
+	s.reportMu.Unlock()
+	s.applyDeskReport(proto.DeskReportBody{FramesOK: 36, FramesBad: 4, Stalled: true})
+	if !s.dgramOff.Load() {
+		t.Fatal("无法继续切路后 Stalled 必须回退可靠流")
+	}
+	if err := s.Send("desktop", frame); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	pacerStopped := s.dgramCh == nil
+	s.mu.Unlock()
+	if !pacerStopped {
+		t.Fatal("回退可靠流后 Send 应立即停掉 dgramPacer 释放资源")
+	}
+	_ = s.Finish()
 }

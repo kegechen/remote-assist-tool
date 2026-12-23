@@ -304,6 +304,19 @@ type DeskReportBody struct {
 	Bytes         uint64 `json:"bytes"`
 	Stalled       bool   `json:"stalled,omitempty"`
 	TsMs          int64  `json:"ts_ms,omitempty"`
+	// NeedKeyframe PLI（Picture Loss Indication）：接收端因缺帧进入 waitKey 等待关键帧时
+	// 置位，通知发送端立即出 IDR 而无需死等自然 GOP，消除画面冻结/延迟恢复。
+	NeedKeyframe bool `json:"need_keyframe,omitempty"`
+	// PLIOnly 表示本条报告是由缺帧瞬间立即触发的 PLI 快捷通知（而非完整 500ms 统计窗）：
+	// 发送端仅消费其中的 NeedKeyframe / MaxRunLost，不拿不完整窗口计算丢帧率，避免单帧
+	// 偶发丢包被放大为 100% 坏帧率误伤 ABR 清晰度。
+	PLIOnly bool `json:"pli_only,omitempty"`
+	// MaxRunLost 本报告窗口内单块观测到的最大连续丢片数（无线突发丢包特征），供发送端
+	// 动态抬高小帧最低 FEC 校验片数，防止突发连丢击穿 1 片校验。
+	MaxRunLost uint16 `json:"max_run_lost,omitempty"`
+	// QueueMs 本报告窗口内观测到的相对基线排队延迟增量（ms），用于区分「真实拥塞排队」
+	// 与「非拥塞无线突发丢包」：非拥塞突发优先加 FEC 而非盲目砍码率牺牲清晰度。
+	QueueMs int32 `json:"queue_ms,omitempty"`
 }
 
 // P2PConnected 打通 P2P 隧道后告诉 relay（MsgP2PConnected）。

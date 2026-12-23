@@ -560,3 +560,83 @@ func TestDecoderCommitCleansStaleIncompleteAssemblies(t *testing.T) {
 		t.Fatalf("已清理的旧帧不应触发后续 ExpiredFrames: n=%d expired=%d", n, d.ExpiredFrames())
 	}
 }
+
+// TestDecoderTakeMaxRunLost 验证连续缺片游程统计：
+// 1. 正常顺序收齐数据片（不含尾部未到达校验片）不得误报丢片；
+// 2. 连丢 4 片并由 FEC 校验片救回时准确报告 4，且读取后清零；
+// 3. 超时未完成帧在 Expire 时统计连续缺片游程。
+func TestDecoderTakeMaxRunLost(t *testing.T) {
+	d := NewDecoder()
+	now := time.Unix(500, 0)
+	sealed := bytes.Repeat([]byte("R"), 8000)
+
+	// 1. 正常收齐 8 个数据片（k=8, m=4）：尾部 4 个校验片尚未到达不应算丢包。
+	dgs, err := Encode(1, 1, sealed, 8, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dg := range dgs[:8] {
+		if _, err := d.Feed(dg, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.Commit(1)
+	if got := d.TakeMaxRunLost(); got != 0 {
+		t.Fatalf("正常收齐数据片不应误报缺片游程，got=%d", got)
+	}
+
+	// 2. 故意丢掉连续 4 个数据片（下标 2,3,4,5），送入其余 4 个数据片 + 4 个校验片触发 RS 恢复。
+	dgs2, err := Encode(1, 2, sealed, 8, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var comp *Completed
+	for i, dg := range dgs2 {
+		if i >= 2 && i <= 5 {
+			continue
+		}
+		c, err := d.Feed(dg, now.Add(5*time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c != nil {
+			comp = c
+		}
+	}
+	if comp == nil {
+		t.Fatal("连丢 4 片应可由 4 片校验片 RS 恢复")
+	}
+	d.Commit(2)
+	if got := d.TakeMaxRunLost(); got != 4 {
+		t.Fatalf("连丢 4 片 TakeMaxRunLost=%d want 4", got)
+	}
+	if got := d.TakeMaxRunLost(); got != 0 {
+		t.Fatalf("TakeMaxRunLost 读取后应清零，got=%d", got)
+	}
+
+	// 3. 未完成帧仅收到第 0 片与第 7 片后超时：中间连续缺失 6 片，Expire 后应上报 >=6。
+	dgs3, _ := Encode(1, 3, sealed, 8, 2)
+	_, _ = d.Feed(dgs3[0], now.Add(10*time.Millisecond))
+	_, _ = d.Feed(dgs3[7], now.Add(10*time.Millisecond))
+	if n := d.Expire(now.Add(2 * time.Second)); n != 1 {
+		t.Fatalf("应过期 1 帧，n=%d", n)
+	}
+	if got := d.TakeMaxRunLost(); got < 6 {
+		t.Fatalf("超时未完成帧应统计连续缺片 >=6，got=%d", got)
+	}
+
+	// 4. 小 P 帧（k=4, m=1）遭遇 2 连丢无法纠错，在 100ms 乱序超时被 Commit(seq) 提前淘汰时
+	// （远早于 1s ttl）必须统计出连续缺片数，供发送端抬高最小 FEC 保底。
+	small := bytes.Repeat([]byte("S"), 3500)
+	dgs4, err := Encode(1, 4, small, 4, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 只收到第 0 片与第 3 片（中间缺 1,2 两连片，共缺 3 片无法恢复）。
+	_, _ = d.Feed(dgs4[0], now.Add(20*time.Millisecond))
+	_, _ = d.Feed(dgs4[3], now.Add(20*time.Millisecond))
+	d.Commit(4)
+	if got := d.TakeMaxRunLost(); got < 2 {
+		t.Fatalf("Commit 淘汰未完成残帧应统计连续缺片 >=2，got=%d", got)
+	}
+}

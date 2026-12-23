@@ -1969,17 +1969,76 @@ func dispatchToolMessage(msg *proto.Message, d daemonSink) bool {
 	return false
 }
 
-// shareDatagramSender 在 P2P 隧道与 relay QUIC 之间择优发桌面流数据报：P2P 直连可用时优先，
-// 发送失败回落 relay。两者都不可用返回错误（sink 随后回退可靠流）。
-type shareDatagramSender struct{ s *ShareMode }
+// p2pDatagramCooldown P2P 数据报路径异常切回 relay QUIC 后的基础冷却时长（连续失败指数退避，var 仅测试可调）。
+var p2pDatagramCooldown = 30 * time.Second
+
+const (
+	p2pDatagramCooldownMax = 5 * time.Minute
+	p2pDatagramStreakReset = 10 * time.Minute
+)
+
+var shareDgramMonoEpoch = time.Now()
+
+func shareDgramMonoNow() int64 { return time.Since(shareDgramMonoEpoch).Nanoseconds() }
+
+// shareDatagramSender 在 P2P 隧道与 relay QUIC 之间择优发桌面流数据报：P2P 直连可用且未处于
+// 冷却期时优先，发送失败或主动降级时回落 relay QUIC。两者都不可用返回错误（sink 随后回退可靠流）。
+type shareDatagramSender struct {
+	s                *ShareMode
+	p2pCooldownUntil atomic.Int64 // 相对 shareDgramMonoEpoch 的单调纳秒；大于当前值时跳过 P2P，走 relay QUIC
+	cooldownMu       sync.Mutex
+	lastFailedPC     *P2PConn
+	lastFailMono     int64
+	failStreak       int
+}
 
 func (x *shareDatagramSender) SendDatagram(p []byte) error {
-	if pc := x.s.p2pDatagramConn(); pc != nil {
-		if err := pc.SendDatagram(p); err == nil {
-			return nil
+	if shareDgramMonoNow() >= x.p2pCooldownUntil.Load() {
+		if pc := x.s.p2pDatagramConn(); pc != nil {
+			if err := pc.SendDatagram(p); err == nil {
+				return nil
+			}
 		}
 	}
 	return x.s.client.SendDatagram(p)
+}
+
+// FallbackFromP2P 在 P2P 数据报通道停摆或持续高丢包时，若本会话 relay QUIC 数据报端到端可用，
+// 将 P2P 置入指数退避冷却期（30s→60s→120s→240s→300s，换新隧道自动清零）并切回 relay QUIC
+// （返回 true），避免连带放弃健康的 60fps 数据报通道，也防止持续单向黑洞下每 30s 周期冻结。
+func (x *shareDatagramSender) FallbackFromP2P() bool {
+	now := shareDgramMonoNow()
+	if now < x.p2pCooldownUntil.Load() {
+		return false
+	}
+	pc := x.s.p2pDatagramConn()
+	if pc == nil {
+		return false
+	}
+	if !x.s.relayDgram.Load() || x.s.client == nil || !x.s.client.SupportsDatagram() {
+		return false
+	}
+	x.cooldownMu.Lock()
+	defer x.cooldownMu.Unlock()
+	if now < x.p2pCooldownUntil.Load() {
+		return false
+	}
+	if pc != x.lastFailedPC || (x.lastFailMono > 0 && now-x.lastFailMono >= p2pDatagramStreakReset.Nanoseconds()) {
+		x.failStreak = 0
+		x.lastFailedPC = pc
+	}
+	shift := x.failStreak
+	if shift > 4 {
+		shift = 4
+	}
+	cd := p2pDatagramCooldown << uint(shift)
+	if cd > p2pDatagramCooldownMax {
+		cd = p2pDatagramCooldownMax
+	}
+	x.failStreak++
+	x.lastFailMono = now
+	x.p2pCooldownUntil.Store(now + cd.Nanoseconds())
+	return true
 }
 
 // p2pDatagramConn 返回当前可用（未关闭）且为「P2P 直连」的工具隧道；没有、已关闭或走的是

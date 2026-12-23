@@ -108,6 +108,17 @@ type dgramCall struct {
 	waitKey  bool                     // 缺帧后等待关键帧
 	gapSince time.Time                // 首次发现缺帧的时间
 	pending  map[uint32]*dgramDeliver // 早于缺帧完成、待按序交付的帧
+
+	// PLI（Picture Loss Indication）节流与立即唤醒通道：进入 waitKey 时不必干等
+	// 500ms 周期报告，立即通过 pliCh 唤醒 dgramReportLoop 发一条 NeedKeyframe 报告。
+	lastPLISent time.Time
+	pliCh       chan struct{}
+
+	// 排队延迟估算（30s 滑动最小重组耗时基线）：多片帧的重组耗时减去无拥塞基线即为
+	// 近似网络排队增量，帮助发送端区分无线随机突发丢包与真拥塞排队。
+	minSpreadMs int64
+	minSpreadAt time.Time
+	winQueueMs  int32
 }
 
 // dgramDeliver 一帧已通过 AEAD 验真、等待按序交付的桌面帧。
@@ -154,6 +165,10 @@ func desktopStreamDatagramDisabled(args json.RawMessage) bool {
 var (
 	// dgramReportInterval 周期反馈间隔。
 	dgramReportInterval = 500 * time.Millisecond
+	// dgramPLIMinInterval 立即发送 PLI 关键帧请求的最小间隔，防止连续丢帧时反复轰炸。
+	dgramPLIMinInterval = 250 * time.Millisecond
+	// dgramSpreadBaselineTTL 最小帧重组耗时基线的刷新周期（同 MinRttWindow 30s 思路）。
+	dgramSpreadBaselineTTL = 30 * time.Second
 	// dgramStallAfter 收到过完整帧之后，这么久没有新的完整帧才判 stalled（UDP 中途被封等）。
 	// 必须容忍发送侧 ABR 改档重建编码器的停顿：QSV HEVC 重新初始化约 2.8s，加上重启
 	// 与首个关键帧可能接近 3s；判得太短会把一次正常改档误判为数据报断流并永久回退可靠流。
@@ -244,8 +259,23 @@ func (b *Bridge) HandleDatagram(dgram []byte) {
 		dc.mu.Unlock()
 		return
 	}
+	if int(hdr.BlockCount)*hdr.DataShards > 1 {
+		dc.observeSpreadLocked(done.Assembly, now)
+	}
+	wasWaitKey := dc.waitKey
 	out := dc.acceptFrameLocked(done.FrameSeq, plain, dgramPlainKeyframe(plain), now)
+	triggerPLI := dc.waitKey && !wasWaitKey && (dc.lastPLISent.IsZero() || now.Sub(dc.lastPLISent) >= dgramPLIMinInterval)
+	if triggerPLI {
+		dc.lastPLISent = now
+	}
+	pliCh := dc.pliCh
 	dc.mu.Unlock()
+	if triggerPLI && pliCh != nil {
+		select {
+		case pliCh <- struct{}{}:
+		default:
+		}
+	}
 	if len(out) == 0 {
 		return
 	}
@@ -373,7 +403,28 @@ func (dc *dgramCall) dropPendingLocked() {
 	dc.gapSince = time.Time{}
 }
 
-// dgramReportLoop 周期把数据报通道的统计反馈给 share（经可靠控制连接，MsgDeskReport）。
+// observeSpreadLocked 根据多片帧的重组跨度更新排队延迟基线与本窗口最大排队增量。调用方须持 dc.mu。
+func (dc *dgramCall) observeSpreadLocked(spread time.Duration, now time.Time) {
+	ms := spread.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	if dc.minSpreadAt.IsZero() || now.Sub(dc.minSpreadAt) >= dgramSpreadBaselineTTL || ms < dc.minSpreadMs {
+		dc.minSpreadMs = ms
+		dc.minSpreadAt = now
+	}
+	excess := ms - dc.minSpreadMs
+	if excess > 60000 {
+		excess = 60000
+	}
+	if int32(excess) > dc.winQueueMs {
+		dc.winQueueMs = int32(excess)
+	}
+}
+
+// dgramReportLoop 周期把数据报通道的统计反馈给 share（经可靠控制连接，MsgDeskReport）；
+// 收到 pliCh 唤醒时立即发送带 NeedKeyframe+PLIOnly 的快捷反馈，不等下一个 500ms 周期，
+// 且不截断完整 500ms 丢帧率统计窗。
 func (b *Bridge) dgramReportLoop(ctx context.Context, id uint64, dc *dgramCall) {
 	t := time.NewTicker(dgramReportInterval)
 	defer t.Stop()
@@ -381,44 +432,81 @@ func (b *Bridge) dgramReportLoop(ctx context.Context, id uint64, dc *dgramCall) 
 		select {
 		case <-ctx.Done():
 			return
+		case <-dc.pliCh:
+			b.sendDeskReport(id, dc, time.Now(), true)
 		case now := <-t.C:
-			b.sendDeskReport(id, dc, now)
+			b.sendDeskReport(id, dc, now, false)
 		}
 	}
 }
 
-func (b *Bridge) sendDeskReport(id uint64, dc *dgramCall, now time.Time) {
+func (b *Bridge) sendDeskReport(id uint64, dc *dgramCall, now time.Time, pliOnly bool) {
 	dc.mu.Lock()
-	dc.dec.Expire(now) // 让超时未完成的帧计入坏帧
-	// 缓存的乱序帧等缺帧超过容忍窗口仍没等到：判丢帧转等关键帧，别让它们一直占着。
-	if dc.synced && !dc.waitKey && len(dc.pending) > 0 && now.Sub(dc.gapSince) >= dgramReorderWait {
-		dc.waitKey = true
-		dc.dropPendingLocked()
+	if !pliOnly {
+		dc.dec.Expire(now) // 让超时未完成的帧计入坏帧
+		// 缓存的乱序帧等缺帧超过容忍窗口仍没等到：判丢帧转等关键帧，别让它们一直占着。
+		if dc.synced && !dc.waitKey && len(dc.pending) > 0 && now.Sub(dc.gapSince) >= dgramReorderWait {
+			dc.waitKey = true
+			dc.dropPendingLocked()
+		}
 	}
-	alive := dc.lastComplete
-	// 仅在至少收到过一帧完整数据报后，可靠流保活心跳才算数据报通道仍活着（静止画面）；
-	// 若从未收到过完整数据报（UDP 被封且桌面静止），心跳不得掩盖停摆，按启动宽限触发回退。
-	if !dc.lastComplete.IsZero() && dc.lastAlive.After(alive) {
-		alive = dc.lastAlive
+	needKey := dc.waitKey
+	if pliOnly && !needKey {
+		// 唤醒后关键帧已及时到达：无需再发多余 PLI。
+		dc.mu.Unlock()
+		return
 	}
-	body := proto.DeskReportBody{
-		FramesOK:   dc.framesOK,
-		FramesBad:  dc.framesBad + uint32(dc.dec.ExpiredFrames()),
-		ShardsRecv: dc.shardsRecv,
-		Bytes:      dc.bytes,
-		TsMs:       now.UnixMilli(),
+	if needKey {
+		dc.lastPLISent = now
 	}
+	maxRun := dc.dec.TakeMaxRunLost()
+	if maxRun > 0xffff {
+		maxRun = 0xffff
+	}
+	var body proto.DeskReportBody
 	var stallFor time.Duration
-	if !alive.IsZero() {
-		stallFor = now.Sub(alive)
-		body.Stalled = stallFor >= dgramStallAfter
+	logStall := false
+	if pliOnly {
+		body = proto.DeskReportBody{
+			FramesOK:     dc.framesOK,
+			FramesBad:    dc.framesBad + uint32(dc.dec.ExpiredFrames()),
+			ShardsRecv:   dc.shardsRecv,
+			Bytes:        dc.bytes,
+			TsMs:         now.UnixMilli(),
+			NeedKeyframe: true,
+			PLIOnly:      true,
+			MaxRunLost:   uint16(maxRun),
+		}
 	} else {
-		stallFor = now.Sub(dc.started)
-		body.Stalled = stallFor >= dgramStartupStallAfter
-	}
-	logStall := body.Stalled && !dc.stalledLogged
-	if logStall {
-		dc.stalledLogged = true
+		alive := dc.lastComplete
+		// 仅在至少收到过一帧完整数据报后，可靠流保活心跳才算数据报通道仍活着（静止画面）；
+		// 若从未收到过完整数据报（UDP 被封且桌面静止），心跳不得掩盖停摆，按启动宽限触发回退。
+		if !dc.lastComplete.IsZero() && dc.lastAlive.After(alive) {
+			alive = dc.lastAlive
+		}
+		queueMs := dc.winQueueMs
+		dc.winQueueMs = 0
+		body = proto.DeskReportBody{
+			FramesOK:     dc.framesOK,
+			FramesBad:    dc.framesBad + uint32(dc.dec.ExpiredFrames()),
+			ShardsRecv:   dc.shardsRecv,
+			Bytes:        dc.bytes,
+			TsMs:         now.UnixMilli(),
+			NeedKeyframe: needKey,
+			MaxRunLost:   uint16(maxRun),
+			QueueMs:      queueMs,
+		}
+		if !alive.IsZero() {
+			stallFor = now.Sub(alive)
+			body.Stalled = stallFor >= dgramStallAfter
+		} else {
+			stallFor = now.Sub(dc.started)
+			body.Stalled = stallFor >= dgramStartupStallAfter
+		}
+		logStall = body.Stalled && !dc.stalledLogged
+		if logStall {
+			dc.stalledLogged = true
+		}
 	}
 	dc.mu.Unlock()
 	if logStall {
@@ -846,7 +934,11 @@ func (b *Bridge) callToolInner(ctx context.Context, name string, args json.RawMe
 			dgramOn := sess0.DeskDatagram && !desktopStreamDatagramDisabled(args)
 			if dgramOn {
 				// 数据报路径的帧不进可靠流账本，独立重组器按调用 ID 登记。
-				dc := &dgramCall{dec: deskfec.NewDecoder(), started: time.Now()}
+				dc := &dgramCall{
+					dec:     deskfec.NewDecoder(),
+					started: time.Now(),
+					pliCh:   make(chan struct{}, 1),
+				}
 				b.dgramCalls.Store(id, dc)
 				b.dgramActive.Add(1)
 				defer func() {

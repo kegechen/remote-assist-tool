@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -147,5 +148,87 @@ var (
 		ReceiveDatagram(context.Context) ([]byte, error)
 	} = (*P2PConn)(nil)
 	_ interface{ SendDatagram([]byte) error } = (*shareDatagramSender)(nil)
+	_ interface{ FallbackFromP2P() bool }     = (*shareDatagramSender)(nil)
 	_ proto.MessageType                       = proto.MsgDeskReport
 )
+
+type fakeRelayDgramConn struct {
+	net.Conn
+	sent chan []byte
+}
+
+func (f *fakeRelayDgramConn) SupportsDatagram() bool { return true }
+func (f *fakeRelayDgramConn) SendDatagram(p []byte) error {
+	f.sent <- append([]byte(nil), p...)
+	return nil
+}
+func (f *fakeRelayDgramConn) ReceiveDatagram(context.Context) ([]byte, error) { return nil, io.EOF }
+
+// TestShareDatagramSenderFallbackFromP2P 验证 P2P 异常时在 relay QUIC 端到端可用前提下
+// 将 P2P 置入冷却期、数据报切回 relay QUIC，冷却期过后自动恢复优先 P2P。
+func TestShareDatagramSenderFallbackFromP2P(t *testing.T) {
+	oldCD := p2pDatagramCooldown
+	p2pDatagramCooldown = 80 * time.Millisecond
+	defer func() { p2pDatagramCooldown = oldCD }()
+
+	tunLocal, tunPeer := newTunnelPairForTest(t)
+	relay := NewClient(&Config{ServerAddr: "127.0.0.1:1"})
+	fc := &fakeRelayDgramConn{sent: make(chan []byte, 8)}
+	relay.mu.Lock()
+	relay.conn = fc
+	relay.mu.Unlock()
+
+	s := &ShareMode{
+		client:        relay,
+		p2pToolConn:   NewP2PConn(tunLocal),
+		p2pDgramReady: true,
+	}
+	sender := &shareDatagramSender{s: s}
+
+	// relayDgram=false（对端不支持 relay 数据报）时不得盲切，返回 false。
+	if sender.FallbackFromP2P() {
+		t.Fatal("relayDgram=false 时 FallbackFromP2P 必须返回 false")
+	}
+
+	s.relayDgram.Store(true)
+	if !sender.FallbackFromP2P() {
+		t.Fatal("P2P 活跃且 relay QUIC 端到端可用时 FallbackFromP2P 应返回 true")
+	}
+	if sender.FallbackFromP2P() {
+		t.Fatal("冷却期内重复调用 FallbackFromP2P 应返回 false")
+	}
+
+	// 冷却期内 SendDatagram 应走 relay QUIC，而不走 P2P。
+	if err := sender.SendDatagram([]byte("via-relay")); err != nil {
+		t.Fatalf("冷却期走 relay 发送失败: %v", err)
+	}
+	select {
+	case got := <-fc.sent:
+		if string(got) != "via-relay" {
+			t.Fatalf("relay 收到内容不符: %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("冷却期内数据报应发送到 relay QUIC")
+	}
+
+	// 冷却期结束后自动恢复优先 P2P。
+	time.Sleep(100 * time.Millisecond)
+	if err := sender.SendDatagram([]byte("back-to-p2p")); err != nil {
+		t.Fatalf("冷却期结束后走 P2P 发送失败: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := tunPeer.ReceiveDatagram(ctx)
+	if err != nil || string(got) != "back-to-p2p" {
+		t.Fatalf("冷却期过后应恢复优先走 P2P: got=%q err=%v", got, err)
+	}
+
+	// 同隧道连续第二次触发 FallbackFromP2P 应按指数退避加倍冷却时长（>80ms，约 160ms）。
+	if !sender.FallbackFromP2P() {
+		t.Fatal("冷却期结束后应允许再次 FallbackFromP2P")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if sender.FallbackFromP2P() {
+		t.Fatal("第二次连续回退应指数退避到 2x 冷却期，100ms 时仍应在冷却中")
+	}
+}
