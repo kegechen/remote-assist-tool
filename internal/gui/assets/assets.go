@@ -208,8 +208,8 @@ body.log-resizing{user-select:none;cursor:row-resize}
 .tdir.tdrv .drv-top{display:flex;align-items:center;gap:5px;min-width:0}
 .tdir.tdrv .drv-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
 .tdir.tdrv .drv-meta{display:flex;align-items:center;gap:7px;padding-left:17px}
-.tdir.tdrv .drv-bar{flex:1;height:4px;border-radius:2px;background:var(--line-hi);overflow:hidden;min-width:36px}
-.tdir.tdrv .drv-fill{height:100%;border-radius:2px;background:var(--accent)}
+.tdir.tdrv .drv-bar{display:block;flex:1;height:5px;border-radius:2px;background:var(--line-hi);overflow:hidden;min-width:36px}
+.tdir.tdrv .drv-fill{display:block;height:100%;border-radius:2px;background:var(--accent)}
 .tdir.tdrv .drv-fill.full{background:var(--err)}
 .tdir.tdrv .drv-sp{flex:none;font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
 .tdir:hover,.tfile:hover{background:var(--fill-hover)}
@@ -408,20 +408,20 @@ body.log-resizing{user-select:none;cursor:row-resize}
 #deskCtl::after{content:"";position:absolute;left:2px;top:2px;width:11px;height:11px;border-radius:50%;background:var(--muted);transition:transform .15s,background .15s}
 #deskCtl:checked{background:var(--accent);border-color:transparent}
 #deskCtl:checked::after{transform:translateX(13px);background:var(--accent-ink)}
-/* 画面区：纯色底，不叠任何 blur，保证 canvas 刷新不被拖慢 */
-#desk-view{position:relative;flex:1;min-height:0;overflow:auto;background:var(--well);display:flex;padding:16px}
+/* 画面区：纯色底，不叠任何 blur，无内边距与圆角，最大化展示远端桌面空间 */
+#desk-view{position:relative;flex:1;min-height:0;overflow:auto;background:var(--well);display:flex;padding:0}
 #deskStage{position:relative;margin:auto;flex:none;line-height:0}
-#deskCv{display:block;border-radius:10px;background:#000;box-shadow:0 0 0 1px var(--line-hi),0 12px 32px rgba(0,0,0,.45);cursor:default;transition:box-shadow .15s}
-#deskCurCv{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;border-radius:10px}
+#deskCv{display:block;border-radius:0;background:#000;box-shadow:none;cursor:default}
+#deskCurCv{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;border-radius:0}
 #desk-view:not([data-s=live]) #deskCurCv{opacity:0}
 #desk-view.ro #deskCv{cursor:default}
-#desk-view:focus-within #deskCv{box-shadow:0 0 0 2px var(--accent),0 0 22px rgba(var(--accent-rgb),.28),0 12px 32px rgba(0,0,0,.45)}
-#desk-view.ro:focus-within #deskCv{box-shadow:0 0 0 2px var(--dim),0 12px 32px rgba(0,0,0,.45)}
+#desk-view:focus-within #deskCv{outline:1px solid var(--accent);outline-offset:-1px}
+#desk-view.ro:focus-within #deskCv{outline:1px solid var(--dim);outline-offset:-1px}
 #desk-view:not([data-s=live]) #deskCv{opacity:0;pointer-events:none}
 #desk-view[data-s=loading] #deskCv{opacity:.3}
 #deskKb{position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;outline:none}
 .dk-chip{position:absolute;display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 10px;border-radius:11px;background:rgba(18,19,22,.78);border:1px solid rgba(255,255,255,.12);color:#d3d6dc;font-size:11px;pointer-events:none;white-space:nowrap;z-index:1;transition:opacity .25s}
-#deskHint{left:24px;top:24px}
+#deskHint{left:12px;top:12px}
 #deskHint.auto-hide{opacity:0}
 #deskHint span{display:none;align-items:center;gap:6px}
 #desk-view .h-off{display:inline-flex}
@@ -431,7 +431,7 @@ body.log-resizing{user-select:none;cursor:row-resize}
 #desk-view.ro .h-ro{display:inline-flex;color:#f0d58a}
 #desk-view:not([data-s=live]) #deskHint{display:none}
 /* 右上角实时信息浮层：半透明毛玻璃，完全穿透鼠标操作（pointer-events:none），显示延迟/帧率/码率/分辨率 */
-#deskHud{position:absolute;top:14px;right:16px;z-index:2;display:flex;flex-direction:column;gap:3px;padding:6px 10px;border-radius:10px;background:rgba(18,20,26,.58);border:1px solid rgba(255,255,255,.14);color:#e8edf5;font-size:11px;line-height:1.35;font-variant-numeric:tabular-nums;backdrop-filter:blur(10px) saturate(140%);-webkit-backdrop-filter:blur(10px) saturate(140%);box-shadow:0 4px 16px rgba(0,0,0,.28);pointer-events:none;user-select:none;white-space:nowrap}
+#deskHud{position:absolute;top:10px;right:12px;z-index:2;display:flex;flex-direction:column;gap:3px;padding:6px 10px;border-radius:10px;background:rgba(18,20,26,.58);border:1px solid rgba(255,255,255,.14);color:#e8edf5;font-size:11px;line-height:1.35;font-variant-numeric:tabular-nums;backdrop-filter:blur(10px) saturate(140%);-webkit-backdrop-filter:blur(10px) saturate(140%);box-shadow:0 4px 16px rgba(0,0,0,.28);pointer-events:none;user-select:none;white-space:nowrap}
 #deskHud .hd-row{display:flex;align-items:center;gap:6px}
 #deskHud .hd-dot{width:6px;height:6px;border-radius:50%;background:#8490a3;flex:none}
 #deskHud[data-s=ok] .hd-dot{background:#52d17a}

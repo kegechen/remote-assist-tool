@@ -44,6 +44,12 @@ func TestWebAssetsDeskToolbar(t *testing.T) {
 	if !strings.Contains(html, `id="deskHud"`) || !strings.Contains(html, "#deskHud{") || !strings.Contains(html, "pointer-events:none") {
 		t.Fatal("缺少右上角实时毛玻璃 HUD（#deskHud）或未设置 pointer-events:none")
 	}
+	if !strings.Contains(html, ".tdir.tdrv .drv-fill{display:block;") {
+		t.Fatal("磁盘容量进度条 .drv-fill 必须设置 display:block，否则内联 span 宽度为 0")
+	}
+	if !strings.Contains(html, "#deskCv{display:block;border-radius:0;") || !strings.Contains(html, "#desk-view{position:relative;flex:1;min-height:0;overflow:auto;background:var(--well);display:flex;padding:0}") {
+		t.Fatal("远程桌面画面应去除圆角与四周留白以最大化展示空间")
+	}
 	var src strings.Builder
 	for _, b := range blocks {
 		src.WriteString(b)
