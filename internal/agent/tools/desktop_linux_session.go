@@ -5,21 +5,43 @@ package tools
 import (
 	"image"
 	"os"
+	"sync"
+	"time"
 )
 
+const linuxSessionProbeTTL = 1500 * time.Millisecond
+
 // linuxSessionBackend 动态探测当前图形会话（X11 或 Wayland），并在注销/切换/重登后自动自愈切换。
-type linuxSessionBackend struct{}
+type linuxSessionBackend struct {
+	mu            sync.Mutex
+	cachedWayland bool
+	cachedAt      time.Time
+}
 
 var linuxSession = &linuxSessionBackend{}
 
 func (s *linuxSessionBackend) isWayland() bool {
+	now := time.Now()
+	s.mu.Lock()
+	if !s.cachedAt.IsZero() && now.Sub(s.cachedAt) < linuxSessionProbeTTL {
+		v := s.cachedWayland
+		s.mu.Unlock()
+		return v
+	}
+	s.mu.Unlock()
+
 	kind := chooseLinuxBackendKind(
 		os.Getenv("REMOTE_DESKTOP_LINUX_BACKEND"),
 		os.Getenv("XDG_SESSION_TYPE"),
 		os.Getenv("DISPLAY"),
 		waylandSocketExists(),
 	)
-	return kind == "wayland"
+	v := kind == "wayland"
+	s.mu.Lock()
+	s.cachedWayland = v
+	s.cachedAt = now
+	s.mu.Unlock()
+	return v
 }
 
 func (s *linuxSessionBackend) displays() (int, error) {

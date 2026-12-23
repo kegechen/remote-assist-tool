@@ -33,6 +33,7 @@ type waylandBackend struct {
 	mu           sync.Mutex
 	conn         *net.UnixConn
 	nextID       uint32
+	freeIDs      []uint32 // 经 wl_display.delete_id 回收的客户端对象 ID，避免长期推流耗尽 0xfeffffff 空间
 	shmID        uint32
 	screencopyID uint32
 	screencopyV  uint32
@@ -49,6 +50,8 @@ type waylandBackend struct {
 	shmSize      int
 	shmPoolID    uint32
 	rxBuf        []byte
+	rxOff        int
+	rxTmp        [4096]byte
 	uinput       linuxUinput
 }
 
@@ -86,9 +89,28 @@ func waylandSocketExists() bool {
 	return err == nil && fi.Mode()&os.ModeSocket != 0
 }
 
+const (
+	wlMaxClientObjID = 0xfeffffff
+	wlMaxFreeIDPool  = 4096
+)
+
 func (w *waylandBackend) allocID() uint32 {
+	if n := len(w.freeIDs); n > 0 {
+		id := w.freeIDs[n-1]
+		w.freeIDs = w.freeIDs[:n-1]
+		return id
+	}
 	w.nextID++
 	return w.nextID
+}
+
+func (w *waylandBackend) recycleID(id uint32) {
+	if id < 2 || id > wlMaxClientObjID || id > w.nextID {
+		return
+	}
+	if len(w.freeIDs) < wlMaxFreeIDPool {
+		w.freeIDs = append(w.freeIDs, id)
+	}
 }
 
 func (w *waylandBackend) releaseShmPoolLocked(sendDestroy bool) {
@@ -160,6 +182,7 @@ func (w *waylandBackend) drop() {
 		w.conn = nil
 	}
 	w.nextID = 1
+	w.freeIDs = nil
 	w.shmID = 0
 	w.screencopyID = 0
 	w.screencopyV = 0
@@ -171,6 +194,7 @@ func (w *waylandBackend) drop() {
 	w.outputs = nil
 	w.lastFrames = map[int]*image.RGBA{}
 	w.rxBuf = nil
+	w.rxOff = 0
 	w.uinput.close()
 }
 
@@ -185,27 +209,57 @@ func (w *waylandBackend) send(msg []byte, fds ...int) error {
 
 func (w *waylandBackend) nextEvent(deadline time.Time) (objID uint32, opcode uint16, body []byte, err error) {
 	_ = w.conn.SetReadDeadline(deadline)
-	tmp := make([]byte, 4096)
 	for {
-		if len(w.rxBuf) >= 8 {
-			id, op, sz, decErr := wlDecodeHeader(w.rxBuf)
+		rem := w.rxBuf[w.rxOff:]
+		if len(rem) >= 8 {
+			id, op, sz, decErr := wlDecodeHeader(rem)
 			if decErr != nil {
 				return 0, 0, nil, decErr
 			}
-			if len(w.rxBuf) >= int(sz) {
-				b := append([]byte(nil), w.rxBuf[8:sz]...)
-				w.rxBuf = w.rxBuf[sz:]
+			if len(rem) >= int(sz) {
+				b := append([]byte(nil), rem[8:sz]...)
+				w.rxOff += int(sz)
+				if w.rxOff >= len(w.rxBuf) {
+					w.rxOff = 0
+					if cap(w.rxBuf) > 65536 {
+						w.rxBuf = nil
+					} else {
+						w.rxBuf = w.rxBuf[:0]
+					}
+				}
+				// 统一处理 wl_display(1) 的全局协议事件：
+				//  - op=0 (error)：任何阶段收到致命协议错误立即返回，供调用方 w.drop() 自愈重连；
+				//  - op=1 (delete_id)：回收服务端确认释放的对象 ID，防长期推流耗尽 ID 空间。
+				if id == 1 {
+					if op == 0 {
+						errObj, rest, _ := wlReadUint32(b)
+						errCode, rest, _ := wlReadUint32(rest)
+						errMsg, _, _ := wlReadString(rest)
+						return 0, 0, nil, fmt.Errorf("wayland protocol error on obj %d code %d: %s", errObj, errCode, errMsg)
+					}
+					if op == 1 {
+						if delID, _, ok := wlReadUint32(b); ok {
+							w.recycleID(delID)
+						}
+						continue
+					}
+				}
 				return id, op, b, nil
 			}
 		}
-		n, _, _, _, rerr := w.conn.ReadMsgUnix(tmp, nil)
+		if w.rxOff > 0 && cap(w.rxBuf)-len(w.rxBuf) < len(w.rxTmp) {
+			nrem := copy(w.rxBuf, w.rxBuf[w.rxOff:])
+			w.rxBuf = w.rxBuf[:nrem]
+			w.rxOff = 0
+		}
+		n, _, _, _, rerr := w.conn.ReadMsgUnix(w.rxTmp[:], nil)
 		if rerr != nil {
 			return 0, 0, nil, rerr
 		}
 		if n == 0 {
 			return 0, 0, nil, errors.New("wayland socket closed")
 		}
-		w.rxBuf = append(w.rxBuf, tmp[:n]...)
+		w.rxBuf = append(w.rxBuf, w.rxTmp[:n]...)
 	}
 }
 
@@ -220,12 +274,6 @@ func (w *waylandBackend) roundtrip(timeout time.Duration, onEvent func(objID uin
 		objID, op, body, err := w.nextEvent(deadline)
 		if err != nil {
 			return err
-		}
-		if objID == 1 && op == 0 { // wl_display.error
-			errObj, rest, _ := wlReadUint32(body)
-			errCode, rest, _ := wlReadUint32(rest)
-			errMsg, _, _ := wlReadString(rest)
-			return fmt.Errorf("wayland protocol error on obj %d code %d: %s", errObj, errCode, errMsg)
 		}
 		if objID == cbID && op == 0 { // wl_callback.done
 			return nil
@@ -247,6 +295,7 @@ func (w *waylandBackend) ensureConn() error {
 	}
 	w.conn = c
 	w.nextID = 1
+	w.freeIDs = nil
 
 	regID := w.allocID()
 	// wl_display(1).get_registry(op=1, registry=regID)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"os"
 	"syscall"
 	"time"
@@ -171,6 +172,12 @@ func (w *waylandBackend) ensureDMABufSlotLocked(display int, fourcc, fw, fh uint
 	}
 	slot.handle = create.handle
 	slot.stride = create.pitch
+	needBytes := uint64(slot.stride) * uint64(fh)
+	if fw == 0 || fh == 0 || uint64(slot.stride) < uint64(fw)*4 ||
+		needBytes == 0 || needBytes > math.MaxInt32 ||
+		create.size < needBytes || create.size > math.MaxInt32 {
+		return nil, fmt.Errorf("invalid drm dumb buffer geometry: %dx%d pitch=%d size=%d", fw, fh, slot.stride, create.size)
+	}
 
 	prime := drmPrimeHandle{handle: create.handle, flags: drmCloexec | drmRdwr}
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, drmFile.Fd(), drmIoctlPrimeHandleToFD, uintptr(unsafe.Pointer(&prime))); errno != 0 {
@@ -187,7 +194,7 @@ func (w *waylandBackend) ensureDMABufSlotLocked(display int, fourcc, fw, fh uint
 		return nil, fmt.Errorf("mmap dumb buffer: %w", err)
 	}
 	slot.mem = mem
-	slot.scratch = make([]byte, int(slot.stride)*int(fh))
+	slot.scratch = make([]byte, int(needBytes))
 
 	// zwp_linux_dmabuf_v1.create_params(op=1: params_id)
 	paramsID := w.allocID()
