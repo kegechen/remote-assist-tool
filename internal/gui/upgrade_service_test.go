@@ -1,9 +1,11 @@
 package gui
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDetectServiceIdentity(t *testing.T) {
@@ -200,5 +202,119 @@ func TestParseServiceCodeAcceptsReusedCode(t *testing.T) {
 	}
 	if _, ok := parseServiceCode(`{"code":""}`, 101, 100); ok {
 		t.Fatal("empty code must not be accepted")
+	}
+}
+
+// TestRestartServiceForUpgradeWindowsFullRestartAndFallback 验证 Windows 服务模式升级通过过渡通道
+// 优先执行完整 sc stop → sc start（让 Session 0 父进程一并退出释放旧 exe 占用，无需重启后删除）；
+// 若 sc stop 失败且服务仍运行，则降级回仅杀旧子进程由 SCM 监管重拉。
+func TestRestartServiceForUpgradeWindowsFullRestartAndFallback(t *testing.T) {
+	svc := &serviceIdentity{OS: "windows", Name: "RemoteAssistShare"}
+
+	// 1) 正常路径：sc stop → query STOP_PENDING → query STOPPED → sc start → query START_PENDING → query RUNNING。
+	// 严格验证 STOP_PENDING 绝不会被误判为已停止而提前发 sc start。
+	client, srv := newFakeClient()
+	defer client.Close()
+	remote := &fakeRemote{}
+	phase := "running"
+	stopQueries := 0
+	startQueries := 0
+	remote.serve(srv, func(name string, argv []string) (string, string) {
+		if name != "exec" || len(argv) < 2 {
+			return "", "unexpected"
+		}
+		if argv[0] == "sc.exe" {
+			switch argv[1] {
+			case "stop":
+				phase = "stop_pending"
+				return execResult(""), ""
+			case "start":
+				if phase != "stopped" {
+					return "", "ERROR_SERVICE_ALREADY_RUNNING (still " + phase + ")"
+				}
+				phase = "start_pending"
+				return execResult(""), ""
+			case "query":
+				switch phase {
+				case "stop_pending":
+					stopQueries++
+					if stopQueries >= 2 {
+						phase = "stopped"
+						return execResult("STATE              : 1  STOPPED\n"), ""
+					}
+					return execResult("STATE              : 3  STOP_PENDING\n"), ""
+				case "stopped":
+					return execResult("STATE              : 1  STOPPED\n"), ""
+				case "start_pending":
+					startQueries++
+					if startQueries >= 2 {
+						phase = "running"
+						return execResult("STATE              : 4  RUNNING\n"), ""
+					}
+					return execResult("STATE              : 2  START_PENDING\n"), ""
+				default:
+					return execResult("STATE              : 4  RUNNING\n"), ""
+				}
+			}
+		}
+		return "", "unexpected cmd " + strings.Join(argv, " ")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := restartServiceForUpgrade(ctx, client, svc, 4242); err != nil {
+		t.Fatalf("完整重启应等待 STOP_PENDING/START_PENDING 过渡态并成功: %v", err)
+	}
+	if stopQueries < 2 || startQueries < 2 {
+		t.Fatalf("未完整轮询过渡态: stopQueries=%d startQueries=%d", stopQueries, startQueries)
+	}
+	var sawStop, sawStart, sawKill bool
+	for _, c := range remote.snapshot() {
+		cmd := strings.Join(c.Argv, " ")
+		if cmd == "sc.exe stop RemoteAssistShare" {
+			sawStop = true
+		}
+		if cmd == "sc.exe start RemoteAssistShare" {
+			sawStart = true
+		}
+		if strings.HasPrefix(cmd, "taskkill ") {
+			sawKill = true
+		}
+	}
+	if !sawStop || !sawStart || sawKill {
+		t.Fatalf("Windows 过渡通道重启应走完整 stop+start 而非 taskkill: stop=%v start=%v kill=%v", sawStop, sawStart, sawKill)
+	}
+
+	// 2) 降级路径：sc stop 被拒且服务仍运行 → 降级为 taskkill 结束旧子进程由监管重拉。
+	client2, srv2 := newFakeClient()
+	defer client2.Close()
+	remote2 := &fakeRemote{}
+	remote2.serve(srv2, func(name string, argv []string) (string, string) {
+		if name != "exec" || len(argv) < 2 {
+			return "", "unexpected"
+		}
+		if argv[0] == "sc.exe" {
+			if argv[1] == "stop" {
+				return "", "access denied"
+			}
+			if argv[1] == "query" {
+				return execResult("STATE              : 4  RUNNING\n"), ""
+			}
+		}
+		if argv[0] == "taskkill" {
+			return execResult(""), ""
+		}
+		return "", "unexpected cmd " + strings.Join(argv, " ")
+	})
+	if err := restartServiceForUpgrade(ctx, client2, svc, 4242); err != nil {
+		t.Fatalf("stop 失败时应平滑降级为杀子进程重启: %v", err)
+	}
+	sawKill = false
+	for _, c := range remote2.snapshot() {
+		if len(c.Argv) > 0 && c.Argv[0] == "taskkill" {
+			sawKill = true
+		}
+	}
+	if !sawKill {
+		t.Fatal("降级路径应调用 taskkill 结束旧子进程")
 	}
 }

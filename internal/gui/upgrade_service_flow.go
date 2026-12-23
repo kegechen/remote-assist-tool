@@ -211,9 +211,13 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 		return
 	}
 
-	// 3) 结束旧服务子进程，让服务监管（SCM / systemd）立刻从原路径拉起新版。服务本身
-	//    不进入 STOPPED，控制通道由过渡 share 持有。systemd 的 unit 主进程就是 share，
-	//    旧 share 的 PID 要现查（probe.PID 在升级时刻可能已被服务重启换过人）。
+	// 3) 重启服务以加载新版本：
+	//    - Windows：此时控制通道已切至独立过渡 share（不随服务停止而断），优先走完整
+	//      stop → start 让 SCM 宿主父进程与 share 子进程一并退出并以新版重启，彻底释放旧 exe
+	//      的映像映射，收尾时即可当场秒删 plan.backup（无需登记系统重启后删除）；若权限不足
+	//      无法停服务，自动降级为仅结束旧子进程由监管重拉。
+	//    - Linux：systemd unit 以普通用户运行无 systemctl restart 权限，结束主进程由
+	//      Restart=always 拉起新版。
 	oldServicePID := probe.PID
 	if svc.OS == "linux" {
 		if pid, pidErr := linuxMainPID(ctx, client, svc); pidErr == nil {
@@ -221,7 +225,7 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 		}
 	}
 	s.upgradeProgress("正在重启服务 " + svc.Name)
-	if err := restartServiceChild(ctx, client, svc, oldServicePID); err != nil {
+	if err := restartServiceForUpgrade(ctx, client, svc, oldServicePID); err != nil {
 		msg := "重启服务失败: " + err.Error()
 		note, reconnectedOld := s.rollbackServiceUpgrade(client, svc, plan, oldCode, oldServer, oldNoAuth, oldMinProto, defaultServer)
 		if reconnectedOld {
@@ -287,13 +291,14 @@ func (s *Server) handleServiceUpgrade(ctx context.Context, w http.ResponseWriter
 	}
 	connectedToController = false
 
-	// 5) 收尾：结束过渡 share，清理旧 exe 备份。Windows 上服务监管进程还映射着旧映像时
-	//    备份删不掉，登记为重启后删除。
-	s.upgradeProgress("正在结束过渡 share")
+	// 5) 收尾：优雅结束过渡 share 并等其退出（释放暂存目录内候选 exe 与日志句柄），
+	//    再清理旧 exe 备份；完整重启服务后旧 exe 已无任何进程映射，可当场秒删。
+	//    使用已安装到原路径的 svc.ExePath 执行辅助命令，避免占用暂存目录中的 candidate。
+	s.upgradeProgress("正在结束过渡 share 并清理旧文件")
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	_ = killRemotePID(cleanCtx, client, probe.OS, controllerPIDValue)
-	controllerDone = true // 已主动结束，defer 不再重复
-	cleanupNote := removeBackupBestEffort(cleanCtx, client, svc, candidate, plan.backup)
+	stopRemoteProcessGraceful(cleanCtx, client, probe.OS, svc.ExePath, controllerPIDValue, candidate)
+	controllerDone = true // 已主动结束，defer 只负责删净 upgradeDir
+	cleanupNote := removeBackupBestEffort(cleanCtx, client, svc, svc.ExePath, plan.backup)
 	cancel()
 
 	s.mu.Lock()
@@ -393,6 +398,43 @@ func startServiceTransition(ctx context.Context, client *MCPClient, probe remote
 		return err
 	}
 	return nil
+}
+
+// restartServiceForUpgrade 在已切换至过渡 share 后重启目标服务：
+// Windows 优先执行完整 stop → start，让 Session 0 的 SCM 宿主进程与 share 子进程同时退出并
+// 加载新版本 exe，彻底释放旧 exe 备份的映像占用（不再需要登记系统重启后删除）；
+// 若 stop 失败（例如极端环境下非管理员/受限权限），平滑降级为仅结束旧子进程由监管重拉。
+// Linux 仍采用结束主进程由 systemd Restart=always 拉起。
+func restartServiceForUpgrade(ctx context.Context, client *MCPClient, svc *serviceIdentity, probePID int) error {
+	if svc.OS == "windows" {
+		if err := stopServiceForUpgrade(ctx, client, svc); err == nil {
+			return startServiceForUpgrade(ctx, client, svc)
+		}
+		// stop 失败时降级：单次复查服务状态，若已停则直接拉起，否则仅结束旧子进程由 SCM 监管重拉。
+		if waitServiceState(ctx, client, svc, false, 0) == nil {
+			return startServiceForUpgrade(ctx, client, svc)
+		}
+		return restartServiceChild(ctx, client, svc, probePID)
+	}
+	return restartServiceChild(ctx, client, svc, probePID)
+}
+
+// stopRemoteProcessGraceful 优先通过已安装的新版二进制发送优雅退出信号并等待进程退出，
+// 携带 expectedExe 防止 PID 复用误杀；失败时（如旧版不支持 stop-pid）无缝回落到 killRemotePID。
+func stopRemoteProcessGraceful(ctx context.Context, client *MCPClient, remoteOS, helperExe string, pid int, expectedExe string) {
+	if pid <= 1 {
+		return
+	}
+	if remoteOS == "windows" && helperExe != "" {
+		args := []string{helperExe, "upgrade-finalize", "--action", "stop-pid", "--pid", strconv.Itoa(pid)}
+		if expectedExe != "" {
+			args = append(args, "--expected-exe", expectedExe)
+		}
+		if _, err := execRemoteTimeout(ctx, client, args, 20000); err == nil {
+			return
+		}
+	}
+	_ = killRemotePID(ctx, client, remoteOS, pid)
 }
 
 // restartServiceChild 结束旧的服务子进程，让服务监管立刻从原路径拉起新版：
@@ -533,10 +575,10 @@ func replaceServiceExecutable(ctx context.Context, client *MCPClient, svc *servi
 	return nil
 }
 
-// restoreServiceFile 只恢复旧可执行文件，不动服务状态。
+// restoreServiceFile 只恢复旧可执行文件，不动服务状态；恢复成功后顺手清理残留的 plan.failed。
 func restoreServiceFile(ctx context.Context, client *MCPClient, svc *serviceIdentity, plan serviceUpgradePlan) error {
 	if svc.OS == "windows" {
-		script := "if (Test-Path -LiteralPath (($value -split \"`n\")[1])) { if (Test-Path -LiteralPath (($value -split \"`n\")[0])) { Move-Item -LiteralPath (($value -split \"`n\")[0]) -Destination (($value -split \"`n\")[2]) -Force }; Move-Item -LiteralPath (($value -split \"`n\")[1]) -Destination (($value -split \"`n\")[0]) -Force }"
+		script := "if (Test-Path -LiteralPath (($value -split \"`n\")[1])) { if (Test-Path -LiteralPath (($value -split \"`n\")[0])) { Move-Item -LiteralPath (($value -split \"`n\")[0]) -Destination (($value -split \"`n\")[2]) -Force }; Move-Item -LiteralPath (($value -split \"`n\")[1]) -Destination (($value -split \"`n\")[0]) -Force; if (Test-Path -LiteralPath (($value -split \"`n\")[2])) { Remove-Item -LiteralPath (($value -split \"`n\")[2]) -Force -ErrorAction SilentlyContinue } }"
 		if _, err := execRemoteTimeout(ctx, client, []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
 			windowsPowerShellArgScript(svc.ExePath+"\n"+plan.backup+"\n"+plan.failed, script)}, 60000); err != nil {
 			return fmt.Errorf("恢复旧可执行文件失败: %w", err)
@@ -544,7 +586,7 @@ func restoreServiceFile(ctx context.Context, client *MCPClient, svc *serviceIden
 		return nil
 	}
 	if _, err := execRemoteTimeout(ctx, client, []string{"sh", "-c",
-		`if [ -f "$1" ]; then mv -f "$1" "$0"; fi`, plan.svc.ExePath, plan.backup, plan.failed}, 60000); err != nil {
+		`if [ -f "$1" ]; then mv -f "$1" "$0"; fi; rm -f "$2"`, plan.svc.ExePath, plan.backup, plan.failed}, 60000); err != nil {
 		return fmt.Errorf("恢复旧可执行文件失败: %w", err)
 	}
 	return nil
@@ -601,12 +643,29 @@ func (s *Server) rollbackServiceUpgrade(client *MCPClient, svc *serviceIdentity,
 		// 先记下回滚目标：即使这次立即回连失败，过渡 share 被结束后 guardLoop 也会
 		// 按它重试恢复后的服务 share，而不是撞向已经退出的过渡 share。
 		s.setReconnectTarget(oldCode, oldServer)
-		if meta, err := reconnectPeer(rbCtx, client, oldCode, oldServer, oldNoAuth, oldMinProto); err != nil {
-			errs = append(errs, "用原协助码回连失败: "+err.Error())
-		} else {
-			// 通道已回到旧 share：自动重连目标也要跟着回去，否则下次断线会连过渡 share。
-			reconnectedOld = true
-			s.setLiveTarget(oldCode, oldServer, meta)
+		// 服务刚拉起时 share 子进程尚需数秒完成 relay 注册，对回连做短窗口退避重试避免误报失败。
+		retryDeadline := time.Now().Add(20 * time.Second)
+		var lastErr error
+		for {
+			meta, err := reconnectPeer(rbCtx, client, oldCode, oldServer, oldNoAuth, oldMinProto)
+			if err == nil {
+				// 通道已回到旧 share：自动重连目标也要跟着回去，否则下次断线会连过渡 share。
+				reconnectedOld = true
+				s.setLiveTarget(oldCode, oldServer, meta)
+				lastErr = nil
+				break
+			}
+			lastErr = err
+			if time.Now().After(retryDeadline) || rbCtx.Err() != nil {
+				break
+			}
+			select {
+			case <-rbCtx.Done():
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+		if lastErr != nil {
+			errs = append(errs, "用原协助码回连失败: "+lastErr.Error())
 		}
 	}
 	if len(errs) == 0 {
@@ -615,10 +674,11 @@ func (s *Server) rollbackServiceUpgrade(client *MCPClient, svc *serviceIdentity,
 	return "；回滚也失败: " + strings.Join(errs, "；") + "。请手动检查服务状态与可执行文件", reconnectedOld
 }
 
-// removeWithRetryRemote 删除远端文件，Windows 用 PowerShell 重试（文件可能被扫描占用）。
+// removeWithRetryRemote 删除远端文件，Windows 用 PowerShell 重试（文件可能被扫描占用）；
+// 目标已不存在直接返回成功，避免空转 5 秒并触发误报。
 func removeWithRetryRemote(ctx context.Context, client *MCPClient, remoteOS, path string) error {
 	if remoteOS == "windows" {
-		script := "for ($i=0; $i -lt 20; $i++) { try { Remove-Item -LiteralPath $value -Force -ErrorAction Stop; exit 0 } catch { Start-Sleep -Milliseconds 250 } }; exit 1"
+		script := "for ($i=0; $i -lt 20; $i++) { if (-not (Test-Path -LiteralPath $value)) { exit 0 }; try { Remove-Item -LiteralPath $value -Force -ErrorAction Stop; exit 0 } catch { Start-Sleep -Milliseconds 250 } }; exit 1"
 		_, err := execRemoteTimeout(ctx, client, []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
 			windowsPowerShellArgScript(path, script)}, 30000)
 		return err

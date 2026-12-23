@@ -1171,8 +1171,11 @@ func (s *Server) executeProbedUpgrade(ctx context.Context, w http.ResponseWriter
 
 	var killErr error
 	if probe.OS == "windows" {
-		s.upgradeProgress("新通道验证成功，正在终止 old 并清理备份")
-		_, killErr = execRemote(ctx, client, []string{remoteBinary, "upgrade-finalize", "--action", "commit", "--old-pid", strconv.Itoa(probe.PID), "--backup", backupPath})
+		s.upgradeProgress("新通道验证成功，正在通知 old 优雅退出并清理旧文件")
+		// 用已安装到原路径的 probe.Exe 执行 commit（不占用暂存目录里的 remoteBinary），
+		// 传 --target 与 --backup 供映像路径校验防 PID 复用误杀，通知 old 优雅退出后秒删备份与暂存目录。
+		_, killErr = execRemote(ctx, client, []string{probe.Exe, "upgrade-finalize", "--action", "commit",
+			"--old-pid", strconv.Itoa(probe.PID), "--target", probe.Exe, "--backup", backupPath, "--cleanup-dir", upgradeDir})
 	} else {
 		s.upgradeProgress("新通道验证成功，正在原子替换原文件")
 		if _, err := execRemote(ctx, client, []string{remoteBinary, "upgrade-finalize", "--source", remoteBinary, "--target", probe.Exe}); err != nil {
@@ -1187,6 +1190,8 @@ func (s *Server) executeProbedUpgrade(ctx context.Context, w http.ResponseWriter
 			return
 		}
 		_, killErr = execRemote(ctx, client, []string{"kill", "-TERM", strconv.Itoa(probe.PID)})
+		// Linux 允许删除已打开的日志文件，提交后直接清净升级暂存目录。
+		_ = removeRemoteUpgradeDir(ctx, client, probe.OS, upgradeDir)
 	}
 	committed = true // new share 已接管、原文件已替换/old 已终止，不再回滚，跳过 defer 还原
 	s.mu.Lock()

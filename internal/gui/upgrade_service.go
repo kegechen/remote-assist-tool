@@ -133,6 +133,24 @@ func serviceStateAnswer(svc *serviceIdentity, res remoteExecResult, err error) b
 	return svc.OS == "linux" && strings.TrimSpace(res.Stdout) != ""
 }
 
+// serviceMatchesState 严格判断服务是否已到达目标终态：
+// Windows 上 STOP_PENDING / START_PENDING 是过渡态：等待停止（wantActive=false）必须看到 STOPPED，
+// 等待启动（wantActive=true）必须看到 RUNNING，绝不能把 STOP_PENDING 误判为已停止而提前 sc start。
+func serviceMatchesState(svc *serviceIdentity, res remoteExecResult, wantActive bool) bool {
+	text := res.Stdout
+	if svc.OS == "windows" {
+		if wantActive {
+			return strings.Contains(text, "RUNNING")
+		}
+		return strings.Contains(text, "STOPPED")
+	}
+	st := strings.TrimSpace(text)
+	if wantActive {
+		return st == "active"
+	}
+	return st == "inactive" || st == "failed" || st == "dead"
+}
+
 // waitServiceState 轮询直到服务到达期望状态或超时。wantActive=false 表示等它停下。
 func waitServiceState(ctx context.Context, client *MCPClient, svc *serviceIdentity, wantActive bool, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
@@ -146,7 +164,7 @@ func waitServiceState(ctx context.Context, client *MCPClient, svc *serviceIdenti
 		last = res
 		// Linux 的 is-active 在 inactive/failed 时退出码非零（3/4），状态仍打印在 stdout 上。
 		// 不能因为它返回非零就当查询失败，否则「等它停下」永远等不到。
-		if serviceStateAnswer(svc, res, err) && serviceActive(svc, res) == wantActive {
+		if serviceStateAnswer(svc, res, err) && serviceMatchesState(svc, res, wantActive) {
 			return nil
 		}
 		if time.Now().After(deadline) {
