@@ -1,7 +1,7 @@
 // Package androidshare 实现 Android 原生被协助端（share）的 Go 协议宿主：
-// 复用 internal/client（TCP/TLS + QUIC 自动竞速）、internal/proto（E2EE v2/v3）、
-// internal/agent.Daemon 与 internal/agent/tools 原生文件/终端工具，并通过轻量化
-// PlatformCallbacks 桥接 Android 侧 MediaProjection/MediaCodec 投屏与 AccessibilityService 触控。
+// 复用 internal/directory（官方签名节点列表自动选优）、internal/client（TCP/TLS + QUIC 自动竞速）、
+// internal/proto（E2EE v2/v3）、internal/agent.Daemon 与 internal/agent/tools 原生文件/终端工具，
+// 并通过 PlatformCallbacks 桥接 Android 侧 MediaProjection/MediaCodec（H.265/H.264/JPEG）投屏与无障碍触控。
 package androidshare
 
 import (
@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,7 +28,6 @@ import (
 )
 
 const (
-	defaultRelayAddr       = "ws-c.ifly.qzz.io:8443"
 	defaultHeartbeatPeriod = 25 * time.Second
 	defaultRegisterTimeout = 15 * time.Second
 	defaultReadIdleTimeout = 90 * time.Second
@@ -47,9 +47,9 @@ type Policy struct {
 	AllowPTY       bool `json:"allow_pty"`
 }
 
-// Config Android 共享端启动配置。
+// Config Android 共享端启动配置。ServerAddr 留空时自动从官方节点列表测速选优。
 type Config struct {
-	ServerAddr   string `json:"server_addr"`
+	ServerAddr   string `json:"server_addr,omitempty"`
 	Transport    string `json:"transport,omitempty"` // auto / tcp / quic
 	UseTLS       *bool  `json:"use_tls,omitempty"`
 	InsecureSkip *bool  `json:"insecure_skip,omitempty"`
@@ -70,6 +70,7 @@ type StatusSnapshot struct {
 	ExpiresAt    int64  `json:"expires_at,omitempty"`
 	CodeSticky   bool   `json:"code_sticky,omitempty"`
 	Server       string `json:"server,omitempty"`
+	NodeLabel    string `json:"node_label,omitempty"`
 	Transport    string `json:"transport,omitempty"`
 	PeerJoined   bool   `json:"peer_joined"`
 	PeerHost     string `json:"peer_host,omitempty"`
@@ -106,6 +107,8 @@ type RelayConn interface {
 	SupportsDatagram() bool
 	StartHeartbeatLoop(interval time.Duration)
 	TransportName() string
+	ServerAddr() string
+	NodeLabel() string
 	Close()
 }
 
@@ -115,6 +118,8 @@ type Dialer func(ctx context.Context, cfg Config) (RelayConn, error)
 type clientRelayConn struct {
 	c         *client.Client
 	transport string
+	addr      string
+	label     string
 }
 
 func (r *clientRelayConn) SendMessage(msgType proto.MessageType, payload interface{}) error {
@@ -141,56 +146,18 @@ func (r *clientRelayConn) StartHeartbeatLoop(interval time.Duration) {
 	r.c.StartHeartbeatLoop(interval)
 }
 
-func (r *clientRelayConn) TransportName() string {
-	return r.transport
-}
-
-func (r *clientRelayConn) Close() {
-	r.c.Close()
-}
+func (r *clientRelayConn) TransportName() string { return r.transport }
+func (r *clientRelayConn) ServerAddr() string    { return r.addr }
+func (r *clientRelayConn) NodeLabel() string     { return r.label }
+func (r *clientRelayConn) Close()                { r.c.Close() }
 
 func defaultDialer(ctx context.Context, cfg Config) (RelayConn, error) {
-	useTLS := true
-	if cfg.UseTLS != nil {
-		useTLS = *cfg.UseTLS
+	explicit := strings.TrimSpace(cfg.ServerAddr)
+	if explicit != "" && !isLegacyWSRelayHost(explicit) {
+		return dialSingleRelay(ctx, cfg, explicit, explicit)
 	}
-	insecure := true
-	if cfg.InsecureSkip != nil {
-		insecure = *cfg.InsecureSkip
-	}
-	transport := strings.TrimSpace(cfg.Transport)
-	if transport == "" || !client.ValidTransport(transport) {
-		transport = client.TransportAuto
-	}
-	addr := client.NormalizeServerAddr(strings.TrimSpace(cfg.ServerAddr))
-	c := client.NewClient(&client.Config{
-		ServerAddr:   addr,
-		UseTLS:       useTLS,
-		InsecureSkip: insecure,
-		P2PMode:      "disabled",
-		MinProto:     cfg.MinProto,
-		Transport:    transport,
-	})
-	stopWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			c.Close()
-		case <-stopWatch:
-		}
-	}()
-	err := c.Connect()
-	close(stopWatch)
-	if err != nil {
-		c.Close()
-		return nil, err
-	}
-	// 无副作用检查底层连接是否支持 QUIC 数据报，准确标记实际传输协议。
-	tName := "tcp"
-	if c.SupportsDatagram() {
-		tName = "quic"
-	}
-	return &clientRelayConn{c: c, transport: tName}, nil
+	cands := loadDirectoryCandidates(ctx, cfg.DataDir)
+	return raceDialCandidates(ctx, cfg, cands)
 }
 
 type desktopFrameItem struct {
@@ -233,6 +200,7 @@ type Host struct {
 	expiresAt    int64
 	codeSticky   bool
 	server       string
+	nodeLabel    string
 	transport    string
 	clientID     string
 	peerJoined   bool
@@ -259,10 +227,12 @@ type Host struct {
 	activeStream *activeDesktopStream
 }
 
-// NewHost 创建 Android 共享宿主实例。dialer 传 nil 时使用默认 internal/client 拨号器。
+// NewHost 创建 Android 共享宿主实例。dialer 传 nil 时使用默认自动选节点拨号器。
 func NewHost(cfg Config, cb PlatformCallbacks, dialer Dialer) *Host {
-	if strings.TrimSpace(cfg.ServerAddr) == "" {
-		cfg.ServerAddr = defaultRelayAddr
+	cfg.ServerAddr = strings.TrimSpace(cfg.ServerAddr)
+	if isLegacyWSRelayHost(cfg.ServerAddr) {
+		// 兼容旧配置残留的 WebSocket 反代地址，自动切回官方节点自动选优模式
+		cfg.ServerAddr = ""
 	}
 	if strings.TrimSpace(cfg.HostName) == "" {
 		cfg.HostName = "android@Device"
@@ -285,7 +255,7 @@ func NewHost(cfg Config, cb PlatformCallbacks, dialer Dialer) *Host {
 	}
 }
 
-// Start 异步启动共享循环（连接 Relay、注册协助码、等待协助端接入并自动重连）。
+// Start 异步启动共享循环（自动选节点连接 Relay、注册协助码、等待协助端接入并自动重连）。
 func (h *Host) Start() error {
 	h.mu.Lock()
 	if h.running {
@@ -302,7 +272,13 @@ func (h *Host) Start() error {
 	h.state = "connecting"
 	h.cancel = cancel
 	h.doneCh = doneCh
-	h.server = client.NormalizeServerAddr(strings.TrimSpace(h.cfg.ServerAddr))
+	if h.cfg.ServerAddr != "" {
+		h.server = client.NormalizeServerAddr(h.cfg.ServerAddr)
+		h.nodeLabel = h.server
+	} else {
+		h.server = ""
+		h.nodeLabel = "自动选优中..."
+	}
 	h.mu.Unlock()
 
 	h.emitState("connecting", "")
@@ -359,6 +335,10 @@ func (h *Host) SetPolicy(p Policy) {
 	} else if prev.AllowPTY && !p.AllowPTY {
 		h.cancelCallsByCategory("pty")
 	}
+	if prev != p {
+		h.emitAudit("info", fmt.Sprintf("权限已更新: 屏幕=%v 触控=%v 文件=%v 写入=%v 终端=%v",
+			p.ScreenEnabled, p.ControlEnabled, p.FilesEnabled, p.AllowWrite, p.ExecEnabled))
+	}
 }
 
 // Policy 返回当前策略快照。
@@ -386,8 +366,8 @@ func (h *Host) ScreenSize() (int, int) {
 	return h.screenW, h.screenH
 }
 
-// PushDesktopFrame 接收 Android MediaCodec 输出的 Annex-B H.264（或 JPEG）帧并投递至活跃桌面流。
-// 队列满时按低延迟语义丢弃最旧帧，并在发生 H.264 丢帧时主动请求补关键帧防止参考链断裂花屏。
+// PushDesktopFrame 接收 Android MediaCodec 输出的 Annex-B H.265/H.264（或 JPEG）帧并投递至活跃桌面流。
+// 队列满时按低延迟语义丢弃最旧帧，并在发生视频非关键帧丢帧时主动请求补关键帧防止参考链断裂花屏。
 func (h *Host) PushDesktopFrame(codec, flags uint8, canvasW, canvasH, screenW, screenH uint16, payload []byte) bool {
 	if len(payload) == 0 {
 		return false
@@ -412,25 +392,25 @@ func (h *Host) PushDesktopFrame(codec, flags uint8, canvasW, canvasH, screenW, s
 		screenH: screenH,
 		payload: cp,
 	}
+	isVideoCodec := codec == tools.DesktopCodecH264 || codec == tools.DesktopCodecH265
 	select {
 	case st.ch <- item:
 		return true
 	default:
-		// 丢弃最旧帧，保最新低延迟画面；若为 H.264 非关键帧链路断裂则立即请求补 IDR。
 		droppedOld := false
 		select {
 		case <-st.ch:
 			droppedOld = true
 		default:
 		}
-		if droppedOld && codec == tools.DesktopCodecH264 && (flags&tools.DesktopFlagKeyframe) == 0 && h.cb != nil {
+		if droppedOld && isVideoCodec && (flags&tools.DesktopFlagKeyframe) == 0 && h.cb != nil {
 			h.cb.OnRequestKeyframe()
 		}
 		select {
 		case st.ch <- item:
 			return true
 		default:
-			if codec == tools.DesktopCodecH264 && h.cb != nil {
+			if isVideoCodec && h.cb != nil {
 				h.cb.OnRequestKeyframe()
 			}
 			return false
@@ -448,6 +428,7 @@ func (h *Host) Status() StatusSnapshot {
 		ExpiresAt:    h.expiresAt,
 		CodeSticky:   h.codeSticky,
 		Server:       h.server,
+		NodeLabel:    h.nodeLabel,
 		Transport:    h.transport,
 		PeerJoined:   h.peerJoined,
 		PeerHost:     h.peerHost,
@@ -460,6 +441,20 @@ func (h *Host) Status() StatusSnapshot {
 	return snap
 }
 
+func (h *Host) defaultWorkingDir() string {
+	if h.cfg.FileRoot != "" {
+		if fi, err := os.Stat(h.cfg.FileRoot); err == nil && fi.IsDir() {
+			return h.cfg.FileRoot
+		}
+	}
+	if h.cfg.DataDir != "" {
+		if fi, err := os.Stat(h.cfg.DataDir); err == nil && fi.IsDir() {
+			return h.cfg.DataDir
+		}
+	}
+	return ""
+}
+
 func (h *Host) prepareEnvLocked() {
 	if h.cfg.DataDir != "" {
 		_ = os.MkdirAll(h.cfg.DataDir, 0o700)
@@ -468,6 +463,22 @@ func (h *Host) prepareEnvLocked() {
 	if h.cfg.CacheDir != "" {
 		_ = os.MkdirAll(h.cfg.CacheDir, 0o700)
 		_ = os.Setenv("TMPDIR", h.cfg.CacheDir)
+	}
+	if runtime.GOOS == "android" {
+		curPath := os.Getenv("PATH")
+		if !strings.Contains(curPath, "/system/bin") {
+			if curPath == "" {
+				_ = os.Setenv("PATH", "/system/bin:/system/xbin:/vendor/bin")
+			} else {
+				_ = os.Setenv("PATH", curPath+":/system/bin:/system/xbin:/vendor/bin")
+			}
+		}
+		if os.Getenv("SHELL") == "" {
+			_ = os.Setenv("SHELL", "/system/bin/sh")
+		}
+		if wd := h.defaultWorkingDir(); wd != "" {
+			_ = os.Chdir(wd)
+		}
 	}
 }
 
@@ -550,7 +561,6 @@ func (h *Host) runLoop(ctx context.Context, doneCh chan struct{}) {
 		h.protoVersion = ""
 		h.relayDgram = false
 		h.mu.Unlock()
-		// 仅当本轮确实成功注册并建立连接时才重置退避，避免断网期间卡死在固定短周期重拨。
 		if registeredThisRound {
 			backoff = time.Second
 		}
@@ -559,10 +569,35 @@ func (h *Host) runLoop(ctx context.Context, doneCh chan struct{}) {
 
 func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr error) {
 	h.setState("connecting")
-	conn, err := h.dialer(ctx, h.cfg)
+	// 自动选节点模式下，若此前已有已注册节点，先优先回连同一节点保粘性协助码，失败再全量竞速选新节点。
+	h.mu.Lock()
+	stickyServer := h.server
+	stickyLabel := h.nodeLabel
+	prevCode := h.code
+	h.mu.Unlock()
+
+	var (
+		conn RelayConn
+		err  error
+	)
+	if h.cfg.ServerAddr == "" && stickyServer != "" && prevCode != "" {
+		stickCfg := h.cfg
+		stickCfg.ServerAddr = stickyServer
+		stickCtx, stickCancel := context.WithTimeout(ctx, 5*time.Second)
+		conn, err = h.dialer(stickCtx, stickCfg)
+		stickCancel()
+		if err != nil && ctx.Err() == nil {
+			h.emitAudit("info", fmt.Sprintf("原节点 %s 暂不可达，自动重选最优节点...", fallbackStr(stickyLabel, stickyServer)))
+			// 不提前清空 h.code/h.reuseToken，待真正连上不同节点后再清空（短暂断网连回原节点可保留粘性码）。
+			conn, err = h.dialer(ctx, h.cfg)
+		}
+	} else {
+		conn, err = h.dialer(ctx, h.cfg)
+	}
 	if err != nil {
 		return false, fmt.Errorf("连接中继失败: %w", err)
 	}
+
 	h.mu.Lock()
 	if ctx.Err() != nil {
 		h.mu.Unlock()
@@ -571,9 +606,23 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 	}
 	h.conn = conn
 	h.transport = conn.TransportName()
+	if addr := conn.ServerAddr(); addr != "" {
+		if h.server != "" && h.server != addr {
+			h.code = ""
+			h.reuseToken = ""
+		}
+		h.server = addr
+	}
+	if lbl := conn.NodeLabel(); lbl != "" {
+		h.nodeLabel = lbl
+	} else if h.server != "" {
+		h.nodeLabel = h.server
+	}
 	reqCode := h.code
 	reuseToken := h.reuseToken
 	clientID := h.clientID
+	curServer := h.server
+	curLabel := h.nodeLabel
 	h.mu.Unlock()
 
 	defer func() {
@@ -653,11 +702,12 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 		"code":        regResp.Code,
 		"expires_at":  regResp.ExpiresAt,
 		"code_sticky": regResp.CodeSticky,
-		"server":      h.server,
+		"server":      curServer,
+		"node_label":  curLabel,
 		"transport":   conn.TransportName(),
 	})
 	h.emitState("waiting", "")
-	h.emitAudit("info", fmt.Sprintf("已注册协助码 %s（%s · %s）", regResp.Code, h.server, conn.TransportName()))
+	h.emitAudit("info", fmt.Sprintf("已注册协助码 %s（%s · %s）", regResp.Code, fallbackStr(curLabel, curServer), strings.ToUpper(conn.TransportName())))
 
 	// 主消息读循环
 	for {
@@ -671,7 +721,6 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 		}
 		switch m.Type {
 		case proto.MsgHeartbeat:
-			// 保活响应
 		case proto.MsgSessionReady:
 			var ready proto.SessionReady
 			if err := proto.DecodePayload(m, &ready); err != nil {
@@ -681,7 +730,6 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 			h.peerJoined = true
 			h.peerHost = ready.PeerHost
 			h.peerVersion = ready.PeerVersion
-			// 按本轮 SessionReady 显式复位 relayDgram，防止上一轮 QUIC 协助端状态污染下一轮 TCP 协助端。
 			h.relayDgram = ready.Datagram && conn.SupportsDatagram()
 			h.state = "connected"
 			h.mu.Unlock()
@@ -736,7 +784,6 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 				h.emitAudit("warn", "中继错误: "+em.Message)
 			}
 		default:
-			// 忽略扩展消息
 		}
 	}
 }
@@ -817,11 +864,10 @@ func (h *Host) handleToolHello(ctx context.Context, conn RelayConn, msg *proto.M
 	sess := proto.Session{
 		Key:          proto.DeriveSessionKey(code, ack.NonceB64, hello.NonceB64, negVer),
 		Version:      negVer,
-		StreamLanes:  false, // 单连接传输，严禁开启双 lane 避免 AAD 不一致
+		StreamLanes:  false,
 		DeskDatagram: useDgram,
 	}
 
-	// 先创建/轮换 daemon 再发送 HelloAck，避免紧随而来的 MsgToolReq 丢失。
 	h.ensureDaemon(ctx, conn, sess)
 
 	if err := conn.SendMessage(proto.MsgToolHelloAck, &ack); err != nil {
@@ -893,6 +939,92 @@ func (h *Host) stopDaemon() {
 	}
 }
 
+// resolveAndroidLogicalPath 将控制端发来的逻辑路径（如 "/"、"."、"/DCIM"、"/sdcard/Download"）
+// 透明映射到 FileRoot（/storage/emulated/0）内，同时保持 ".." 越权检查交由 Sandbox.ResolvePath 拦截。
+func resolveAndroidLogicalPath(rawPath, fileRoot string) string {
+	root := filepath.Clean(fileRoot)
+	p := strings.TrimSpace(rawPath)
+	if p == "" || p == "/" || p == "." || p == "./" {
+		return root
+	}
+	// 统一将 Windows 风格反斜杠视作 Unix 路径分隔符（仅在非 Windows 宿主下）
+	norm := strings.ReplaceAll(p, "\\", "/")
+	if norm == "/sdcard" || norm == "/sdcard/" {
+		return root
+	}
+	if strings.HasPrefix(norm, "/sdcard/") {
+		return filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(norm, "/sdcard/")))
+	}
+	// 若已位于 FileRoot 之下，原样交给 Sandbox.ResolvePath 校验
+	rootSlash := filepath.ToSlash(root)
+	if norm == rootSlash || strings.HasPrefix(norm, rootSlash+"/") {
+		return p
+	}
+	// 若控制端从虚拟根 "/" 展开拼出 "/DCIM/Camera" 等路径，映射进 FileRoot；
+	// 仅 ".." 或 "../" 视为越权保留给 Sandbox 拒绝（不误伤 "/..cache" 等合法目录名）。
+	if strings.HasPrefix(norm, "/") {
+		rel := strings.TrimPrefix(norm, "/")
+		if rel == "" {
+			return root
+		}
+		if rel == ".." || strings.HasPrefix(rel, "../") {
+			return p
+		}
+		return filepath.Join(root, filepath.FromSlash(rel))
+	}
+	return filepath.Join(root, filepath.FromSlash(norm))
+}
+
+func rewriteFileToolArgs(raw json.RawMessage, fieldName, fileRoot string) json.RawMessage {
+	if strings.TrimSpace(fileRoot) == "" {
+		return raw
+	}
+	m := map[string]any{}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return raw
+		}
+	}
+	cur, _ := m[fieldName].(string)
+	mapped := resolveAndroidLogicalPath(cur, fileRoot)
+	if mapped == cur && cur != "" {
+		return raw
+	}
+	m[fieldName] = mapped
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return b
+}
+
+func rewriteExecArgs(raw json.RawMessage, defaultCwd string) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var a tools.ExecArgs
+	if err := json.Unmarshal(raw, &a); err != nil || len(a.Argv) == 0 {
+		return raw
+	}
+	changed := false
+	if runtime.GOOS == "android" && (a.Argv[0] == "sh" || a.Argv[0] == "bash" || a.Argv[0] == "/bin/sh" || a.Argv[0] == "/bin/bash") {
+		a.Argv[0] = resolveAndroidShell()
+		changed = true
+	}
+	if (strings.TrimSpace(a.Cwd) == "" || a.Cwd == "/") && defaultCwd != "" {
+		a.Cwd = defaultCwd
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	b, err := json.Marshal(a)
+	if err != nil {
+		return raw
+	}
+	return b
+}
+
 func (h *Host) buildRegistry() *agent.Registry {
 	reg := agent.NewRegistry()
 	fileSb := agent.NewSandbox(agent.SandboxConfig{
@@ -902,51 +1034,62 @@ func (h *Host) buildRegistry() *agent.Registry {
 		DenyExec: []string{"rm", "reboot", "shutdown", "mkfs", "dd"},
 	})
 
-	// 文件与相册工具（受 FilesEnabled / AllowWrite 策略门控；文案包含 "permission denied" 对齐 agent.classifyError）
 	denyFilesErr := errors.New("permission denied: 手机端未开启文件与相册访问权限")
-	reg.Register(h.wrapPolicyTool(tools.NewListDir(fileSb), "files", func(p Policy) error {
+	wrapFile := func(inner agent.Tool, field, category string, check func(Policy) error) agent.Tool {
+		return &policyTool{
+			h:        h,
+			inner:    inner,
+			category: category,
+			check:    check,
+			rewrite: func(raw json.RawMessage) json.RawMessage {
+				return rewriteFileToolArgs(raw, field, h.cfg.FileRoot)
+			},
+		}
+	}
+
+	reg.Register(wrapFile(tools.NewListDir(fileSb), "path", "files", func(p Policy) error {
 		if !p.FilesEnabled {
 			return denyFilesErr
 		}
 		return nil
 	}))
-	reg.Register(h.wrapPolicyTool(tools.NewStat(fileSb), "files", func(p Policy) error {
+	reg.Register(wrapFile(tools.NewStat(fileSb), "path", "files", func(p Policy) error {
 		if !p.FilesEnabled {
 			return denyFilesErr
 		}
 		return nil
 	}))
-	reg.Register(h.wrapPolicyTool(tools.NewReadFile(fileSb), "files", func(p Policy) error {
+	reg.Register(wrapFile(tools.NewReadFile(fileSb), "path", "files", func(p Policy) error {
 		if !p.FilesEnabled {
 			return denyFilesErr
 		}
 		return nil
 	}))
-	reg.Register(h.wrapPolicyTool(tools.NewGlob(fileSb), "files", func(p Policy) error {
+	reg.Register(wrapFile(tools.NewGlob(fileSb), "root", "files", func(p Policy) error {
 		if !p.FilesEnabled {
 			return denyFilesErr
 		}
 		return nil
 	}))
-	reg.Register(h.wrapPolicyTool(tools.NewGrep(fileSb), "files", func(p Policy) error {
+	reg.Register(wrapFile(tools.NewGrep(fileSb), "root", "files", func(p Policy) error {
 		if !p.FilesEnabled {
 			return denyFilesErr
 		}
 		return nil
 	}))
-	reg.Register(h.wrapPolicyTool(tools.NewFileMD5(fileSb), "files", func(p Policy) error {
+	reg.Register(wrapFile(tools.NewFileMD5(fileSb), "path", "files", func(p Policy) error {
 		if !p.FilesEnabled {
 			return denyFilesErr
 		}
 		return nil
 	}))
-	reg.Register(h.wrapPolicyTool(tools.NewTailLog(fileSb), "files", func(p Policy) error {
+	reg.Register(wrapFile(tools.NewTailLog(fileSb), "path", "files", func(p Policy) error {
 		if !p.FilesEnabled {
 			return denyFilesErr
 		}
 		return nil
 	}))
-	reg.Register(h.wrapPolicyTool(tools.NewWriteFile(fileSb), "write", func(p Policy) error {
+	reg.Register(wrapFile(tools.NewWriteFile(fileSb), "path", "write", func(p Policy) error {
 		if !p.FilesEnabled {
 			return denyFilesErr
 		}
@@ -956,13 +1099,21 @@ func (h *Host) buildRegistry() *agent.Registry {
 		return nil
 	}))
 
-	// 终端与进程工具（受 ExecEnabled / AllowPTY 策略门控）
-	reg.Register(h.wrapPolicyTool(tools.NewExec(execSb), "exec", func(p Policy) error {
-		if !p.ExecEnabled {
-			return errors.New("exec_denied: 手机端未开启命令执行权限")
-		}
-		return nil
-	}))
+	// 终端与进程工具（exec 自动适配 Android /system/bin/sh 与工作目录；PTY 带管道交互回退）
+	reg.Register(&policyTool{
+		h:        h,
+		inner:    tools.NewExec(execSb),
+		category: "exec",
+		check: func(p Policy) error {
+			if !p.ExecEnabled {
+				return errors.New("exec_denied: 手机端未开启命令执行权限")
+			}
+			return nil
+		},
+		rewrite: func(raw json.RawMessage) json.RawMessage {
+			return rewriteExecArgs(raw, h.defaultWorkingDir())
+		},
+	})
 	reg.Register(h.wrapPolicyTool(tools.NewProcessList(), "exec", func(p Policy) error {
 		if !p.ExecEnabled {
 			return errors.New("exec_denied: 手机端未开启命令与进程查看权限")
@@ -975,17 +1126,11 @@ func (h *Host) buildRegistry() *agent.Registry {
 		}
 		return nil
 	}))
-	// 内部放行 PTY 工具构造，由外层 wrapPolicyTool 实时检查 ExecEnabled && AllowPTY。
-	for _, pt := range tools.NewPTYTools(tools.PTYDisabled(true)) {
-		reg.Register(h.wrapPolicyTool(pt, "pty", func(p Policy) error {
-			if !p.ExecEnabled || !p.AllowPTY {
-				return errors.New("exec_denied: 手机端未开启交互式终端（PTY）权限")
-			}
-			return nil
-		}))
+	for _, pt := range newAndroidPTYTools(h) {
+		reg.Register(pt)
 	}
 
-	// Android 远程桌面工具（投屏 + 截图 + 触控注入）
+	// Android 远程桌面工具（H.265 / H.264 / JPEG 投屏 + 截图 + 触控注入）
 	reg.Register(&androidScreenCaptureTool{h: h})
 	reg.Register(&androidDesktopStreamTool{h: h})
 	reg.Register(&androidInputTool{h: h})
@@ -1044,6 +1189,7 @@ type policyTool struct {
 	inner    agent.Tool
 	category string
 	check    func(Policy) error
+	rewrite  func(json.RawMessage) json.RawMessage
 }
 
 func (h *Host) wrapPolicyTool(inner agent.Tool, category string, check func(Policy) error) agent.Tool {
@@ -1053,7 +1199,6 @@ func (h *Host) wrapPolicyTool(inner agent.Tool, category string, check func(Poli
 func (t *policyTool) Name() string { return t.inner.Name() }
 
 func (t *policyTool) Run(ctx context.Context, raw json.RawMessage, sink agent.StreamSink) (json.RawMessage, error) {
-	// 先登记可取消上下文，再二次复检策略，彻底消除 SetPolicy TOCTOU 竞态。
 	id, callCtx, cancel := t.h.trackCall(t.category, ctx)
 	defer func() {
 		t.h.untrackCall(id)
@@ -1061,6 +1206,9 @@ func (t *policyTool) Run(ctx context.Context, raw json.RawMessage, sink agent.St
 	}()
 	if err := t.check(t.h.Policy()); err != nil {
 		return nil, err
+	}
+	if t.rewrite != nil {
+		raw = t.rewrite(raw)
 	}
 	return t.inner.Run(callCtx, raw, sink)
 }
@@ -1131,7 +1279,6 @@ func (t *androidScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage,
 
 type androidDesktopStreamArgs struct {
 	tools.DesktopStreamArgs
-	// 兼容可能传递单数 fps / codec 的旧调用方
 	FPS   int    `json:"fps,omitempty"`
 	Codec string `json:"codec,omitempty"`
 }
@@ -1140,6 +1287,8 @@ func selectStreamCodec(codecs []string, legacyCodec string) string {
 	if len(codecs) > 0 {
 		for _, c := range codecs {
 			switch strings.ToLower(strings.TrimSpace(c)) {
+			case "h265", "hevc":
+				return "h265"
 			case "h264", "avc":
 				return "h264"
 			case "jpeg", "mjpeg":
@@ -1148,10 +1297,14 @@ func selectStreamCodec(codecs []string, legacyCodec string) string {
 		}
 		return "jpeg"
 	}
-	if strings.EqualFold(strings.TrimSpace(legacyCodec), "jpeg") {
+	switch strings.ToLower(strings.TrimSpace(legacyCodec)) {
+	case "h265", "hevc":
+		return "h265"
+	case "jpeg", "mjpeg":
 		return "jpeg"
+	default:
+		return "h264"
 	}
-	return "h264"
 }
 
 type androidDesktopStreamTool struct{ h *Host }
@@ -1198,7 +1351,6 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 	}
 	codec := selectStreamCodec(a.Codecs, a.Codec)
 
-	// 替换旧流时立即取消旧流上下文，并通过 streamCtrlMu 串行化启停回调避免代次乱序。
 	t.h.streamCtrlMu.Lock()
 	t.h.streamMu.Lock()
 	prev := t.h.activeStream
@@ -1248,7 +1400,6 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 			if !t.h.Policy().ScreenEnabled {
 				return nil, errors.New("desktop_disabled: 手机端已停止屏幕共享")
 			}
-			// 消费 PLI / 数据报丢帧反馈，主动向硬件编码器请求补关键帧。
 			needKey := false
 			if keyFB != nil && keyFB.TakeDatagramKeyframeRequest() {
 				needKey = true

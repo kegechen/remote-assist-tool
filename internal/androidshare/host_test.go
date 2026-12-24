@@ -95,6 +95,8 @@ func (m *memRelayConn) ReadMessage() (*proto.Message, error) {
 func (m *memRelayConn) SetReadDeadline(time.Time)        {}
 func (m *memRelayConn) StartHeartbeatLoop(time.Duration) {}
 func (m *memRelayConn) TransportName() string            { return "mem" }
+func (m *memRelayConn) ServerAddr() string               { return "127.0.0.1:8443" }
+func (m *memRelayConn) NodeLabel() string                { return "C·test" }
 func (m *memRelayConn) SendDatagram([]byte) error        { return errors.New("unsupported") }
 func (m *memRelayConn) SupportsDatagram() bool           { return false }
 
@@ -285,10 +287,19 @@ func TestAndroidShareWithWebClientE2E(t *testing.T) {
 		return b
 	}
 
-	// 1. list_dir 在授权根目录下成功
-	listRaw, err := help.CallTool(ctx, "list_dir", mustJSON(map[string]any{"path": rootDir}))
-	if err != nil || !strings.Contains(string(listRaw), "hello.txt") {
-		t.Fatalf("list_dir failed: err=%v raw=%s", err, string(listRaw))
+	// 1. list_dir 支持 "/"、"."、"/sdcard"、绝对路径，并拒绝 "/../" 越权
+	for _, p := range []string{"/", ".", "/sdcard", rootDir} {
+		listRaw, err := help.CallTool(ctx, "list_dir", mustJSON(map[string]any{"path": p}))
+		if err != nil || !strings.Contains(string(listRaw), "hello.txt") {
+			t.Fatalf("list_dir(%q) failed: err=%v raw=%s", p, err, string(listRaw))
+		}
+	}
+	readRaw, err := help.CallTool(ctx, "read_file", mustJSON(map[string]any{"path": "/hello.txt"}))
+	if err != nil || !strings.Contains(string(readRaw), "YW5kcm9pZC1vaw==") {
+		t.Fatalf("read_file(\"/hello.txt\") failed: err=%v raw=%s", err, string(readRaw))
+	}
+	if _, err := help.CallTool(ctx, "list_dir", mustJSON(map[string]any{"path": "/../../etc"})); err == nil || !strings.Contains(err.Error(), "path_outside_root") {
+		t.Fatalf("expected path_outside_root for traversal, got err=%v", err)
 	}
 
 	// 2. write_file 在只读模式下被拒且错误码为 permission_denied
@@ -349,7 +360,7 @@ func TestAndroidShareWithWebClientE2E(t *testing.T) {
 	}
 	waitCodec("jpeg", 15)
 
-	// 启动第二条 H.264 流，验证旧流立即退出且不会反向关闭新流
+	// 启动第二条 H.265 流，验证旧流立即退出、优先协商 h265 且可推送 H.265 RATF 帧
 	frameCh := make(chan []byte, 4)
 	stream2Done := make(chan error, 1)
 	go func() {
@@ -371,9 +382,9 @@ func TestAndroidShareWithWebClientE2E(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected superseded desktop_stream #1 to exit promptly")
 	}
-	waitCodec("h264", 45)
+	waitCodec("h265", 45)
 
-	if !host.PushDesktopFrame(tools.DesktopCodecH264, tools.DesktopFlagKeyframe, 540, 1200, 1080, 2400, []byte{0, 0, 0, 1, 0x65, 0x88}) {
+	if !host.PushDesktopFrame(tools.DesktopCodecH265, tools.DesktopFlagKeyframe, 540, 1200, 1080, 2400, []byte{0, 0, 0, 1, 0x26, 0x01}) {
 		t.Fatalf("PushDesktopFrame returned false while stream #2 active")
 	}
 
@@ -383,7 +394,7 @@ func TestAndroidShareWithWebClientE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DecodeDesktopFrame failed: %v", err)
 		}
-		if hdr.Codec != tools.DesktopCodecH264 || len(payload) != 6 {
+		if hdr.Codec != tools.DesktopCodecH265 || len(payload) != 6 {
 			t.Fatalf("unexpected decoded frame: %+v len=%d", hdr, len(payload))
 		}
 	case <-time.After(2 * time.Second):
