@@ -1,0 +1,1931 @@
+/*
+ * Remote Assist 浏览器共享端（/share）主线程控制器：
+ *   - 负责中继节点选择、协助码展示、实时审计日志；
+ *   - 负责屏幕/摄像头采集（getDisplayMedia / getUserMedia）+ RATF 帧编码（WebCodecs H.264 Annex-B / Canvas JPEG）；
+ *   - 负责授权目录（File System Access API）与多选文件/图片虚拟根目录的 8 项文件工具实现。
+ */
+(function () {
+  'use strict';
+
+  const $ = (s) => document.querySelector(s);
+
+  const DESK_CODEC_JPEG = 1;
+  const DESK_CODEC_H264 = 2;
+  const DESK_FLAG_KEY = 1 << 1;
+  const DESK_FLAG_UNCHANGED = 1 << 2;
+  const RATF_HEADER_SIZE = 36;
+  const READ_DEFAULT_CHUNK = 64 * 1024;
+  const READ_MAX_CHUNK = 1024 * 1024;
+  const TAIL_MAX_BYTES = 64 * 1024;
+  const GREP_MAX_FILE_BYTES = 8 * 1024 * 1024;
+  const GREP_MAX_LINE_LEN = 500;
+  const GREP_MAX_FILES = 5000;
+  const GREP_MAX_SCAN_LINE_CHARS = 8192;
+  const GREP_DEADLINE_MS = 15000;
+  const MD5_CHUNK_BYTES = 2 * 1024 * 1024;
+
+  let worker = null;
+  let rpcSeq = 1;
+  let chunkAckSeq = 1;
+  const pendingRpc = new Map();
+  const pendingChunkAcks = new Map();
+  const writeQueues = new Map(); // canonical relPath -> Promise（串行化同路径 write_file，避免并发 at 覆盖丢块）
+
+  let shareActive = false;
+  let shareStarting = false;
+  let activeCode = '';
+  let activeRelay = '';
+  let mediaStream = null;
+  let mediaKind = ''; // 'screen' | 'camera'
+  let mediaGen = 0;
+  let captureSeq = 0;
+
+  // 文件共享状态：dirHandle（FSA 读写目录模式）或 selectedFiles（只读虚拟目录树：webkitdirectory / 文件多选 / 拖放）
+  let dirHandle = null;
+  let selectedFiles = new Map(); // relPath (POSIX, 无前导/) -> File
+  let virtualRootName = '';
+  let allowWrite = false;
+
+  // 进行中的流式调用（desktop_stream）：callID -> { stop(), onTick?() }
+  const activeCalls = new Map();
+
+  // ---------------- Worker 通信 ----------------
+
+  function resetWorkerOnCrash(reason) {
+    const dead = worker;
+    worker = null;
+    if (dead) {
+      dead.onmessage = dead.onerror = null;
+      try { dead.terminate(); } catch (_) {}
+    }
+    const errMsg = String(reason || 'WASM Worker 异常退出');
+    for (const [id, p] of pendingRpc) {
+      pendingRpc.delete(id);
+      try { p.resolve({ ok: false, error: errMsg }); } catch (_) {}
+    }
+    for (const [id, fn] of pendingChunkAcks) {
+      pendingChunkAcks.delete(id);
+      try { fn(-1); } catch (_) {}
+    }
+    resetShareState(errMsg);
+  }
+
+  function ensureWorker() {
+    if (worker) return worker;
+    const cur = new Worker('/assets/web/share_worker.js');
+    worker = cur;
+    cur.onmessage = (ev) => {
+      if (worker !== cur) return;
+      const m = ev.data || {};
+      if (m.type === 'rpc-res') {
+        const p = pendingRpc.get(m.id);
+        if (p) {
+          pendingRpc.delete(m.id);
+          p.resolve(m.data);
+        }
+        return;
+      }
+      if (m.type === 'chunk-ack') {
+        const p = pendingChunkAcks.get(m.ackId);
+        if (p) {
+          pendingChunkAcks.delete(m.ackId);
+          p(m.queued);
+        }
+        return;
+      }
+      if (m.type === 'log') {
+        appendLog(m.level || 'info', m.text || '');
+        return;
+      }
+      if (m.type === 'event') {
+        handleHostEvent(m.event, m.data);
+        return;
+      }
+      if (m.type === 'tool-invoke') {
+        handleToolInvoke(m.callID, m.tool, m.argsJSON);
+        return;
+      }
+      if (m.type === 'tool-cancel') {
+        cancelActiveCall(m.callID);
+        return;
+      }
+      if (m.type === 'tick') {
+        const c = activeCalls.get(m.callID);
+        if (c && typeof c.onTick === 'function') c.onTick();
+        return;
+      }
+      if (m.type === 'worker-error') {
+        appendLog('error', 'WASM Worker 异常: ' + (m.error || 'unknown'));
+        resetWorkerOnCrash('协议核心异常退出，请重新开启共享');
+      }
+    };
+    cur.onerror = (ev) => {
+      if (worker !== cur) return;
+      appendLog('error', 'Worker 错误: ' + ((ev && ev.message) || 'unknown'));
+      resetWorkerOnCrash('浏览器 Worker 异常，请重新开启共享');
+    };
+    return cur;
+  }
+
+  function workerRpc(type, payload, transfer) {
+    const w = ensureWorker();
+    const id = rpcSeq++;
+    return new Promise((resolve) => {
+      pendingRpc.set(id, { resolve });
+      w.postMessage(Object.assign({ type, id }, payload || {}), transfer || []);
+    });
+  }
+
+  function syncPolicy() {
+    const screenEnabled = !!mediaStream;
+    const filesEnabled = !!dirHandle || selectedFiles.size > 0;
+    const policy = {
+      screen_enabled: screenEnabled,
+      files_enabled: filesEnabled,
+      allow_write: !!dirHandle && allowWrite,
+    };
+    if (worker) {
+      worker.postMessage({ type: 'set-policy', policy });
+    }
+    return policy;
+  }
+
+  // ---------------- UI 工具函数 ----------------
+
+  function nowHMS() {
+    const d = new Date();
+    const p = (n) => (n < 10 ? '0' + n : String(n));
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  function appendLog(level, text) {
+    const box = $('#auditLog');
+    if (!box) return;
+    const empty = box.querySelector('.log-empty');
+    if (empty) empty.remove();
+
+    const row = document.createElement('div');
+    row.className = 'log-line log-lvl-' + (level || 'info');
+    const t = document.createElement('span');
+    t.className = 'log-time';
+    t.textContent = '[' + nowHMS() + ']';
+    const msg = document.createElement('span');
+    msg.className = 'log-msg';
+    msg.textContent = String(text || '');
+    row.appendChild(t);
+    row.appendChild(msg);
+    box.appendChild(row);
+
+    while (box.children.length > 300) {
+      box.removeChild(box.firstChild);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $('#toast');
+    if (!el) return;
+    el.textContent = String(msg || '');
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+  }
+
+  function setConnStatus(state, text) {
+    const el = $('#connStatus');
+    const txt = $('#connStatusText');
+    if (el) el.dataset.state = state;
+    if (txt) txt.textContent = text;
+  }
+
+  function formatBytes(n) {
+    if (!n || n < 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function detectShareHost() {
+    const ua = (navigator && navigator.userAgent) || '';
+    let browser = 'Browser';
+    if (/Edg\//.test(ua)) browser = 'Edge';
+    else if (/Chrome\//.test(ua)) browser = 'Chrome';
+    else if (/Firefox\//.test(ua)) browser = 'Firefox';
+    else if (/Safari\//.test(ua)) browser = 'Safari';
+    // 不携带裸 "Windows" 关键词，使 help 端文件浏览器默认用虚拟 POSIX 根路径 "/" 访问授权目录。
+    return 'webshare@' + browser + ' (Browser)';
+  }
+
+  function getOrCreateClientID() {
+    try {
+      let id = sessionStorage.getItem('rat_webshare_cid');
+      if (!id) {
+        const arr = new Uint8Array(8);
+        crypto.getRandomValues(arr);
+        id = 'webshare-' + Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+        sessionStorage.setItem('rat_webshare_cid', id);
+      }
+      return id;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function sendStatsEvent(payload) {
+    try {
+      fetch('/_stats/event', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+        credentials: 'omit',
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
+  // ---------------- 中继节点加载 ----------------
+
+  async function initRelaySelector() {
+    const sel = $('#relaySelect');
+    const custom = $('#customRelay');
+    if (!sel) return;
+
+    let cfg = null;
+    try {
+      const resp = await fetch('/web_config.json', { credentials: 'same-origin', cache: 'no-cache' });
+      if (resp.ok) cfg = await resp.json();
+    } catch (_) {}
+
+    sel.innerHTML = '';
+    const seen = new Set();
+    const addOpt = (label, value) => {
+      if (value && seen.has(value)) return;
+      if (value) seen.add(value);
+      const opt = document.createElement('option');
+      opt.textContent = label;
+      opt.value = value;
+      sel.appendChild(opt);
+    };
+
+    if (cfg && cfg.defaultRelay) {
+      addOpt('默认节点 (' + shortHost(cfg.defaultRelay) + ')', cfg.defaultRelay);
+    }
+    if (cfg && cfg.nodes && typeof cfg.nodes === 'object') {
+      for (const [prefix, addr] of Object.entries(cfg.nodes)) {
+        if (addr) {
+          addOpt('节点 ' + prefix + ' (' + shortHost(addr) + ')', addr);
+        }
+      }
+    }
+    if (sel.options.length === 0) {
+      const sameOriginWS = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+      addOpt('当前站点 (' + location.host + ')', sameOriginWS);
+    }
+    addOpt('自定义中继…', '__custom__');
+
+    sel.addEventListener('change', () => {
+      custom.hidden = sel.value !== '__custom__';
+      if (!custom.hidden) custom.focus();
+    });
+  }
+
+  function shortHost(wsUrl) {
+    try {
+      return new URL(wsUrl).host;
+    } catch (_) {
+      return wsUrl;
+    }
+  }
+
+  function getSelectedRelay() {
+    const sel = $('#relaySelect');
+    const custom = $('#customRelay');
+    if (!sel) return '';
+    if (sel.value === '__custom__') {
+      return (custom && custom.value.trim()) || '';
+    }
+    return sel.value;
+  }
+
+  // ---------------- 会话启动与停止 ----------------
+
+  function renderShareToggleBtn() {
+    const btn = $('#btnToggleShare');
+    if (!btn) return;
+    if (shareStarting) {
+      btn.disabled = true;
+      btn.className = 'btn primary';
+      btn.textContent = '正在生成协助码…';
+      return;
+    }
+    btn.disabled = false;
+    if (shareActive) {
+      btn.className = 'btn danger';
+      btn.textContent = '停止共享';
+    } else {
+      btn.className = 'btn primary';
+      btn.textContent = '开启共享';
+    }
+  }
+
+  function renderMediaBtns() {
+    const btnScreen = $('#btnShareScreen');
+    const btnCam = $('#btnShareCamera');
+    const canDisplay = !!(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
+    if (btnScreen) {
+      if (mediaStream && mediaKind === 'screen') {
+        btnScreen.disabled = false;
+        btnScreen.className = 'btn danger';
+        btnScreen.textContent = '停止屏幕共享';
+      } else {
+        btnScreen.disabled = !canDisplay;
+        btnScreen.className = 'btn secondary';
+        btnScreen.textContent = '共享屏幕 / 窗口';
+      }
+    }
+    if (btnCam) {
+      if (mediaStream && mediaKind === 'camera') {
+        btnCam.className = 'btn danger';
+        btnCam.textContent = '停止摄像头';
+      } else {
+        btnCam.className = 'btn ghost';
+        btnCam.textContent = '共享摄像头';
+      }
+    }
+  }
+
+  async function startShare() {
+    if (shareActive || shareStarting) return true;
+    const errEl = $('#startError');
+    errEl.hidden = true;
+    const relay = getSelectedRelay();
+    if ($('#relaySelect').value === '__custom__' && !relay) {
+      errEl.textContent = '请填写自定义中继 WSS 地址（例如 wss://relay.example.com:8443/ws）';
+      errEl.hidden = false;
+      return false;
+    }
+
+    shareStarting = true;
+    renderShareToggleBtn();
+    setConnStatus('waiting', '正在连接中继…');
+
+    const res = await workerRpc('start', {
+      relay,
+      host: detectShareHost(),
+      clientId: getOrCreateClientID(),
+    });
+
+    shareStarting = false;
+
+    if (!res || !res.ok) {
+      const msg = (res && res.error) || '开启共享失败';
+      errEl.textContent = msg;
+      errEl.hidden = false;
+      renderShareToggleBtn();
+      setConnStatus('error', '注册失败');
+      appendLog('error', '注册失败: ' + msg);
+      return false;
+    }
+
+    shareActive = true;
+    activeCode = (res.result && res.result.code) || '';
+    activeRelay = (res.result && res.result.server) || relay;
+    syncPolicy();
+
+    $('#assistCode').textContent = activeCode;
+    $('#codePanel').hidden = false;
+    renderShareToggleBtn();
+    $('#relaySelect').disabled = true;
+    $('#customRelay').disabled = true;
+    $('#codeMeta').textContent = '中继 ' + shortHost(activeRelay) + ' · 若网络断开可重新点击开启共享';
+    setConnStatus('waiting', '等待协助端加入');
+    appendLog('info', '已分配协助码 ' + activeCode + '，等待协助端连接');
+    sendStatsEvent({ event: 'page_view', client_host: detectShareHost() });
+    return true;
+  }
+
+  async function stopShare() {
+    cancelAllActiveCalls();
+    stopMediaShare(true);
+    const wasActive = shareActive;
+    resetShareState(wasActive ? '已手动停止共享' : '');
+    await workerRpc('stop', {});
+  }
+
+  function resetShareState(reason) {
+    cancelAllActiveCalls();
+    for (const [id, fn] of pendingChunkAcks) {
+      pendingChunkAcks.delete(id);
+      try { fn(-1); } catch (_) {}
+    }
+    shareActive = false;
+    shareStarting = false;
+    activeCode = '';
+    $('#codePanel').hidden = true;
+    renderShareToggleBtn();
+    $('#relaySelect').disabled = false;
+    $('#customRelay').disabled = false;
+    $('#desktopNotice').hidden = true;
+    $('#peerStatus').className = 'peer-empty';
+    $('#peerStatus').textContent = '暂无协助端连接';
+    setConnStatus('idle', '未开启共享');
+    if (reason) {
+      appendLog('warn', reason);
+    }
+  }
+
+  function handleHostEvent(eventName, raw) {
+    let data = {};
+    try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
+
+    switch (eventName) {
+      case 'peer_joined': {
+        const host = data.peer_host || data.peer_version || '远端协助者';
+        $('#peerStatus').className = 'peer-active';
+        $('#peerStatus').textContent = host + (data.peer_version ? ' · ' + data.peer_version : '');
+        setConnStatus('connected', '协助端已连接');
+        appendLog('info', '协助端已接入: ' + host);
+        break;
+      }
+      case 'peer_left': {
+        cancelAllActiveCalls();
+        $('#desktopNotice').hidden = true;
+        $('#peerStatus').className = 'peer-empty';
+        $('#peerStatus').textContent = '协助端已离开，协助码仍有效';
+        if (shareActive) {
+          setConnStatus('waiting', '等待协助端加入');
+        }
+        appendLog('warn', data.reason || '协助端已断开');
+        break;
+      }
+      case 'desktop_notice': {
+        if (!mediaStream || !shareActive) break;
+        $('#desktopNotice').hidden = false;
+        $('#desktopNoticeSub').textContent = '首次触发于 ' + (data.time || nowHMS()) + '，可随时点击右侧按钮立即停止看屏。';
+        appendLog('warn', '远端已开始查看共享画面 (' + (data.tool || 'screen') + ')');
+        break;
+      }
+      case 'audit': {
+        appendLog('audit', data.detail || '');
+        break;
+      }
+      case 'log': {
+        appendLog(data.level || 'info', data.text || '');
+        break;
+      }
+      case 'stopped': {
+        if (shareActive) {
+          resetShareState(data.reason || '共享连接已断开');
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // ---------------- 屏幕 / 摄像头采集 ----------------
+
+  function updatePreviewMeta() {
+    const video = $('#previewVideo');
+    if (!mediaStream || !video) return;
+    const w = video.videoWidth || 0;
+    const h = video.videoHeight || 0;
+    const label = mediaKind === 'screen' ? '屏幕共享' : '摄像头';
+    $('#previewMeta').textContent = label + (w && h ? ' · ' + w + '×' + h : '');
+  }
+
+  async function startMediaShare(kind) {
+    const myGen = ++mediaGen;
+    stopMediaShare(true, true);
+    try {
+      let stream;
+      if (kind === 'screen') {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+          showToast('当前浏览器不支持屏幕共享（手机浏览器可改用「共享摄像头」）');
+          return;
+        }
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30, max: 30 } },
+          audio: false,
+        });
+      } else {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+          showToast('当前浏览器不支持摄像头采集');
+          return;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        });
+      }
+
+      // 若等待授权期间用户已切到新采集或点了停止，立即释放过期流避免摄像头灯常亮泄漏。
+      if (myGen !== mediaGen) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+        return;
+      }
+
+      mediaStream = stream;
+      mediaKind = kind;
+      const video = $('#previewVideo');
+      video.srcObject = stream;
+      await video.play().catch(() => {});
+      if (myGen !== mediaGen) {
+        return;
+      }
+
+      const track = stream.getVideoTracks()[0];
+      if (track) {
+        track.addEventListener('ended', () => {
+          if (mediaStream !== stream) return;
+          stopMediaShare(false);
+          appendLog('warn', '画面共享已在浏览器中停止');
+        });
+      }
+
+      updatePreviewMeta();
+
+      $('#previewWrap').hidden = false;
+      renderMediaBtns();
+      $('#screenPill').className = 'pill on';
+      $('#screenPill').textContent = kind === 'screen' ? '屏幕共享中' : '摄像头共享中';
+      syncPolicy();
+      appendLog('info', '已开启' + (kind === 'screen' ? '屏幕/窗口共享' : '摄像头共享'));
+      // 若用户尚未点击开启共享，选完画面后顺手自动注册生成协助码
+      if (!shareActive && !shareStarting) {
+        await startShare();
+      }
+    } catch (err) {
+      if (myGen !== mediaGen) return;
+      if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+        appendLog('info', '已取消画面授权');
+      } else {
+        appendLog('error', '开启画面共享失败: ' + ((err && err.message) || String(err)));
+        showToast('开启失败：' + ((err && err.message) || String(err)));
+      }
+    }
+  }
+
+  function stopMediaShare(silent, keepGen) {
+    if (!keepGen) mediaGen++;
+    // 停止所有进行中的桌面流编码
+    for (const [id, c] of activeCalls) {
+      if (c.kind === 'desktop_stream') {
+        cancelActiveCall(id);
+      }
+    }
+    if (mediaStream) {
+      mediaStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+      mediaStream = null;
+    }
+    mediaKind = '';
+    const video = $('#previewVideo');
+    if (video) video.srcObject = null;
+    $('#previewWrap').hidden = true;
+    renderMediaBtns();
+    $('#desktopNotice').hidden = true;
+    $('#streamStat').textContent = '待机（无远端拉流）';
+    $('#screenPill').className = 'pill off';
+    $('#screenPill').textContent = '未开启';
+    syncPolicy();
+    if (!silent) {
+      appendLog('info', '已停止画面共享');
+    }
+  }
+
+  // ---------------- RATF 编码（screen_capture + desktop_stream） ----------------
+
+  function packRATFFrame(opts, payloadBytes) {
+    const plen = payloadBytes ? payloadBytes.byteLength : 0;
+    const out = new Uint8Array(RATF_HEADER_SIZE + plen);
+    const dv = new DataView(out.buffer);
+    out[0] = 0x52; out[1] = 0x41; out[2] = 0x54; out[3] = 0x46; // 'RATF'
+    out[4] = 1; // version
+    out[5] = opts.codec || DESK_CODEC_JPEG;
+    out[6] = opts.flags || 0;
+    out[7] = 1; // displays
+    const seq = BigInt(opts.seq || 0);
+    dv.setBigUint64(8, seq, false);
+    dv.setUint16(16, Math.min(0xffff, opts.canvasW || 0), false);
+    dv.setUint16(18, Math.min(0xffff, opts.canvasH || 0), false);
+    dv.setUint16(20, Math.min(0xffff, opts.x || 0), false);
+    dv.setUint16(22, Math.min(0xffff, opts.y || 0), false);
+    dv.setUint16(24, Math.min(0xffff, opts.w || 0), false);
+    dv.setUint16(26, Math.min(0xffff, opts.h || 0), false);
+    dv.setUint16(28, Math.min(0xffff, opts.screenW || 0), false);
+    dv.setUint16(30, Math.min(0xffff, opts.screenH || 0), false);
+    dv.setUint16(32, Math.min(0xffff, opts.procMS || 0), false);
+    dv.setUint16(34, 0, false);
+    if (plen > 0) {
+      out.set(payloadBytes, RATF_HEADER_SIZE);
+    }
+    return out;
+  }
+
+  function bytesToBase64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function base64ToBytes(b64) {
+    const bin = atob(String(b64 || ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function canvasToJpegBytes(canvas, quality) {
+    const q = Math.max(0.2, Math.min(0.95, (quality || 75) / 100));
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          reject(new Error('JPEG 编码失败'));
+          return;
+        }
+        blob.arrayBuffer().then((ab) => resolve(new Uint8Array(ab)), reject);
+      }, 'image/jpeg', q);
+    });
+  }
+
+  async function runScreenCapture(args) {
+    const video = $('#previewVideo');
+    if (!mediaStream || !video || !video.videoWidth || !video.videoHeight) {
+      throw new Error('desktop_disabled: 屏幕画面尚未就绪');
+    }
+    const t0 = performance.now();
+    const sw = video.videoWidth;
+    const sh = video.videoHeight;
+
+    let sx = 0, sy = 0, cropW = sw, cropH = sh;
+    let appliedRegion = undefined;
+    if (args && args.region && typeof args.region === 'object') {
+      const rx = Math.max(0, Math.min(1, Number(args.region.x) || 0));
+      const ry = Math.max(0, Math.min(1, Number(args.region.y) || 0));
+      const rw = Math.max(0.01, Math.min(1 - rx, Number(args.region.w) || 1));
+      const rh = Math.max(0.01, Math.min(1 - ry, Number(args.region.h) || 1));
+      sx = Math.round(rx * sw);
+      sy = Math.round(ry * sh);
+      cropW = Math.max(1, Math.round(rw * sw));
+      cropH = Math.max(1, Math.round(rh * sh));
+      appliedRegion = { x: rx, y: ry, w: rw, h: rh };
+    }
+
+    const maxW = Math.max(320, Math.min(3840, Number(args && args.max_width) || 1280));
+    let outW = cropW;
+    let outH = cropH;
+    if (outW > maxW) {
+      const scale = maxW / outW;
+      outW = maxW;
+      outH = Math.max(1, Math.round(cropH * scale));
+    }
+
+    const cv = document.createElement('canvas');
+    cv.width = outW;
+    cv.height = outH;
+    const ctx = cv.getContext('2d');
+    ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, outW, outH);
+    const jpegBytes = await canvasToJpegBytes(cv, Number(args && args.quality) || 80);
+
+    captureSeq++;
+    const res = {
+      format: 'jpeg',
+      width: outW,
+      height: outH,
+      screen_width: sw,
+      screen_height: sh,
+      displays: 1,
+      data: bytesToBase64(jpegBytes),
+      seq: captureSeq,
+      proc_ms: Math.max(1, Math.round(performance.now() - t0)),
+    };
+    if (appliedRegion) res.region = appliedRegion;
+    return res;
+  }
+
+  function h264CodecCandidates(w, h) {
+    const pixels = w * h;
+    const lv = pixels > 1920 * 1080 ? '33' : (pixels > 1280 * 720 ? '28' : '1F');
+    return [
+      'avc1.42E0' + lv,
+      'avc1.4200' + lv,
+      'avc1.4D40' + lv,
+      'avc1.6400' + lv,
+    ];
+  }
+
+  function sendStreamChunk(callID, uint8Array) {
+    const w = ensureWorker();
+    const ackId = chunkAckSeq++;
+    return new Promise((resolve) => {
+      pendingChunkAcks.set(ackId, resolve);
+      w.postMessage(
+        { type: 'stream-chunk', callID, stream: 'desktop', buf: uint8Array.buffer, ackId },
+        [uint8Array.buffer]
+      );
+    });
+  }
+
+  async function startDesktopStream(callID, args) {
+    const video = $('#previewVideo');
+    const track = mediaStream ? mediaStream.getVideoTracks()[0] : null;
+    if (!mediaStream || !track || track.readyState !== 'live') {
+      throw new Error('desktop_disabled: 屏幕画面尚未就绪');
+    }
+
+    const reqCodecs = Array.isArray(args && args.codecs) ? args.codecs.map((s) => String(s).toLowerCase()) : [];
+    const maxW = Math.max(320, Math.min(2560, Number(args && args.max_width) || 1280));
+    const quality = Math.max(30, Math.min(92, Number(args && args.quality) || 68));
+    const maxFPS = Math.max(2, Math.min(30, Number(args && args.max_fps) || 24));
+    const minIntervalMs = Math.max(16, Math.floor(1000 / maxFPS));
+
+    let stopped = false;
+    let seq = 0;
+    let inFlight = 0;
+    let encoder = null;
+    let encW = 0;
+    let encH = 0;
+    let encInitPromise = null;
+    let encLabel = 'JPEG';
+    let useH264 = reqCodecs.includes('h264') && typeof VideoEncoder === 'function' && typeof VideoFrame === 'function';
+    let h264FrameCount = 0;
+    let forceKey = true;
+    let frameSent = 0;
+    let bytesSent = 0;
+    let lastCapAt = 0;
+    let busyJpeg = false;
+    let statTimer = null;
+    let trackReader = null;
+
+    const canvas = typeof OffscreenCanvas === 'function'
+      ? new OffscreenCanvas(2, 2)
+      : document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    const closeEncoder = () => {
+      if (encoder) {
+        const e = encoder;
+        encoder = null;
+        try { if (e.state !== 'closed') e.close(); } catch (_) {}
+      }
+    };
+
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(statTimer);
+      if (worker) {
+        try { worker.postMessage({ type: 'stop-tick', callID }); } catch (_) {}
+      }
+      if (trackReader) {
+        const r = trackReader;
+        trackReader = null;
+        try { r.cancel(); } catch (_) {}
+      }
+      closeEncoder();
+      $('#streamStat').textContent = '待机（无远端拉流）';
+    };
+
+    const callEntry = { kind: 'desktop_stream', stop: cleanup, onTick: null };
+    activeCalls.set(callID, callEntry);
+
+    statTimer = setInterval(() => {
+      if (stopped) return;
+      const kbps = Math.round((bytesSent * 8) / 1000);
+      $('#streamStat').textContent = '推流中 · ' + encLabel + ' · ' + frameSent + ' fps · ' + kbps + ' kbps';
+      frameSent = 0;
+      bytesSent = 0;
+    }, 1000);
+
+    function ensureH264Encoder(w, h, sw, sh) {
+      if (stopped) return Promise.resolve(false);
+      if (encoder && encoder.state === 'configured' && encW === w && encH === h) {
+        return Promise.resolve(true);
+      }
+      if (encInitPromise) {
+        return encInitPromise;
+      }
+      encInitPromise = (async () => {
+        try {
+          closeEncoder();
+          // 控制实时码率上限（最高 2.5 Mbps），兼顾清晰度与低排队延迟。
+          const bitrate = Math.max(350_000, Math.min(2_500_000, Math.round(w * h * maxFPS * (0.025 + (quality / 100) * 0.045))));
+          const candidates = h264CodecCandidates(w, h);
+          let chosenCfg = null;
+          let hwTag = '';
+
+          for (const hwMode of ['prefer-hardware', 'no-preference']) {
+            for (const codec of candidates) {
+              if (stopped) return false;
+              const cfg = {
+                codec,
+                width: w,
+                height: h,
+                bitrate,
+                framerate: maxFPS,
+                latencyMode: 'realtime',
+                bitrateMode: 'variable',
+                hardwareAcceleration: hwMode,
+                avc: { format: 'annexb' },
+              };
+              try {
+                const sup = await VideoEncoder.isConfigSupported(cfg);
+                if (stopped) return false;
+                if (sup && sup.supported) {
+                  chosenCfg = cfg;
+                  hwTag = hwMode === 'prefer-hardware' ? 'H.264' : 'H.264(SW)';
+                  break;
+                }
+              } catch (_) {}
+            }
+            if (chosenCfg) break;
+          }
+
+          if (stopped) return false;
+          if (!chosenCfg) {
+            useH264 = false;
+            encLabel = 'JPEG';
+            return false;
+          }
+
+          const enc = new VideoEncoder({
+            output: (chunk) => {
+              if (stopped || encoder !== enc) return;
+              const payload = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(payload);
+              const isKey = chunk.type === 'key';
+              seq++;
+              const pkt = packRATFFrame({
+                codec: DESK_CODEC_H264,
+                flags: isKey ? DESK_FLAG_KEY : 0,
+                seq,
+                canvasW: w,
+                canvasH: h,
+                w,
+                h,
+                screenW: sw,
+                screenH: sh,
+                procMS: 1,
+              }, payload);
+              frameSent++;
+              bytesSent += pkt.byteLength;
+              inFlight++;
+              sendStreamChunk(callID, pkt).then((q) => {
+                inFlight = Math.max(0, inFlight - 1);
+                if (q === -2) {
+                  forceKey = true;
+                }
+              });
+            },
+            error: () => {
+              if (encoder !== enc) return;
+              useH264 = false;
+              encLabel = 'JPEG';
+              closeEncoder();
+            },
+          });
+          if (stopped) {
+            try { enc.close(); } catch (_) {}
+            return false;
+          }
+          enc.configure(chosenCfg);
+          encoder = enc;
+          encW = w;
+          encH = h;
+          encLabel = hwTag;
+          h264FrameCount = 0;
+          forceKey = true;
+          return true;
+        } finally {
+          encInitPromise = null;
+        }
+      })();
+      return encInitPromise;
+    }
+
+    async function encodeJpegFromSource(src, sw, sh, tw, th, t0) {
+      if (canvas.width !== tw || canvas.height !== th) {
+        canvas.width = tw;
+        canvas.height = th;
+      }
+      ctx.drawImage(src, 0, 0, tw, th);
+      let blob;
+      const q = Math.max(0.25, Math.min(0.88, quality / 100));
+      if (typeof canvas.convertToBlob === 'function') {
+        blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: q });
+      } else {
+        blob = await new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('jpeg fail'))), 'image/jpeg', q));
+      }
+      if (stopped) return;
+      const jpg = new Uint8Array(await blob.arrayBuffer());
+      seq++;
+      const pkt = packRATFFrame({
+        codec: DESK_CODEC_JPEG,
+        flags: DESK_FLAG_KEY,
+        seq,
+        canvasW: tw,
+        canvasH: th,
+        w: tw,
+        h: th,
+        screenW: sw,
+        screenH: sh,
+        procMS: Math.max(1, Math.round(performance.now() - t0)),
+      }, jpg);
+      encLabel = 'JPEG';
+      frameSent++;
+      bytesSent += pkt.byteLength;
+      inFlight++;
+      try {
+        await sendStreamChunk(callID, pkt);
+      } finally {
+        inFlight = Math.max(0, inFlight - 1);
+      }
+    }
+
+    async function processVideoFrame(srcFrame) {
+      const now = performance.now();
+      // 严格按目标帧率与 2 帧在途背压门控，杜绝排队积压。
+      if (now - lastCapAt < minIntervalMs - 2 || inFlight >= 2) {
+        return;
+      }
+      const sw = srcFrame.displayWidth || srcFrame.codedWidth || 0;
+      const sh = srcFrame.displayHeight || srcFrame.codedHeight || 0;
+      if (!sw || !sh) return;
+
+      let tw = sw;
+      let th = sh;
+      if (tw > maxW) {
+        const sc = maxW / tw;
+        tw = maxW;
+        th = Math.max(2, Math.round(sh * sc));
+      }
+      tw = Math.max(2, tw & ~1);
+      th = Math.max(2, th & ~1);
+
+      if (useH264 && (await ensureH264Encoder(tw, th, sw, sh))) {
+        if (!encoder || encoder.encodeQueueSize >= 3) {
+          return;
+        }
+        lastCapAt = now;
+        const keyFrame = forceKey || (h264FrameCount % (maxFPS * 4) === 0);
+        forceKey = false;
+        h264FrameCount++;
+        // 尺寸一致且均为偶数时零拷贝直送 VideoEncoder；需要缩放时才走 OffscreenCanvas。
+        if (tw === sw && th === sh) {
+          encoder.encode(srcFrame, { keyFrame });
+        } else {
+          if (canvas.width !== tw || canvas.height !== th) {
+            canvas.width = tw;
+            canvas.height = th;
+          }
+          ctx.drawImage(srcFrame, 0, 0, tw, th);
+          const scaled = new VideoFrame(canvas, { timestamp: srcFrame.timestamp || Math.round(now * 1000) });
+          try {
+            encoder.encode(scaled, { keyFrame });
+          } finally {
+            scaled.close();
+          }
+        }
+      } else if (!busyJpeg) {
+        lastCapAt = now;
+        busyJpeg = true;
+        try {
+          await encodeJpegFromSource(srcFrame, sw, sh, tw, th, now);
+        } finally {
+          busyJpeg = false;
+        }
+      }
+    }
+
+    // 优先使用 MediaStreamTrackProcessor：即使 /share 切到后台标签页也能以原生帧率零节流采集，
+    // 彻底消除浏览器后台 setTimeout 1000ms 限频导致的卡顿与秒级延迟。
+    if (typeof MediaStreamTrackProcessor === 'function') {
+      try {
+        const processor = new MediaStreamTrackProcessor({ track });
+        trackReader = processor.readable.getReader();
+        (async () => {
+          while (!stopped && trackReader) {
+            const { value: vf, done } = await trackReader.read();
+            if (done || !vf) break;
+            try {
+              if (!stopped) {
+                await processVideoFrame(vf);
+              }
+            } catch (_) {
+              if (useH264) {
+                useH264 = false;
+                encLabel = 'JPEG';
+                closeEncoder();
+              }
+            } finally {
+              vf.close();
+            }
+          }
+          cleanup();
+        })().catch(() => cleanup());
+      } catch (_) {
+        trackReader = null;
+      }
+    }
+
+    // 兜底路径（Firefox / Safari 无 MediaStreamTrackProcessor 时）：由 Web Worker 定时器驱动，避免窗口后台节流。
+    if (!trackReader) {
+      callEntry.onTick = async () => {
+        if (stopped || busyJpeg || inFlight >= 2) return;
+        if (!mediaStream || !video || !video.videoWidth || !video.videoHeight) {
+          cleanup();
+          return;
+        }
+        const now = performance.now();
+        if (now - lastCapAt < minIntervalMs - 2) return;
+        const sw = video.videoWidth;
+        const sh = video.videoHeight;
+        let tw = sw, th = sh;
+        if (tw > maxW) {
+          const sc = maxW / tw;
+          tw = maxW;
+          th = Math.max(2, Math.round(sh * sc));
+        }
+        tw = Math.max(2, tw & ~1);
+        th = Math.max(2, th & ~1);
+        try {
+          if (useH264 && (await ensureH264Encoder(tw, th, sw, sh))) {
+            if (!encoder || encoder.encodeQueueSize >= 3) return;
+            lastCapAt = now;
+            if (canvas.width !== tw || canvas.height !== th) {
+              canvas.width = tw;
+              canvas.height = th;
+            }
+            ctx.drawImage(video, 0, 0, tw, th);
+            const vf = new VideoFrame(canvas, { timestamp: Math.round(now * 1000) });
+            const keyFrame = forceKey || (h264FrameCount % (maxFPS * 4) === 0);
+            forceKey = false;
+            h264FrameCount++;
+            try {
+              encoder.encode(vf, { keyFrame });
+            } finally {
+              vf.close();
+            }
+          } else {
+            lastCapAt = now;
+            busyJpeg = true;
+            try {
+              await encodeJpegFromSource(video, sw, sh, tw, th, now);
+            } finally {
+              busyJpeg = false;
+            }
+          }
+        } catch (_) {
+          if (useH264) {
+            useH264 = false;
+            encLabel = 'JPEG';
+            closeEncoder();
+          }
+        }
+      };
+      ensureWorker().postMessage({ type: 'start-tick', callID, intervalMs: minIntervalMs });
+    }
+
+    // desktop_stream 持续运行直到被对端取消、断线或本端关闭屏幕共享
+    await new Promise((resolve) => {
+      const origStop = callEntry.stop;
+      callEntry.stop = () => {
+        origStop();
+        resolve();
+      };
+    });
+    return { stopped: true };
+  }
+
+  // ---------------- 授权目录 & 文件工具引擎 ----------------
+
+  // 拖放目录或点击选择文件/图片授权（避免调用 Windows 原生目录选择框触发 Chrome UtilWin 遍历大目录卡死）。
+  function applyDirectoryHandle(handle, writable) {
+    dirHandle = handle;
+    selectedFiles.clear();
+    virtualRootName = handle.name || '';
+    allowWrite = !!writable;
+    $('#chkAllowWrite').checked = allowWrite;
+    $('#writeToggleWrap').hidden = false;
+    updateFilesUI();
+    syncPolicy();
+    appendLog('info', '已授权共享目录: ' + handle.name + (allowWrite ? '（读写）' : '（只读，按需懒加载）'));
+  }
+
+  function handlePickedFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    dirHandle = null;
+    selectedFiles.clear();
+    allowWrite = false;
+    virtualRootName = '';
+    $('#chkAllowWrite').checked = false;
+    $('#writeToggleWrap').hidden = true;
+    for (const f of fileList) {
+      const name = String(f.name || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (name) selectedFiles.set(name, f);
+    }
+    updateFilesUI();
+    syncPolicy();
+    appendLog('info', '已授权共享 ' + selectedFiles.size + ' 个文件/图片（只读）');
+    if (!shareActive && !shareStarting) {
+      startShare();
+    }
+  }
+
+  async function collectDroppedEntry(entry, prefix, outMap, limitState) {
+    if (!entry || limitState.count >= 500) {
+      limitState.truncated = true;
+      return;
+    }
+    if (entry.isFile) {
+      const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
+      if (file) {
+        const rel = prefix ? prefix + '/' + entry.name : entry.name;
+        outMap.set(rel, file);
+        limitState.count++;
+      }
+      return;
+    }
+    if (entry.isDirectory) {
+      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'build' || entry.name === 'target') {
+        return;
+      }
+      const reader = entry.createReader();
+      const nextPrefix = prefix ? prefix + '/' + entry.name : entry.name;
+      while (limitState.count < 500) {
+        const batch = await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
+        if (!batch || batch.length === 0) break;
+        for (const child of batch) {
+          await collectDroppedEntry(child, nextPrefix, outMap, limitState);
+          if (limitState.count >= 500) {
+            limitState.truncated = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  async function handleDroppedItems(dataTransfer) {
+    if (!dataTransfer) return;
+    const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+
+    // 优先使用 getAsFileSystemHandle()（Chrome/Edge）：拖入超大文件夹也零遍历、毫秒级拿到懒加载 DirectoryHandle！
+    if (items.length === 1 && typeof items[0].getAsFileSystemHandle === 'function') {
+      try {
+        const handle = await items[0].getAsFileSystemHandle();
+        if (handle && handle.kind === 'directory') {
+          applyDirectoryHandle(handle, false);
+          if (!shareActive && !shareStarting) {
+            await startShare();
+          }
+          return;
+        }
+      } catch (err) {
+        if (err && err.name === 'SecurityError') {
+          showToast('浏览器禁止直接授权该系统目录，请改选子目录');
+          return;
+        }
+      }
+    }
+
+    const entries = items
+      .map((it) => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
+      .filter(Boolean);
+
+    if (entries.length === 0) {
+      if (dataTransfer.files && dataTransfer.files.length > 0) {
+        handlePickedFiles(dataTransfer.files);
+      }
+      return;
+    }
+
+    const nextMap = new Map();
+    const limitState = { count: 0, truncated: false };
+    let rootName = '';
+    if (entries.length === 1 && entries[0].isDirectory) {
+      rootName = entries[0].name;
+      const reader = entries[0].createReader();
+      while (limitState.count < 500) {
+        const batch = await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
+        if (!batch || batch.length === 0) break;
+        for (const child of batch) {
+          await collectDroppedEntry(child, '', nextMap, limitState);
+          if (limitState.count >= 500) {
+            limitState.truncated = true;
+            break;
+          }
+        }
+      }
+    } else {
+      for (const entry of entries) {
+        await collectDroppedEntry(entry, '', nextMap, limitState);
+      }
+    }
+
+    if (nextMap.size === 0) {
+      showToast('拖入的内容中没有可共享文件');
+      return;
+    }
+    dirHandle = null;
+    selectedFiles = nextMap;
+    virtualRootName = rootName;
+    allowWrite = false;
+    $('#chkAllowWrite').checked = false;
+    $('#writeToggleWrap').hidden = true;
+    updateFilesUI();
+    syncPolicy();
+    appendLog('info', '已通过拖放授权 ' + (rootName ? '文件夹 ' + rootName + '（' + selectedFiles.size + ' 个文件' + (limitState.truncated ? '，已截断上限 500' : '') + '）' : selectedFiles.size + ' 个文件') + '（只读）');
+    if (!shareActive && !shareStarting) {
+      startShare();
+    }
+  }
+
+  function revokeFiles() {
+    dirHandle = null;
+    selectedFiles.clear();
+    virtualRootName = '';
+    allowWrite = false;
+    $('#chkAllowWrite').checked = false;
+    updateFilesUI();
+    syncPolicy();
+    appendLog('info', '已撤销文件与目录授权');
+  }
+
+  function updateFilesUI() {
+    const hasDir = !!dirHandle;
+    const hasFiles = selectedFiles.size > 0;
+    const enabled = hasDir || hasFiles;
+    $('#filesSummary').hidden = !enabled;
+    $('#btnRevokeFiles').hidden = !enabled;
+    $('#filesPill').className = enabled ? 'pill on' : 'pill off';
+    $('#filesPill').textContent = enabled ? (allowWrite ? '已授权·可写' : '已授权·只读') : '未授权';
+    if (hasDir) {
+      $('#filesRootName').textContent = '📁 ' + dirHandle.name;
+      $('#filesRootDetail').textContent = allowWrite ? '目录读写权限' : '目录只读权限';
+    } else if (hasFiles) {
+      let total = 0;
+      for (const f of selectedFiles.values()) total += f.size || 0;
+      $('#filesRootName').textContent = virtualRootName
+        ? ('📁 ' + virtualRootName + '（' + selectedFiles.size + ' 个文件）')
+        : ('📄 已选 ' + selectedFiles.size + ' 个文件/图片');
+      $('#filesRootDetail').textContent = '总大小 ' + formatBytes(total) + ' · 只读';
+    }
+  }
+
+  function normalizeRelParts(rawPath) {
+    const raw = String(rawPath || '');
+    if (raw.includes('\u0000')) {
+      throw new Error('path_outside_root: 路径包含非法空字符');
+    }
+    let s = raw.replace(/\\/g, '/').trim();
+    if (!s || s === '.' || s === '/') return [];
+    s = s.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!s) return [];
+    const out = [];
+    for (const seg of s.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        throw new Error('path_outside_root: 路径不允许越出浏览器授权根目录');
+      }
+      out.push(seg);
+    }
+    return out;
+  }
+
+  function globToRegExp(glob) {
+    const re = '^' + String(glob || '').replace(/\*\*\/|\*\*|\*|\?|[.+^${}()|[\]\\]/g, (tok) => {
+      if (tok === '**/') return '(?:.*/)?';
+      if (tok === '**') return '.*';
+      if (tok === '*') return '[^/]*';
+      if (tok === '?') return '[^/]';
+      return '\\' + tok;
+    }) + '$';
+    return new RegExp(re);
+  }
+
+  async function resolveHandle(parts, createFile) {
+    if (!dirHandle) throw new Error('permission denied: 尚未授权目录');
+    if (parts.length === 0) return { handle: dirHandle, kind: 'directory' };
+    let cur = dirHandle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      try {
+        cur = await cur.getDirectoryHandle(parts[i], { create: !!createFile });
+      } catch (err) {
+        throw new Error('file_not_found: ' + parts.join('/'));
+      }
+    }
+    const last = parts[parts.length - 1];
+    if (createFile) {
+      const fh = await cur.getFileHandle(last, { create: true });
+      return { handle: fh, kind: 'file' };
+    }
+    try {
+      const fh = await cur.getFileHandle(last);
+      return { handle: fh, kind: 'file' };
+    } catch (_) {
+      try {
+        const dh = await cur.getDirectoryHandle(last);
+        return { handle: dh, kind: 'directory' };
+      } catch (_) {
+        throw new Error('file_not_found: ' + parts.join('/'));
+      }
+    }
+  }
+
+  async function resolveFileObject(rawPath) {
+    const parts = normalizeRelParts(rawPath);
+    const rel = parts.join('/');
+    if (dirHandle) {
+      const r = await resolveHandle(parts, false);
+      if (r.kind !== 'file') throw new Error('not a file: ' + rel);
+      return await r.handle.getFile();
+    }
+    const f = selectedFiles.get(rel);
+    if (!f) throw new Error('file_not_found: ' + rel);
+    return f;
+  }
+
+  async function runListDir(args) {
+    const parts = normalizeRelParts(args && args.path);
+    const recursive = !!(args && args.recursive);
+    const maxEntries = Math.max(1, Math.min(2000, Number(args && args.max_entries) || 200));
+    const globRe = args && args.glob ? globToRegExp(args.glob) : null;
+    const entries = [];
+    let total = 0;
+    let truncated = false;
+
+    if (!dirHandle) {
+      // 虚拟只读目录树（支持 webkitdirectory / 拖放的多级子目录与单选文件）
+      const prefix = parts.length > 0 ? parts.join('/') + '/' : '';
+      const childDirs = new Set();
+      let matchedPrefixAny = parts.length === 0;
+      for (const [relPath, f] of selectedFiles.entries()) {
+        if (prefix && !relPath.startsWith(prefix)) continue;
+        matchedPrefixAny = true;
+        const rest = prefix ? relPath.slice(prefix.length) : relPath;
+        if (!rest) continue;
+        const slash = rest.indexOf('/');
+        if (!recursive && slash >= 0) {
+          const dirName = rest.slice(0, slash);
+          if (childDirs.has(dirName)) continue;
+          childDirs.add(dirName);
+          if (globRe && !globRe.test(dirName)) continue;
+          if (entries.length >= maxEntries) {
+            truncated = true;
+            continue;
+          }
+          total++;
+          entries.push({ name: dirName, kind: 'dir', size: 0, mtime: 0 });
+        } else {
+          const base = rest.split('/').pop() || rest;
+          if (globRe && !globRe.test(base)) continue;
+          if (entries.length >= maxEntries) {
+            truncated = true;
+            continue;
+          }
+          total++;
+          entries.push({
+            name: rest,
+            kind: 'file',
+            size: f.size || 0,
+            mtime: Math.floor((f.lastModified || Date.now()) / 1000),
+          });
+        }
+      }
+      if (!matchedPrefixAny) {
+        throw new Error('file_not_found: ' + parts.join('/'));
+      }
+      entries.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : (a.kind === 'dir' ? -1 : 1)));
+      return { entries, total, truncated };
+    }
+
+    const target = await resolveHandle(parts, false);
+    if (target.kind !== 'directory') {
+      throw new Error('not a directory: ' + parts.join('/'));
+    }
+
+    async function walk(dh, prefix) {
+      for await (const [name, handle] of dh.entries()) {
+        const rel = prefix ? prefix + '/' + name : name;
+        const isDir = handle.kind === 'directory';
+        const matched = !globRe || globRe.test(name);
+        if (matched) {
+          if (entries.length >= maxEntries) {
+            truncated = true;
+            return;
+          }
+          total++;
+          let size = 0;
+          let mtime = 0;
+          if (!isDir) {
+            try {
+              const f = await handle.getFile();
+              size = f.size || 0;
+              mtime = Math.floor((f.lastModified || 0) / 1000);
+            } catch (_) {}
+          }
+          entries.push({ name: rel, kind: isDir ? 'dir' : 'file', size, mtime });
+        }
+        if (isDir && recursive && !truncated) {
+          await walk(handle, rel);
+        }
+      }
+    }
+
+    await walk(target.handle, '');
+    const res = { entries, truncated };
+    if (!(recursive && truncated)) res.total = total;
+    return res;
+  }
+
+  async function runStat(args) {
+    const parts = normalizeRelParts(args && args.path);
+    if (!dirHandle) {
+      if (parts.length === 0) {
+        return { kind: 'dir', size: 0, mtime: Math.floor(Date.now() / 1000), mode: 0o755 };
+      }
+      const rel = parts.join('/');
+      const f = selectedFiles.get(rel);
+      if (f) {
+        return { kind: 'file', size: f.size || 0, mtime: Math.floor((f.lastModified || 0) / 1000), mode: 0o644 };
+      }
+      const dirPrefix = rel + '/';
+      for (const k of selectedFiles.keys()) {
+        if (k.startsWith(dirPrefix)) {
+          return { kind: 'dir', size: 0, mtime: Math.floor(Date.now() / 1000), mode: 0o755 };
+        }
+      }
+      throw new Error('file_not_found: ' + rel);
+    }
+    const r = await resolveHandle(parts, false);
+    if (r.kind === 'directory') {
+      return { kind: 'dir', size: 0, mtime: Math.floor(Date.now() / 1000), mode: 0o755 };
+    }
+    const f = await r.handle.getFile();
+    return { kind: 'file', size: f.size || 0, mtime: Math.floor((f.lastModified || 0) / 1000), mode: 0o644 };
+  }
+
+  async function runGlob(args) {
+    const rootParts = normalizeRelParts(args && args.root);
+    const pat = String((args && args.pattern) || '*');
+    const re = globToRegExp(pat);
+    const paths = [];
+    const list = await runListDir({ path: rootParts.join('/'), recursive: pat.includes('/'), max_entries: 1000 });
+    for (const e of list.entries) {
+      const targetName = pat.includes('/') ? e.name : (e.name.split('/').pop() || e.name);
+      if (re.test(targetName)) paths.push(e.name);
+    }
+    return { paths };
+  }
+
+  async function runReadFile(args) {
+    const f = await resolveFileObject(args && args.path);
+    const offset = Math.max(0, Number(args && args.offset) || 0);
+    let length = Number(args && args.length) || READ_DEFAULT_CHUNK;
+    if (length > READ_MAX_CHUNK) length = READ_MAX_CHUNK;
+    if (length <= 0) length = READ_DEFAULT_CHUNK;
+
+    const end = Math.min(f.size, offset + length);
+    const slice = f.slice(offset, end);
+    const bytes = new Uint8Array(await slice.arrayBuffer());
+    const eof = end >= f.size;
+    return {
+      bytes: bytesToBase64(bytes),
+      eof,
+      as_text: !!(args && args.as_text),
+    };
+  }
+
+  function withPathWriteLock(relKey, fn) {
+    const prev = writeQueues.get(relKey) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tail = next.then(() => {}, () => {});
+    writeQueues.set(relKey, tail);
+    tail.finally(() => {
+      if (writeQueues.get(relKey) === tail) {
+        writeQueues.delete(relKey);
+      }
+    });
+    return next;
+  }
+
+  async function runWriteFile(args) {
+    if (!dirHandle || !allowWrite) {
+      throw new Error('permission denied: 浏览器共享端当前未允许写入');
+    }
+    const parts = normalizeRelParts(args && args.path);
+    if (parts.length === 0) throw new Error('invalid path');
+    const relKey = parts.join('/');
+    const data = base64ToBytes(args && args.content);
+
+    const hasAt = args && args.at !== undefined && args.at !== null;
+    let atPos = 0;
+    if (hasAt) {
+      atPos = Number(args.at);
+      if (!Number.isFinite(atPos) || atPos < 0) {
+        throw new Error('invalid args: at offset must be >= 0');
+      }
+    }
+
+    return withPathWriteLock(relKey, async () => {
+      if (!dirHandle || !allowWrite) {
+        throw new Error('permission denied: 浏览器共享端当前未允许写入');
+      }
+      const create = hasAt || !!(args && args.create);
+      const target = await resolveHandle(parts, create);
+      if (target.kind !== 'file') throw new Error('cannot write to directory');
+
+      const keepExisting = hasAt || !!(args && args.append);
+      const writable = await target.handle.createWritable({ keepExistingData: keepExisting });
+      try {
+        if (hasAt) {
+          await writable.write({ type: 'write', position: atPos, data });
+        } else if (args && args.append) {
+          const cur = await target.handle.getFile();
+          await writable.write({ type: 'write', position: cur.size || 0, data });
+        } else {
+          await writable.write(data);
+        }
+        await writable.close();
+      } catch (err) {
+        try { await writable.abort(); } catch (_) {}
+        throw err;
+      }
+      return { bytes_written: data.byteLength };
+    });
+  }
+
+  async function runTailLog(args) {
+    const f = await resolveFileObject(args && args.path);
+    const nLines = Math.max(1, Math.min(5000, Number(args && args.lines) || 100));
+    const readWindow = Math.min(f.size, 256 * 1024);
+    const startOff = Math.max(0, f.size - readWindow);
+    const rawBytes = new Uint8Array(await f.slice(startOff, f.size).arrayBuffer());
+    // 非文件头切片时跳过开头可能被截断的 UTF-8 续字节（10xxxxxx）
+    let skip = 0;
+    if (startOff > 0) {
+      while (skip < rawBytes.length && skip < 4 && (rawBytes[skip] & 0xc0) === 0x80) {
+        skip++;
+      }
+    }
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(skip ? rawBytes.subarray(skip) : rawBytes);
+    const allLines = text.replace(/\r\n/g, '\n').split('\n');
+    if (allLines.length > 0 && allLines[allLines.length - 1] === '') allLines.pop();
+    let out = allLines.slice(-nLines).join('\n') + (allLines.length ? '\n' : '');
+    let truncated = false;
+    const enc = new TextEncoder();
+    const outBytes = enc.encode(out);
+    if (outBytes.byteLength > TAIL_MAX_BYTES) {
+      let cut = outBytes.byteLength - TAIL_MAX_BYTES;
+      while (cut < outBytes.byteLength && (outBytes[cut] & 0xc0) === 0x80) {
+        cut++;
+      }
+      out = new TextDecoder('utf-8', { fatal: false }).decode(outBytes.subarray(cut));
+      truncated = true;
+    }
+    return { followed: false, lines: out, lines_truncated: truncated };
+  }
+
+  async function runGrep(callID, args) {
+    const pat = String((args && args.pattern) || '');
+    if (!pat) throw new Error('pattern required');
+    let re;
+    try {
+      re = new RegExp(pat, args && args.ignore_case ? 'i' : '');
+    } catch (err) {
+      throw new Error('invalid grep pattern: ' + err.message);
+    }
+    const maxMatches = Math.max(1, Math.min(2000, Number(args && args.max_matches) || 500));
+    const globRe = args && args.glob ? globToRegExp(args.glob) : null;
+    const rootParts = normalizeRelParts(args && args.root);
+
+    let canceled = false;
+    const deadlineAt = performance.now() + GREP_DEADLINE_MS;
+    activeCalls.set(callID, { kind: 'grep', stop: () => { canceled = true; } });
+
+    const matches = [];
+    let truncated = false;
+    let scanned = 0;
+
+    async function scanFile(relPath, f) {
+      if (canceled || performance.now() > deadlineAt) {
+        truncated = true;
+        return;
+      }
+      if (f.size > GREP_MAX_FILE_BYTES) return;
+      scanned++;
+      const text = await f.text();
+      if (canceled || text.includes('\u0000')) return; // 跳过二进制文件
+      const lines = text.replace(/\r\n/g, '\n').split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if ((i & 255) === 0 && (canceled || performance.now() > deadlineAt)) {
+          truncated = true;
+          return;
+        }
+        const probeLine = lines[i].length > GREP_MAX_SCAN_LINE_CHARS
+          ? lines[i].slice(0, GREP_MAX_SCAN_LINE_CHARS)
+          : lines[i];
+        if (re.test(probeLine)) {
+          if (matches.length >= maxMatches) {
+            truncated = true;
+            return;
+          }
+          let lineText = lines[i];
+          let textTrunc = false;
+          if (lineText.length > GREP_MAX_LINE_LEN) {
+            lineText = lineText.slice(0, GREP_MAX_LINE_LEN);
+            textTrunc = true;
+          }
+          matches.push({
+            file: relPath,
+            line: i + 1,
+            text: lineText,
+            text_truncated: textTrunc || undefined,
+          });
+        }
+      }
+    }
+
+    if (!dirHandle) {
+      const rootStr = rootParts.join('/');
+      const rootPrefix = rootStr ? rootStr + '/' : '';
+      for (const [name, f] of selectedFiles.entries()) {
+        if (canceled || truncated || scanned >= GREP_MAX_FILES || performance.now() > deadlineAt) {
+          truncated = true;
+          break;
+        }
+        if (rootStr && name !== rootStr && !name.startsWith(rootPrefix)) continue;
+        const base = name.split('/').pop() || name;
+        if (globRe && !globRe.test(base)) continue;
+        const rel = rootPrefix && name.startsWith(rootPrefix) ? name.slice(rootPrefix.length) : name;
+        await scanFile(rel, f);
+      }
+      return { matches, truncated };
+    }
+
+    const root = await resolveHandle(rootParts, false);
+    if (root.kind === 'file') {
+      await scanFile(rootParts.join('/'), await root.handle.getFile());
+      return { matches, truncated };
+    }
+
+    async function walk(dh, prefix) {
+      for await (const [name, handle] of dh.entries()) {
+        if (canceled || truncated || scanned >= GREP_MAX_FILES || performance.now() > deadlineAt) {
+          truncated = true;
+          return;
+        }
+        const rel = prefix ? prefix + '/' + name : name;
+        if (handle.kind === 'directory') {
+          if (name === '.git' || name === 'node_modules') continue;
+          await walk(handle, rel);
+        } else {
+          if (globRe && !globRe.test(name)) continue;
+          try {
+            await scanFile(rel, await handle.getFile());
+          } catch (_) {}
+        }
+      }
+    }
+    await walk(root.handle, '');
+    return { matches, truncated };
+  }
+
+  async function runFileMD5(callID, args) {
+    const f = await resolveFileObject(args && args.path);
+    const opened = await workerRpc('md5-open', {});
+    if (!opened || !opened.ok || !opened.hid) {
+      throw new Error((opened && opened.error) || '初始化 MD5 失败');
+    }
+    const hid = opened.hid;
+    let canceled = false;
+    activeCalls.set(callID, { kind: 'file_md5', stop: () => { canceled = true; } });
+    let summed = false;
+    try {
+      for (let off = 0; off < f.size; off += MD5_CHUNK_BYTES) {
+        if (canceled) throw new Error('cancelled');
+        const buf = await f.slice(off, Math.min(f.size, off + MD5_CHUNK_BYTES)).arrayBuffer();
+        const upd = await workerRpc('md5-update', { hid, buf }, [buf]);
+        if (!upd || !upd.ok) {
+          throw new Error((upd && upd.error) || 'MD5 分块计算失败');
+        }
+      }
+      const res = await workerRpc('md5-sum', { hid });
+      summed = true;
+      if (!res || !res.ok || !res.md5) {
+        throw new Error((res && res.error) || '计算 MD5 失败');
+      }
+      return { md5: res.md5, size: f.size || 0 };
+    } finally {
+      if (!summed && worker) {
+        try { worker.postMessage({ type: 'md5-close', hid }); } catch (_) {}
+      }
+    }
+  }
+
+  // ---------------- 工具分发 ----------------
+
+  function cancelActiveCall(callID) {
+    const c = activeCalls.get(callID);
+    if (c) {
+      activeCalls.delete(callID);
+      try { c.stop(); } catch (_) {}
+    }
+  }
+
+  function cancelAllActiveCalls() {
+    for (const id of Array.from(activeCalls.keys())) {
+      cancelActiveCall(id);
+    }
+  }
+
+  async function handleToolInvoke(callID, tool, argsJSON) {
+    let args = {};
+    try { args = argsJSON ? JSON.parse(argsJSON) : {}; } catch (_) {}
+
+    const sendDone = (ok, payload) => {
+      activeCalls.delete(callID);
+      if (worker) {
+        worker.postMessage({
+          type: 'tool-done',
+          callID,
+          ok,
+          payload: ok ? JSON.stringify(payload || {}) : String(payload || 'tool error'),
+        });
+      }
+    };
+
+    try {
+      let result;
+      switch (tool) {
+        case 'screen_capture':
+          result = await runScreenCapture(args);
+          break;
+        case 'desktop_stream':
+          result = await startDesktopStream(callID, args);
+          break;
+        case 'list_dir':
+          result = await runListDir(args);
+          break;
+        case 'stat':
+          result = await runStat(args);
+          break;
+        case 'glob':
+          result = await runGlob(args);
+          break;
+        case 'read_file':
+          result = await runReadFile(args);
+          break;
+        case 'write_file':
+          result = await runWriteFile(args);
+          break;
+        case 'tail_log':
+          result = await runTailLog(args);
+          break;
+        case 'grep':
+          result = await runGrep(callID, args);
+          break;
+        case 'file_md5':
+          result = await runFileMD5(callID, args);
+          break;
+        default:
+          throw new Error('unsupported webshare tool: ' + tool);
+      }
+      sendDone(true, result);
+    } catch (err) {
+      sendDone(false, (err && err.message) || String(err));
+    }
+  }
+
+  // ---------------- 事件绑定 ----------------
+
+  function init() {
+    initRelaySelector();
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      const note = $('#screenSupportNote');
+      if (note) {
+        note.hidden = false;
+        note.textContent = '提示：当前浏览器（如移动端浏览器）不支持系统录屏，可使用「共享摄像头」或「选择文件 / 图片」。';
+      }
+      const btn = $('#btnShareScreen');
+      if (btn) btn.disabled = true;
+    }
+
+    $('#btnToggleShare').addEventListener('click', () => {
+      if (shareActive) stopShare();
+      else startShare();
+    });
+
+    $('#btnCopyCode').addEventListener('click', async () => {
+      if (!activeCode) return;
+      try {
+        await navigator.clipboard.writeText(activeCode);
+        showToast('已复制协助码：' + activeCode);
+      } catch (_) {
+        showToast('请手动复制协助码：' + activeCode);
+      }
+    });
+
+    $('#btnShareScreen').addEventListener('click', () => {
+      if (mediaStream && mediaKind === 'screen') stopMediaShare(false);
+      else startMediaShare('screen');
+    });
+    $('#btnShareCamera').addEventListener('click', () => {
+      if (mediaStream && mediaKind === 'camera') stopMediaShare(false);
+      else startMediaShare('camera');
+    });
+    $('#btnQuickStopScreen').addEventListener('click', () => stopMediaShare(false));
+    renderShareToggleBtn();
+    renderMediaBtns();
+
+    $('#fileInput').addEventListener('change', (ev) => {
+      handlePickedFiles(ev.target.files);
+      ev.target.value = '';
+    });
+    $('#btnRevokeFiles').addEventListener('click', revokeFiles);
+
+    // 拖放文件夹/文件直接授权（零系统模态弹窗），点击拖放区可选取单个/多个文件与图片
+    const dropCard = $('#filesCard');
+    const dropZone = $('#dropZone');
+    if (dropZone) {
+      dropZone.addEventListener('click', () => $('#fileInput').click());
+      dropZone.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          $('#fileInput').click();
+        }
+      });
+    }
+    if (dropCard) {
+      dropCard.addEventListener('dragover', (ev) => {
+        ev.preventDefault();
+        if (dropZone) dropZone.classList.add('dragover');
+      });
+      dropCard.addEventListener('dragleave', (ev) => {
+        if (!dropCard.contains(ev.relatedTarget) && dropZone) {
+          dropZone.classList.remove('dragover');
+        }
+      });
+      dropCard.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        if (dropZone) dropZone.classList.remove('dragover');
+        handleDroppedItems(ev.dataTransfer);
+      });
+    }
+
+    const video = $('#previewVideo');
+    if (video) {
+      video.addEventListener('loadedmetadata', updatePreviewMeta);
+      video.addEventListener('resize', updatePreviewMeta);
+    }
+
+    $('#chkAllowWrite').addEventListener('change', async (ev) => {
+      const want = !!ev.target.checked;
+      const targetHandle = dirHandle;
+      if (want && targetHandle && typeof targetHandle.requestPermission === 'function') {
+        try {
+          const perm = await targetHandle.requestPermission({ mode: 'readwrite' });
+          if (dirHandle !== targetHandle) {
+            ev.target.checked = allowWrite;
+            return;
+          }
+          if (perm !== 'granted') {
+            ev.target.checked = false;
+            showToast('未获得目录写入权限，保持只读模式');
+            return;
+          }
+        } catch (err) {
+          if (dirHandle !== targetHandle) return;
+          ev.target.checked = false;
+          showToast('申请写入权限失败：' + err.message);
+          return;
+        }
+      }
+      if (dirHandle !== targetHandle) return;
+      allowWrite = want;
+      updateFilesUI();
+      syncPolicy();
+      appendLog(want ? 'warn' : 'info', want ? '已允许远端向授权目录写入文件' : '已切回只读模式');
+    });
+
+    $('#btnClearLog').addEventListener('click', () => {
+      $('#auditLog').innerHTML = '<div class="log-empty">日志已清空。</div>';
+    });
+
+    window.addEventListener('beforeunload', () => {
+      stopMediaShare(true);
+      if (worker) {
+        try { worker.postMessage({ type: 'stop' }); } catch (_) {}
+      }
+    });
+  }
+
+  init();
+})();

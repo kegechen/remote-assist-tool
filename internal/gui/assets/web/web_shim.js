@@ -768,6 +768,21 @@
         tag.textContent = 'Web·WASM';
         tag.style.cssText = 'margin-left:6px;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;background:var(--accent-soft);color:var(--accent-hi);border:1px solid var(--accent-line)';
         brand.appendChild(tag);
+
+        const shareLink = document.createElement('a');
+        shareLink.href = '/share';
+        shareLink.textContent = '发起共享';
+        shareLink.title = '在浏览器中发起屏幕/文件共享并生成协助码';
+        shareLink.style.cssText = 'margin-left:8px;padding:2px 8px;border-radius:5px;font-size:11px;font-weight:550;text-decoration:none;color:var(--muted);border:1px solid var(--line-hi);transition:color .15s,border-color .15s';
+        shareLink.addEventListener('mouseenter', () => {
+          shareLink.style.color = 'var(--text)';
+          shareLink.style.borderColor = 'var(--accent-hi)';
+        });
+        shareLink.addEventListener('mouseleave', () => {
+          shareLink.style.color = 'var(--muted)';
+          shareLink.style.borderColor = 'var(--line-hi)';
+        });
+        brand.appendChild(shareLink);
       }
       // 纯浏览器模式拦截「选择本地文件升级」（其底层走 XHR POST /api/upgrade，无法由 fetch shim 接管）
       const upSel = document.querySelector('#upgrade-select');
