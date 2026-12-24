@@ -171,11 +171,14 @@ func main() {
 	}
 
 	binPath := cfg.CLIBin
+	embeddedMode := false
 	if binPath == "" {
 		binPath, err = findRemoteBin()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "找不到 remote 可执行文件: %v\n", err)
-			os.Exit(1)
+			// 未下载外部 CLI 时自动回退到进程内嵌的 Go help 引擎（支持 QUIC / P2P / 节点目录）
+			binPath = ""
+			embeddedMode = true
+			fmt.Fprintf(os.Stderr, "未找到外部 remote-assist-cli，自动启用内置 Go help 引擎（如需指定外部 CLI 可用 --cli）\n")
 		}
 	} else if st, statErr := os.Stat(binPath); statErr != nil {
 		fmt.Fprintf(os.Stderr, "指定的 CLI 不存在 (%s): %v\n", binPath, statErr)
@@ -186,7 +189,7 @@ func main() {
 	}
 
 	srv := gui.NewServer(binPath, cfg.Server)
-	if srv.CLIVersion() == "" {
+	if !embeddedMode && srv.CLIVersion() == "" {
 		if v := probeCLIVersion(binPath); v != "" {
 			srv.SetCLIVersion(v)
 		}
@@ -212,8 +215,13 @@ func main() {
 	url := "http://" + actualAddr + "/?token=" + srv.Token()
 	fmt.Println("Remote Assist GUI 已启动:", url)
 	fmt.Println("在浏览器中打开上面的地址（**必须带 token**）。Ctrl+C 退出。")
-	srv.AppendLog("webui", fmt.Sprintf("Remote Assist WebUI %s 已启动，监听 http://%s（CLI: %s %s）",
-		version.Info(), actualAddr, filepath.Base(binPath), srv.CLIVersion()))
+	if embeddedMode {
+		srv.AppendLog("webui", fmt.Sprintf("Remote Assist WebUI %s 已启动，监听 http://%s（内置 help 引擎 %s，未检测到外部 CLI）",
+			version.Info(), actualAddr, srv.CLIVersion()))
+	} else {
+		srv.AppendLog("webui", fmt.Sprintf("Remote Assist WebUI %s 已启动，监听 http://%s（CLI: %s %s）",
+			version.Info(), actualAddr, filepath.Base(binPath), srv.CLIVersion()))
+	}
 	if cfg.Server != "" {
 		srv.AppendLog("webui", fmt.Sprintf("已指定默认中转地址: %s", cfg.Server))
 	}

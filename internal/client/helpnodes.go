@@ -109,13 +109,25 @@ func defaultNodeForHelp(v *directory.Verified) *directory.Node {
 
 // connect 让 c 连上 n（nil 表示默认地址 defaultAddr，按配置走 TOFU）。c 应处于已 Close 的状态。
 func (hn *helpNodes) connect(c *Client, n *directory.Node, r helpRoute, defaultAddr string) error {
+	return hn.connectCtx(context.Background(), c, n, r, defaultAddr)
+}
+
+func (hn *helpNodes) connectCtx(ctx context.Context, c *Client, n *directory.Node, r helpRoute, defaultAddr string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if n == nil {
 		c.leaveNode(defaultAddr)
 		return c.Connect()
 	}
-	nc, err := dialListedNode(context.Background(), hn.dm, hn.transport, hn.logf, *n, "", r.cache, r.v)
+	nc, err := dialListedNode(ctx, hn.dm, hn.transport, hn.logf, *n, "", r.cache, r.v)
 	if err != nil {
 		return nodeError(*n, err)
+	}
+	// 复核 ctx：若在 dialListedNode 返回瞬间发生取消/Close，立即关掉新连接，避免 adoptNode 重置 c.closed=false 复活已关客户端。
+	if err := ctx.Err(); err != nil {
+		_ = nc.Conn.Close()
+		return err
 	}
 	c.adoptNode(nc)
 	return nil
@@ -141,7 +153,8 @@ func (h *HelpMode) UseNodeList(home string) {
 // 两种 connect 的 STUN 都跟着实际连上的 relay。
 func (b *HelpMCPBootstrap) UseNodeList(home string) {
 	b.stunFollowsRelay = true
-	b.nodes = newHelpNodesAt(home, b.cfg.Transport)
+	logf := func(format string, args ...any) { fmt.Fprintf(b.errw(), format+"\n", args...) }
+	b.nodes = newHelpNodesAtWithLog(home, b.cfg.Transport, logf)
 }
 
 // LearnNodeList 用于显式模式（指定了 relay）：照旧只连指定的地址、按配置走 TOFU，展示不变；加入时带上列表位置、
@@ -153,7 +166,8 @@ func (h *HelpMode) LearnNodeList(home string) {
 
 // LearnNodeList 同 HelpMode.LearnNodeList：每次 connect（带不带 server）都照旧只连指定的地址，只学列表。
 func (b *HelpMCPBootstrap) LearnNodeList(home string) {
-	b.learn = newOfflineDirManager(home, helpLogf)
+	logf := func(format string, args ...any) { fmt.Fprintf(b.errw(), format+"\n", args...) }
+	b.learn = newOfflineDirManager(home, logf)
 }
 
 // helpLogf 是 help 列表提示的去处：stderr（MCP 的 stdout 是协议通道），有日志文件时再写一份进去（spec 6.8）。
@@ -161,11 +175,18 @@ func helpLogf(format string, args ...any) { fmt.Fprintf(stderrLog(), format+"\n"
 
 // newHelpNodesAt 建 help 用的列表状态，提示打到 stderr。
 func newHelpNodesAt(home, transport string) *helpNodes {
-	dm := newDirManager(home, helpLogf)
+	return newHelpNodesAtWithLog(home, transport, helpLogf)
+}
+
+func newHelpNodesAtWithLog(home, transport string, logf func(string, ...any)) *helpNodes {
+	if logf == nil {
+		logf = helpLogf
+	}
+	dm := newDirManager(home, logf)
 	if dm == nil {
 		return nil
 	}
-	return newHelpNodes(dm, transport, helpLogf)
+	return newHelpNodes(dm, transport, logf)
 }
 
 // useNodes 让 h 按 hn 选节点；没有能用的列表时连现在配置的地址。
@@ -187,15 +208,22 @@ func (h *HelpMode) p2pSTUN() string {
 // connectAndJoin 连上 relay 并加入会话。自动模式下按协助码选节点，并做过渡期回退（spec 6.4）。
 // 连 relay 失败返回 *relayConnectError；加入失败时已经 Close。
 func (h *HelpMode) connectAndJoin() (*proto.JoinResponse, error) {
+	return h.connectAndJoinCtx(context.Background())
+}
+
+func (h *HelpMode) connectAndJoinCtx(ctx context.Context) (*proto.JoinResponse, error) {
 	hn := h.nodes
 	if hn == nil {
 		return h.joinVia(h.client.Connect)
 	}
 	r := hn.route(h.code)
-	resp, err := h.joinVia(func() error { return hn.connect(h.client, r.node, r, h.defaultAddr) })
+	resp, err := h.joinVia(func() error { return hn.connectCtx(ctx, h.client, r.node, r, h.defaultAddr) })
 	if err == nil {
 		h.node = r.node
 		return resp, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
 	}
 	d := defaultNodeForHelp(r.v)
 	// 过渡期回退只接 relay 不说原因的拒绝（ErrJoinFailed：码不对、已过期、节点停用等）。连不上、读写失败、封禁不回退；
@@ -205,7 +233,7 @@ func (h *HelpMode) connectAndJoin() (*proto.JoinResponse, error) {
 		return nil, err
 	}
 	hn.logf("[relay] 在节点 %s上加入失败（%v），到默认节点再试一次（节点列表启用之前发的协助码在默认节点上）", nodeLabel(*r.node), err)
-	resp, ferr := h.joinVia(func() error { return hn.connect(h.client, d, r, h.defaultAddr) })
+	resp, ferr := h.joinVia(func() error { return hn.connectCtx(ctx, h.client, d, r, h.defaultAddr) })
 	if ferr != nil {
 		hn.logf("[relay] 默认节点上也没能加入（%v）", ferr)
 		// 报按前缀找到的节点上的错误：码的首位说它属于那里。
@@ -233,7 +261,11 @@ func (h *HelpMode) joinVia(connect func() error) (*proto.JoinResponse, error) {
 	if err == nil || !errors.As(err, &silent) || !silent.fallback {
 		return resp, err
 	}
-	fmt.Fprintf(stderrLog(), "[relay] %v；优先用 QUIC（UDP）重试\n", err)
+	if h.nodes != nil && h.nodes.logf != nil {
+		h.nodes.logf("[relay] %v；优先用 QUIC（UDP）重试", err)
+	} else {
+		fmt.Fprintf(stderrLog(), "[relay] %v；优先用 QUIC（UDP）重试\n", err)
+	}
 	// 发出去的方向是通的：relay 多半收下了这次加入，协助端的位置由刚才那条 TCP 连接占着。joinOrClose 已经关掉它，
 	// relay 读到关闭才把位置腾出来（之后 5 秒内新来的协助端可以顶替）；QUIC 上的加入抢在前面到，会被当成「已有
 	// 协助端」拒掉。

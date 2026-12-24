@@ -107,6 +107,12 @@ type HelpMCPBootstrap struct {
 	// lanServer 测试注入点，nil 时用 IsLANServer。本机回环上的端到端测试要走 auto 模式的
 	// P2P，得绕开「私网 relay 跳过 P2P」。
 	lanServer func(string) bool
+	// connecting / connectCancel 记录正在建连/Join/握手中的临时客户端（受 b.mu 保护），
+	// 供 b.Close() 立即打断在途连接，防止进程内嵌入模式取消/重连时占槽与幽灵日志泄漏。
+	connecting    *Client
+	connectCancel context.CancelFunc
+	// closed 由 Close() 置位，阻止关闭后的并发 connect 发布新会话（供进程内嵌入模式回收资源）。
+	closed atomic.Bool
 }
 
 func (b *HelpMCPBootstrap) isLANServer(addr string) bool {
@@ -134,6 +140,10 @@ func NewHelpMCPBootstrap(cfg *Config) *HelpMCPBootstrap {
 // SetSelfUpdate 注入自升级执行器（--self-update）；必须在 Run 之前调用。
 func (b *HelpMCPBootstrap) SetSelfUpdate(r *selfupdate.Runner) { b.selfUpdate = r }
 
+// SetStderr 注入面向用户的提示与进度输出目标；nil 时默认走 stderrLog()/os.Stderr。
+// 必须在 Run / Serve 之前调用（供 webui 内置 help 引擎采集日志与上传进度）。
+func (b *HelpMCPBootstrap) SetStderr(w io.Writer) { b.stderr = w }
+
 // errw 返回 connect 提示的去处，见 stderr；没换的时候是 stderr，有日志文件时再写一份进去（spec 6.8）。
 func (b *HelpMCPBootstrap) errw() io.Writer {
 	if b.stderr != nil {
@@ -142,14 +152,50 @@ func (b *HelpMCPBootstrap) errw() io.Writer {
 	return stderrLog()
 }
 
-// Run 阻塞跑 MCP stdio server，直到 stdin EOF
+// progressOut 返回传输进度行（[upload]/[download]）输出目标：
+// 进程内嵌入设置了 b.stderr 时写给调用方（供 GUI 解析上传进度条），CLI 模式保持写 os.Stderr（不写日志文件，spec 6.8）。
+func (b *HelpMCPBootstrap) progressOut() io.Writer {
+	if b.stderr != nil {
+		return b.stderr
+	}
+	return os.Stderr
+}
+
+// Run 阻塞跑 MCP stdio server，直到 stdin EOF。
 func (b *HelpMCPBootstrap) Run(ctx context.Context) error {
-	fmt.Fprintln(stderrLog(), "MCP stdio 模式（bootstrap）：等待 AI agent 通过 connect 工具提供协助码")
+	return b.Serve(ctx, os.Stdin, os.Stdout)
+}
+
+// Serve 在指定的 in/out 流上运行 MCP server，返回时自动拆除活跃会话并回收连接/P2P 套接字。
+func (b *HelpMCPBootstrap) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
+	defer b.Close()
+	fmt.Fprintln(b.errw(), "MCP stdio 模式（bootstrap）：等待 AI agent 通过 connect 工具提供协助码")
 	if b.selfUpdate != nil {
 		go b.selfUpdate.Run(ctx)
 	}
 	srv := mcp.NewServer(b)
-	return srv.Serve(ctx, os.Stdin, os.Stdout)
+	return srv.Serve(ctx, in, out)
+}
+
+// Close 拆除当前活跃会话与在途建连，并阻止后续 connect 发布新会话（幂等，并发安全）。
+func (b *HelpMCPBootstrap) Close() {
+	b.closed.Store(true)
+	b.mu.Lock()
+	link := b.link
+	connecting := b.connecting
+	connectCancel := b.connectCancel
+	b.connecting = nil
+	b.connectCancel = nil
+	b.mu.Unlock()
+	if connectCancel != nil {
+		connectCancel()
+	}
+	if connecting != nil {
+		connecting.Close()
+	}
+	if link != nil {
+		link.teardown(errors.New("mcp closed"))
+	}
 }
 
 // CallTool 实现 mcp.ToolCaller。
@@ -245,7 +291,7 @@ func (b *HelpMCPBootstrap) transferWithReconnect(ctx context.Context, name strin
 		}
 		return b.doDownloadFile(ctx, br, a)
 	}
-	return transferLoop(ctx, name, args, run, func() error { return b.reconnect(ctx) })
+	return transferLoopWithLog(ctx, name, args, b.errw(), run, func() error { return b.reconnect(ctx) })
 }
 
 // transferLoop 对 run 做自动重连+续传：run 返回 tunnel_lost/not_connected 类错误时，
@@ -253,6 +299,14 @@ func (b *HelpMCPBootstrap) transferWithReconnect(ctx context.Context, name strin
 // 抽成自由函数便于对 run/reconnect 注入 mock 做单测。
 func transferLoop(ctx context.Context, name string, args json.RawMessage,
 	run func(json.RawMessage) (json.RawMessage, error), reconnect func() error) (json.RawMessage, error) {
+	return transferLoopWithLog(ctx, name, args, stderrLog(), run, reconnect)
+}
+
+func transferLoopWithLog(ctx context.Context, name string, args json.RawMessage, errw io.Writer,
+	run func(json.RawMessage) (json.RawMessage, error), reconnect func() error) (json.RawMessage, error) {
+	if errw == nil {
+		errw = stderrLog()
+	}
 	cur := args
 	for attempt := 0; ; attempt++ {
 		res, err := run(cur)
@@ -275,7 +329,7 @@ func transferLoop(ctx context.Context, name string, args json.RawMessage,
 			return nil, aerr
 		}
 		cur = next
-		fmt.Fprintf(stderrLog(), "[%s] 隧道断开→已自动重连，第 %d 次续传...\n", name, attempt+1)
+		fmt.Fprintf(errw, "[%s] 隧道断开→已自动重连，第 %d 次续传...\n", name, attempt+1)
 	}
 }
 
@@ -415,6 +469,9 @@ func blockedConnectError() error {
 // connectLocked 建立（或复用）一次连接，调用方须持有 connectMu。fromReconnect 标明调用
 // 来自传输中的自动重连：那是在沿用缓存参数，不代表调用方的新意图，不能动缓存。
 func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fromReconnect bool) (json.RawMessage, error) {
+	if b.closed.Load() {
+		return nil, context.Canceled
+	}
 
 	// schema 里明说了 "http://host:port is rejected"——那就真得拒绝。不挡的话
 	// NormalizeServerAddr 会把它揉成 "[http://1.2.3.4:8443]:8443" 再去拨号，报错指不到
@@ -428,7 +485,7 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 		if a.Code == "" {
 			a.Code = proto.NoAuthCode
 		}
-		fmt.Fprintln(stderrLog(), "WARNING: NO-AUTH mode — connecting without authentication. Only safe on trusted private LANs.")
+		fmt.Fprintln(b.errw(), "WARNING: NO-AUTH mode — connecting without authentication. Only safe on trusted private LANs.")
 	}
 	if a.Code == "" {
 		return nil, fmt.Errorf("code required (or set no_auth=true for trusted LANs)")
@@ -510,6 +567,51 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 
 	h := NewHelpModeMCP(&effectiveCfg, a.Code)
 	h.stunFollowsRelay = b.stunFollowsRelay
+
+	// 登记在途连接，确保 b.Close() 或 ctx 取消能立即中止拨号/Join/握手，不留幽灵占槽连接。
+	connCtx, connCancel := context.WithCancel(ctx)
+	b.mu.Lock()
+	if b.closed.Load() {
+		b.mu.Unlock()
+		connCancel()
+		h.client.Close()
+		return nil, context.Canceled
+	}
+	b.connecting = h.client
+	b.connectCancel = connCancel
+	b.mu.Unlock()
+
+	connectDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-connCtx.Done():
+			h.client.Close()
+		case <-connectDone:
+		}
+	}()
+
+	stopped := false
+	stopConnectWatch := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		close(connectDone)
+		// 必须先等监视 goroutine 确认退出再调用 connCancel()，避免 connectDone 与 connCtx.Done()
+		// 同时就绪导致 select 误选 connCtx.Done() 关掉刚建好的健康连接。
+		<-watchDone
+		connCancel()
+		b.mu.Lock()
+		if b.connecting == h.client {
+			b.connecting = nil
+			b.connectCancel = nil
+		}
+		b.mu.Unlock()
+	}
+	defer stopConnectWatch()
+
 	switch {
 	case target.Auto:
 		h.useNodes(b.nodes)
@@ -524,8 +626,11 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 	default:
 		h.learn = b.learn
 	}
-	resp, err := h.connectAndJoin()
+	resp, err := h.connectAndJoinCtx(connCtx)
 	if err != nil {
+		if b.closed.Load() || errors.Is(connCtx.Err(), context.Canceled) {
+			return nil, context.Canceled
+		}
 		var ce *relayConnectError
 		switch {
 		case errors.Is(err, proto.ErrBlocked):
@@ -550,6 +655,10 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 	if h.node != nil {
 		// 写实际连的地址（可能是本机专用地址）：这一行是给本机看的，与协助信息里给协助端的地址不同。
 		desc = relayDescOnNode(target.Server)
+	}
+	if b.closed.Load() || connCtx.Err() != nil {
+		h.client.Close()
+		return nil, context.Canceled
 	}
 	errw := b.errw()
 	fmt.Fprintf(errw, "MCP: 已连接中转服务 %s\n", desc)
@@ -633,9 +742,20 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 		b.selfUpdate.Offered(selfUpdateInfo(h.node, resp.UpdateInfo))
 	}
 
+	// 建连与握手完成：在发布活动会话前停掉取消监视器，避免单次 connect ctx 结束时误关长连接。
+	stopConnectWatch()
+
 	// 必须在启动读循环前发布活动状态。否则连接若立即断开，teardown 可能先运行却
 	// 因 b.bridge 尚未登记而清理不到，随后这里反而缓存一个已经死亡的会话。
 	b.mu.Lock()
+	if b.closed.Load() || ctx.Err() != nil {
+		b.mu.Unlock()
+		teardown(errors.New("mcp closed"))
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, context.Canceled
+	}
 	b.help = h
 	b.bridge = bridge
 	b.link = link
@@ -654,7 +774,7 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 	// 私网/loopback relay（standalone / 同 LAN）下 relay 已直连、P2P 多余，且 standalone
 	// 不启 STUN 必然打洞超时；auto 模式自动跳过，省掉后台徒劳重试。
 	if p2pMode == p2p.P2PModeAuto && b.isLANServer(target.Server) {
-		fmt.Fprintf(stderrLog(), "MCP: server %s 为私网/loopback，relay 已 LAN 直连，跳过 P2P（如需强制用 --p2p required）\n", target.Server)
+		fmt.Fprintf(b.errw(), "MCP: server %s 为私网/loopback，relay 已 LAN 直连，跳过 P2P（如需强制用 --p2p required）\n", target.Server)
 		p2pMode = p2p.P2PModeDisabled
 	}
 	// upgradeDone 报告后台升级的最终结果，仅 --p2p required 会去等它。
@@ -683,7 +803,7 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 				"其打洞包不带认证、本端一律拒绝，P2P 无法建立。请升级对端；" +
 				"本端以 --p2p required 启动，不接受中转，这是启动参数、会话中无法更改，请如实告知用户由其决定")
 		}
-		fmt.Fprintln(stderrLog(), "MCP: 对端为旧版本（工具协议 v1），P2P 直连不可用，全程使用中转")
+		fmt.Fprintln(b.errw(), "MCP: 对端为旧版本（工具协议 v1），P2P 直连不可用，全程使用中转")
 	}
 	if p2pMode != p2p.P2PModeDisabled && !sess.Legacy() {
 		go b.upgradeToP2P(link, &effectiveCfg, resp.SessionID, p2pMode, upgradeDone)
@@ -733,8 +853,12 @@ func (b *HelpMCPBootstrap) upgradeToP2P(l *helpLink, cfg *Config, sessionID stri
 		default:
 		}
 	}
+	if l.closed() {
+		notify(false)
+		return
+	}
 
-	fmt.Fprintln(stderrLog(), "MCP: 后台尝试 P2P 直连...")
+	fmt.Fprintln(b.errw(), "MCP: 后台尝试 P2P 直连...")
 
 	// manager 在这里启动而不是在 connect 主路径上：Start 内含同步 STUN 竞速发现（UDP 被封
 	// 时要等满约 4 秒的时限），放主路径会让 connect 干等，与「连接立即可用、P2P 后台升级」
@@ -748,7 +872,10 @@ func (b *HelpMCPBootstrap) upgradeToP2P(l *helpLink, cfg *Config, sessionID stri
 	mgr.SetAuthCode(h.code)
 	mgr.SetSTUNCandidates(h.client.relaySTUNServers())
 	mgr.SetRelayConn(h.client)
-	l.setManager(mgr) // 登记给 teardown 回收
+	if !l.setManager(mgr) { // 登记给 teardown 回收；会话已拆则跳过 Start 直接退出
+		notify(false)
+		return
+	}
 	resultCh, startErr := mgr.Start(sessionID, false)
 	if startErr != nil {
 		log.Printf("MCP P2P manager start failed, staying on relay: %v", startErr)
@@ -775,7 +902,7 @@ func (b *HelpMCPBootstrap) upgradeToP2P(l *helpLink, cfg *Config, sessionID stri
 		if result.Err != nil {
 			log.Printf("MCP P2P negotiation failed, staying on relay: %v", result.Err)
 		}
-		fmt.Fprintln(stderrLog(), "MCP: P2P 未建立，继续使用中转（不影响使用）")
+		fmt.Fprintln(b.errw(), "MCP: P2P 未建立，继续使用中转（不影响使用）")
 		mgr.Close()
 		notify(false)
 		return
@@ -793,7 +920,7 @@ func (b *HelpMCPBootstrap) upgradeToP2P(l *helpLink, cfg *Config, sessionID stri
 	if err := pc.ProbeBidirectional(p2pProbeTimeout); err != nil {
 		// 最典型的场景：打洞只单向通（我收得到对方，对方收不到我）。隧道看似建成，
 		// 实际发出去的包对端永远收不到 —— 必须原地放弃，留在 relay。
-		fmt.Fprintf(stderrLog(), "MCP: P2P 双向探活未通过（%v），继续使用中转\n", err)
+		fmt.Fprintf(b.errw(), "MCP: P2P 双向探活未通过（%v），继续使用中转\n", err)
 		result.Tunnel.Close()
 		mgr.Close()
 		notify(false)
@@ -820,7 +947,7 @@ func (b *HelpMCPBootstrap) upgradeToP2P(l *helpLink, cfg *Config, sessionID stri
 	if h.dgramMux != nil {
 		h.dgramMux.SetP2P(pc)
 	}
-	fmt.Fprintln(stderrLog(), "MCP: 已切换到 "+result.Tunnel.Describe())
+	fmt.Fprintln(b.errw(), "MCP: 已切换到 "+result.Tunnel.Describe())
 
 	b.mu.Lock()
 	if b.bridge == bridge {
@@ -899,7 +1026,7 @@ func (b *HelpMCPBootstrap) downgradeToRelay(
 		teardown(fmt.Errorf("tunnel_lost: 隧道已断开（%w），请重新 connect", cause))
 		return
 	}
-	fmt.Fprintf(stderrLog(), "MCP: P2P 隧道中断（%v），正在切回中转...\n", cause)
+	fmt.Fprintf(b.errw(), "MCP: P2P 隧道中断（%v），正在切回中转...\n", cause)
 
 	// 排空可能残留的陈旧 Ack，否则会被当成本次握手的应答，派生出错误的 key。
 	select {
@@ -960,7 +1087,7 @@ func (b *HelpMCPBootstrap) downgradeToRelay(
 			b.activeResult.P2PPath = ""
 		}
 		b.mu.Unlock()
-		fmt.Fprintln(stderrLog(), "MCP: 已切回中转模式，连接继续可用")
+		fmt.Fprintln(b.errw(), "MCP: 已切回中转模式，连接继续可用")
 	}
 	return
 }
@@ -1034,9 +1161,9 @@ func callToolRetry(ctx context.Context, br toolCaller, name string, args json.Ra
 // 但对「偶尔推二进制过跨境链路」的场景，正确性 + 带进度续传 >> 吞吐。
 const uploadConcurrency = 1
 
-// progressLoop 周期性把传输进度打到 stderr，直到 stop 关闭。done 由各 chunk goroutine
+// progressLoop 周期性把传输进度打到 w，直到 stop 关闭。done 由各 chunk goroutine
 // 原子累加，total 为文件总大小（<=0 时只报已传字节）。
-func progressLoop(op, path string, done *atomic.Int64, total int64, stop <-chan struct{}) {
+func progressLoop(w io.Writer, op, path string, done *atomic.Int64, total int64, stop <-chan struct{}) {
 	ticker := time.NewTicker(800 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -1044,19 +1171,26 @@ func progressLoop(op, path string, done *atomic.Int64, total int64, stop <-chan 
 		case <-stop:
 			return
 		case <-ticker.C:
-			logTransferProgress(op, path, done.Load(), total)
+			logTransferProgressTo(w, op, path, done.Load(), total)
 		}
 	}
 }
 
 // logTransferProgress 输出一行传输进度到 stderr。只上终端、不写日志文件：路径是被协助机器上的（spec 6.8）。
 func logTransferProgress(op, path string, done, total int64) {
+	logTransferProgressTo(os.Stderr, op, path, done, total)
+}
+
+func logTransferProgressTo(w io.Writer, op, path string, done, total int64) {
+	if w == nil {
+		w = os.Stderr
+	}
 	const mib = 1 << 20
 	if total > 0 {
-		fmt.Fprintf(os.Stderr, "[%s] %s %.1f%% (%.1f/%.1f MiB)\n",
+		fmt.Fprintf(w, "[%s] %s %.1f%% (%.1f/%.1f MiB)\n",
 			op, path, float64(done)/float64(total)*100, float64(done)/float64(mib), float64(total)/float64(mib))
 	} else {
-		fmt.Fprintf(os.Stderr, "[%s] %s %.1f MiB\n", op, path, float64(done)/float64(mib))
+		fmt.Fprintf(w, "[%s] %s %.1f MiB\n", op, path, float64(done)/float64(mib))
 	}
 }
 
@@ -1125,7 +1259,7 @@ func (b *HelpMCPBootstrap) doUploadFile(ctx context.Context, br toolCaller, raw 
 	var doneBytes atomic.Int64
 	doneBytes.Store(a.Offset)
 	progStop := make(chan struct{})
-	go progressLoop("upload", a.RemotePath, &doneBytes, totalSize, progStop)
+	go progressLoop(b.progressOut(), "upload", a.RemotePath, &doneBytes, totalSize, progStop)
 
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1213,7 +1347,7 @@ func (b *HelpMCPBootstrap) doUploadFile(ctx context.Context, br toolCaller, raw 
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	logTransferProgress("upload", a.RemotePath, total, totalSize) // 收尾打印 100%
+	logTransferProgressTo(b.progressOut(), "upload", a.RemotePath, total, totalSize) // 收尾打印 100%
 	return json.Marshal(fileTransferResult{Bytes: total, Chunks: chunks})
 }
 
@@ -1263,7 +1397,7 @@ func (b *HelpMCPBootstrap) doDownloadFile(ctx context.Context, br toolCaller, ra
 	var doneBytes atomic.Int64
 	doneBytes.Store(a.Offset)
 	progStop := make(chan struct{})
-	go progressLoop("download", a.LocalPath, &doneBytes, totalSize, progStop)
+	go progressLoop(b.progressOut(), "download", a.LocalPath, &doneBytes, totalSize, progStop)
 	defer close(progStop)
 	for {
 		rargs, _ := json.Marshal(struct {
@@ -1304,6 +1438,6 @@ func (b *HelpMCPBootstrap) doDownloadFile(ctx context.Context, br toolCaller, ra
 			return nil, fmt.Errorf("empty chunk without EOF from remote %q at offset %d", a.RemotePath, total)
 		}
 	}
-	logTransferProgress("download", a.LocalPath, total, totalSize) // 收尾打印 100%
+	logTransferProgressTo(b.progressOut(), "download", a.LocalPath, total, totalSize) // 收尾打印 100%
 	return json.Marshal(fileTransferResult{Bytes: total, Chunks: chunks})
 }

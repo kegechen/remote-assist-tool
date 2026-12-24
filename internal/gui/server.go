@@ -106,13 +106,19 @@ type previewLoad struct {
 	err  error
 }
 
-// NewServer 创建一个 GUI 后端。binPath 为 remote 可执行文件路径。defaultServer 是 GUI 进程的 REMOTE_RELAY_SERVER，
+// NewServer 创建一个 GUI 后端。binPath 为 remote 可执行文件路径；传空串时自动使用进程内嵌的
+// Go HelpMCPBootstrap（无需外部 cli 二进制）。defaultServer 是 GUI 进程的 REMOTE_RELAY_SERVER，
 // 只有空白时当作没设（同 CLI，spec 6.1）。
 func NewServer(binPath, defaultServer string) *Server {
+	binPath = strings.TrimSpace(binPath)
+	cliVer := localCandidateVersion(binPath)
+	if binPath == "" {
+		cliVer = version.Info()
+	}
 	s := &Server{
 		binPath:       binPath,
 		defaultServer: strings.TrimSpace(defaultServer),
-		cliVersion:    localCandidateVersion(binPath),
+		cliVersion:    cliVer,
 		token:         randomToken(),
 		inputSem:      make(chan struct{}, 6),
 		sseSubs:       make(map[chan string]struct{}),

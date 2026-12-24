@@ -67,10 +67,18 @@ func newHelpLink(b *HelpMCPBootstrap, h *HelpMode, bridge *mcp.Bridge, sess prot
 	}
 }
 
-func (l *helpLink) setManager(mgr shareP2PManager) {
+func (l *helpLink) setManager(mgr shareP2PManager) bool {
 	l.mgrMu.Lock()
+	if l.closed() {
+		l.mgrMu.Unlock()
+		if mgr != nil {
+			mgr.Close()
+		}
+		return false
+	}
 	l.mgr = mgr
 	l.mgrMu.Unlock()
+	return true
 }
 
 func (l *helpLink) manager() shareP2PManager {
@@ -191,7 +199,7 @@ func (l *helpLink) relayLoop() {
 					// proto.RegisterRequest.KeepHelp）；relay 不支持的话会发 PEER_RECONNECTED，
 					// 那时再重新加入。
 					if l.peerStillOnP2P() {
-						fmt.Fprintln(stderrLog(), "MCP: 被协助端与中转的连接已断开，P2P 直连仍通，继续使用")
+						fmt.Fprintln(l.b.errw(), "MCP: 被协助端与中转的连接已断开，P2P 直连仍通，继续使用")
 						continue
 					}
 					l.teardown(gone)
@@ -279,7 +287,7 @@ func (l *helpLink) resumeRelay(pc *P2PConn, cause error) {
 		l.teardown(cause)
 		return
 	}
-	fmt.Fprintf(stderrLog(), "MCP: 中转连接中断（%v），P2P 直连仍通，正在重新接入中转...\n", cause)
+	fmt.Fprintf(l.b.errw(), "MCP: 中转连接中断（%v），P2P 直连仍通，正在重新接入中转...\n", cause)
 
 	deadline := time.Now().Add(resumeWindow)
 	delay := resumeFirstDelay
@@ -375,7 +383,7 @@ func (l *helpLink) rejoinRelay(pc *P2PConn) (err error) {
 	b.mu.Unlock()
 	l.resuming.Store(false)
 	go l.relayLoop()
-	fmt.Fprintln(stderrLog(), "MCP: 已重新接入中转（被协助端已确认续会话），继续使用 "+pc.tunnel.Describe())
+	fmt.Fprintln(l.b.errw(), "MCP: 已重新接入中转（被协助端已确认续会话），继续使用 "+pc.tunnel.Describe())
 	return nil
 }
 

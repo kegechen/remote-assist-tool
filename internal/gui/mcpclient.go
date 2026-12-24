@@ -17,10 +17,15 @@ import (
 // MCPClient 把 remote help --mcp-stdio 子进程包装成一个 JSON-RPC over stdio 的 MCP client。
 // GUI 后端用它来 initialize / connect / tools/call，等价于 Claude/opencode 与 MCP server 的协议。
 type MCPClient struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	writeMu sync.Mutex
-	out     *bufio.Scanner
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	outCloser io.Closer // 仅进程内模式非 nil：readLoop 退出时关闭管道读端避免写端阻塞
+	writeMu   sync.Mutex
+	out       *bufio.Scanner
+
+	inprocCancel context.CancelFunc // 仅内置 Go help 引擎模式非 nil
+	inprocClose  func()             // 立即拆除内置引擎活跃连接与 P2P 套接字
+	inprocDone   chan struct{}      // 内置引擎 Serve 协程退出时关闭
 
 	mu       sync.Mutex
 	nextID   int64
@@ -138,9 +143,13 @@ func mergeChildEnv(base, extra []string) []string {
 
 // NewMCPClientWithStderr 与 NewMCPClientEnv 相同，但可通过 onStderr 逐行接收子进程 stderr
 // （同时继续镜像到 os.Stderr），供 WebUI 汇聚日志与解析实时上传进度。
+// 当 binPath 为空时，自动回退到进程内嵌的 Go HelpMCPBootstrap（无需外部 cli 可执行文件）。
 // 直接把自定义 io.Writer 赋给 cmd.Stderr（而非 StderrPipe + 独立 goroutine），
 // 由 os/exec 负责在 cmd.Wait() 返回前完整排空，避免管道竞态与超长行阻塞死锁。
 func NewMCPClientWithStderr(binPath string, args, extraEnv []string, onStderr func(line string)) (*MCPClient, error) {
+	if strings.TrimSpace(binPath) == "" {
+		return newEmbeddedMCPClient(args, extraEnv, onStderr)
+	}
 	full := append([]string{"help", "--mcp-stdio"}, args...)
 	cmd := exec.Command(binPath, full...)
 	cmd.Env = mergeChildEnv(os.Environ(), extraEnv)
@@ -179,6 +188,11 @@ func NewMCPClientWithStderr(binPath string, args, extraEnv []string, onStderr fu
 
 // readLoop 持续读取子进程 stdout 上的 JSON-RPC 响应并分发给对应等待者。
 func (c *MCPClient) readLoop() {
+	defer func() {
+		if c.outCloser != nil {
+			_ = c.outCloser.Close()
+		}
+	}()
 	for c.out.Scan() {
 		line := c.out.Bytes()
 		if len(line) == 0 {
@@ -514,9 +528,27 @@ func (c *MCPClient) DispatchTool(ctx context.Context, name string, args map[stri
 	return nil
 }
 
-// Close 终止子进程。幂等：重复调用安全，并发调用也安全。
+// Close 终止子进程或进程内嵌引擎。幂等：重复调用安全，并发调用也安全。
 func (c *MCPClient) Close() error {
 	c.closeOnce.Do(func() {
+		if c.inprocCancel != nil {
+			c.inprocCancel()
+			if c.inprocClose != nil {
+				c.inprocClose()
+			}
+			_ = c.stdin.Close()
+			if c.inprocDone != nil {
+				select {
+				case <-c.inprocDone:
+				case <-time.After(2 * time.Second):
+					if c.outCloser != nil {
+						_ = c.outCloser.Close()
+					}
+				}
+			}
+			c.markDone()
+			return
+		}
 		if c.cmd == nil || c.cmd.Process == nil {
 			c.markDone()
 			return
