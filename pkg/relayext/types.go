@@ -237,8 +237,8 @@ type Certificates struct {
 
 // 客户端版本下发模式（ClientUpdateConfig.Mode）。
 const (
-	ClientUpdateModeAuto   = "auto"   // 定时从上游源拉取最新正式版与 6 平台 SHA256SUMS
-	ClientUpdateModePinned = "pinned" // 锁定指定正式版，按 tag 拉取并校验 6 平台 SHA256SUMS
+	ClientUpdateModeAuto   = "auto"   // 定时从上游源拉取最新正式版与 5 平台 SHA256SUMS
+	ClientUpdateModePinned = "pinned" // 锁定指定正式版，按 tag 拉取并校验 5 平台 SHA256SUMS
 )
 
 // ClientUpdateConfig 是客户端版本下发策略配置（持久化于 state_dir/client-update.json）。

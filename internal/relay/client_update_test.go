@@ -2,10 +2,13 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,18 +20,17 @@ func fullSHA256SUMS(prefix byte) string {
 	hex := func(b byte) string { return strings.Repeat(fmt.Sprintf("%x", b), 64)[:64] }
 	return strings.Join([]string{
 		hex(prefix+0) + "  remote-assist-cli-windows-amd64.exe",
-		hex(prefix+1) + "  remote-assist-cli-windows-arm64.exe",
-		hex(prefix+2) + "  remote-assist-cli-linux-amd64",
-		hex(prefix+3) + "  remote-assist-cli-linux-arm64",
-		hex(prefix+4) + "  remote-assist-cli-darwin-amd64",
-		hex(prefix+5) + "  remote-assist-cli-darwin-arm64",
-		hex(prefix+6) + "  remote-assist-webui-windows-amd64.exe",
+		hex(prefix+1) + "  remote-assist-cli-linux-amd64",
+		hex(prefix+2) + "  remote-assist-cli-linux-arm64",
+		hex(prefix+3) + "  remote-assist-cli-darwin-amd64",
+		hex(prefix+4) + "  remote-assist-cli-darwin-arm64",
+		hex(prefix+5) + "  remote-assist-webui-windows-amd64.exe",
 	}, "\n") + "\n"
 }
 
 func TestClientUpdateFallbackAndPersistence(t *testing.T) {
 	// 第 1 个源（listing 源）返回 503 模拟镜像故障；
-	// 第 2 个源（GitHub 风格重定向源）返回 v1.8.1 与完整 6 平台 SHA256SUMS。
+	// 第 2 个源（GitHub 风格重定向源）返回 v1.8.1 与完整 5 平台 SHA256SUMS（不含已移除的 windows/arm64）。
 	badListing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mirror unavailable", http.StatusServiceUnavailable)
 	}))
@@ -75,13 +77,13 @@ func TestClientUpdateFallbackAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SetClientUpdate auto: %v", err)
 	}
-	if !st.Managed || st.Effective.LatestVersion != "v1.8.1" || !st.Effective.AutoUpdate || len(st.Effective.Platforms) != 6 {
+	if !st.Managed || st.Effective.LatestVersion != "v1.8.1" || !st.Effective.AutoUpdate || len(st.Effective.Platforms) != 5 {
 		t.Fatalf("unexpected effective status: %+v", st)
 	}
 	if st.Sync.LastSource != goodGH.URL {
 		t.Fatalf("expected fallback source %s, got %s", goodGH.URL, st.Sync.LastSource)
 	}
-	if got := srv.updateInfo(); got.LatestVersion != "v1.8.1" || !got.AutoUpdate || len(got.SHA256ByPlatform) != 6 {
+	if got := srv.updateInfo(); got.LatestVersion != "v1.8.1" || !got.AutoUpdate || len(got.SHA256ByPlatform) != 5 {
 		t.Fatalf("server updateInfo not updated: %+v", got)
 	}
 
@@ -174,7 +176,7 @@ func TestClientUpdateListingSourceAndMissingPlatformRejected(t *testing.T) {
 			fmt.Fprintln(w, "https://gh.ifly.qzz.io/remote-assist-tool/download/v1.9.0/remote-assist-cli-windows-amd64.exe")
 			fmt.Fprintln(w, "https://gh.ifly.qzz.io/remote-assist-tool/download/v1.9.0/SHA256SUMS")
 		case "/remote-assist-tool/download/v1.9.0/SHA256SUMS":
-			// 故意少 1 个平台（只给 5 个），必须拒绝生效。
+			// 故意少 1 个平台（只给 4 个），必须拒绝生效。
 			lines := strings.Split(strings.TrimSpace(fullSHA256SUMS(2)), "\n")
 			fmt.Fprintln(w, strings.Join(lines[1:], "\n"))
 		default:
@@ -248,4 +250,136 @@ func TestClientUpdateSSRFAndValidationAndNilConfig(t *testing.T) {
 		t.Fatalf("acquireSync 应响应 ctx 超时，实际 %v", err)
 	}
 	<-m.syncSem
+}
+
+func TestClientUpdateLegacyDiskStateDropsWindowsARM64(t *testing.T) {
+	// 旧版 client-update.json 可能持久化了 6 个平台（含已移除的 windows/arm64）。
+	// 升级后重启应过滤多余平台，同时保持 5 平台完整、AutoUpdate 持续生效。
+	stateDir := t.TempDir()
+	hex := func(c string) string { return strings.Repeat(c, 64) }
+	legacy := clientUpdateDiskState{
+		Managed: true,
+		Config: relayext.ClientUpdateConfig{
+			Enabled:     true,
+			AutoUpdate:  true,
+			Mode:        relayext.ClientUpdateModeAuto,
+			DownloadURL: DefaultClientUpdateDownloadURL,
+			ReleasePage: DefaultClientUpdateReleasePage,
+			IntervalSec: 300,
+		},
+		ResolvedVersion: "v2.0.3",
+		ResolvedSHA256: map[string]string{
+			"windows/amd64": hex("a"),
+			"windows/arm64": hex("b"),
+			"linux/amd64":   hex("c"),
+			"linux/arm64":   hex("d"),
+			"darwin/amd64":  hex("e"),
+			"darwin/arm64":  hex("f"),
+		},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy state: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, clientUpdateFileName), raw, 0o600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+
+	srv, err := NewServer(&Config{
+		ListenAddr: "127.0.0.1:0",
+		CodeTTL:    time.Minute,
+		StateDir:   stateDir,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	got := srv.updateInfo()
+	if got.LatestVersion != "v2.0.3" || !got.AutoUpdate || len(got.SHA256ByPlatform) != 5 {
+		t.Fatalf("legacy 6-platform disk state should remain active with 5 platforms, got %+v", got)
+	}
+	if _, exists := got.SHA256ByPlatform["windows/arm64"]; exists {
+		t.Fatalf("stale windows/arm64 entry should be stripped on load: %+v", got.SHA256ByPlatform)
+	}
+}
+
+func TestClientUpdateInvalidDiskStateFailsClosedAndLegacySumsCompatible(t *testing.T) {
+	hex := func(c string) string { return strings.Repeat(c, 64) }
+
+	// 1. 磁盘上恰好有 5 个键但包含已移除的 windows/arm64（实缺 darwin/arm64），
+	// 或某必选平台校验和非法时，加载必须安全降级为 AutoUpdate=false 且不下发部分校验和。
+	cases := []struct {
+		name string
+		sums map[string]string
+	}{
+		{
+			name: "missing_required_with_stale_windows_arm64",
+			sums: map[string]string{
+				"windows/amd64": hex("a"),
+				"windows/arm64": hex("b"),
+				"linux/amd64":   hex("c"),
+				"linux/arm64":   hex("d"),
+				"darwin/amd64":  hex("e"),
+			},
+		},
+		{
+			name: "invalid_hex_checksum",
+			sums: map[string]string{
+				"windows/amd64": "not-a-valid-sha256",
+				"linux/amd64":   hex("c"),
+				"linux/arm64":   hex("d"),
+				"darwin/amd64":  hex("e"),
+				"darwin/arm64":  hex("f"),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			disk := clientUpdateDiskState{
+				Managed: true,
+				Config: relayext.ClientUpdateConfig{
+					Enabled:     true,
+					AutoUpdate:  true,
+					Mode:        relayext.ClientUpdateModeAuto,
+					DownloadURL: DefaultClientUpdateDownloadURL,
+					ReleasePage: DefaultClientUpdateReleasePage,
+					IntervalSec: 300,
+				},
+				ResolvedVersion: "v2.0.3",
+				ResolvedSHA256:  tc.sums,
+			}
+			raw, err := json.Marshal(disk)
+			if err != nil {
+				t.Fatalf("marshal disk state: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(stateDir, clientUpdateFileName), raw, 0o600); err != nil {
+				t.Fatalf("write disk state: %v", err)
+			}
+			srv, err := NewServer(&Config{
+				ListenAddr: "127.0.0.1:0",
+				CodeTTL:    time.Minute,
+				StateDir:   stateDir,
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			got := srv.updateInfo()
+			if got.AutoUpdate || len(got.SHA256ByPlatform) != 0 {
+				t.Fatalf("invalid/incomplete disk state must fail closed, got %+v", got)
+			}
+		})
+	}
+
+	// 2. 兼容锁定旧版 6 平台 Release（SHA256SUMS 仍含 windows/arm64）：应忽略多余平台并成功返回 5 平台。
+	legacySums := fullSHA256SUMS(1) + hex("9") + "  remote-assist-cli-windows-arm64.exe\n"
+	parsed, err := parseRequiredSHA256SUMS(legacySums)
+	if err != nil {
+		t.Fatalf("parseRequiredSHA256SUMS should ignore legacy windows/arm64 entry: %v", err)
+	}
+	if len(parsed) != 5 {
+		t.Fatalf("expected 5 platforms, got %d: %+v", len(parsed), parsed)
+	}
+	if _, exists := parsed["windows/arm64"]; exists {
+		t.Fatalf("parsed sums must not include windows/arm64: %+v", parsed)
+	}
 }

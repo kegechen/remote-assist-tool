@@ -53,10 +53,9 @@ var DefaultClientUpdateSources = []string{
 	"https://github.com/kegechen/remote-assist-tool",
 }
 
-// requiredClientUpdateAssets 正式发版必须齐全的 6 个 CLI 平台产物及其平台键。
+// requiredClientUpdateAssets 正式发版必须齐全的 5 个 CLI 平台产物及其平台键（已移除 windows/arm64）。
 var requiredClientUpdateAssets = map[string]string{
 	"remote-assist-cli-windows-amd64.exe": "windows/amd64",
-	"remote-assist-cli-windows-arm64.exe": "windows/arm64",
 	"remote-assist-cli-linux-amd64":       "linux/amd64",
 	"remote-assist-cli-linux-arm64":       "linux/arm64",
 	"remote-assist-cli-darwin-amd64":      "darwin/amd64",
@@ -143,7 +142,7 @@ func newClientUpdateManager(srv *Server, cfg *Config) *clientUpdateManager {
 			m.managed = disk.Managed
 			m.cfg = m.normalizeStoredClientUpdateConfig(disk.Config)
 			m.resolvedVersion = disk.ResolvedVersion
-			m.resolvedSHA256 = copyStringMap(disk.ResolvedSHA256)
+			m.resolvedSHA256 = filterRequiredSHA256(disk.ResolvedSHA256)
 			m.syncState = disk.Sync
 			m.syncState.InProgress = false
 			if m.managed {
@@ -448,7 +447,7 @@ func (m *clientUpdateManager) buildEffectiveLocked() proto.UpdateInfo {
 		DownloadURL:   dlURL,
 		ReleasePage:   relURL,
 	}
-	if m.cfg.AutoUpdate && m.resolvedVersion == ver && len(m.resolvedSHA256) == len(requiredClientUpdateAssets) {
+	if m.cfg.AutoUpdate && m.resolvedVersion == ver && hasAllRequiredSHA256(m.resolvedSHA256) {
 		info.AutoUpdate = true
 		info.SHA256ByPlatform = copyStringMap(m.resolvedSHA256)
 	}
@@ -636,13 +635,13 @@ func (m *clientUpdateManager) setConfig(ctx context.Context, req relayext.Client
 	if cfg.Enabled {
 		if cfg.Mode == relayext.ClientUpdateModePinned {
 			targetVer = cfg.PinnedVersion
-			if resolvedVer != targetVer || len(resolvedSHA) != len(requiredClientUpdateAssets) {
+			if resolvedVer != targetVer || !hasAllRequiredSHA256(resolvedSHA) {
 				needFetch = true
 			}
 		} else {
-			// auto 模式：首次接管、从关闭/锁定切回自动、还没有已校验版本、或需要 auto_update 但缺 6 平台校验和时立即拉取一次。
+			// auto 模式：首次接管、从关闭/锁定切回自动、还没有已校验版本、或需要 auto_update 但缺 5 平台校验和时立即拉取一次。
 			if !prevManaged || !prevEnabled || prevMode != relayext.ClientUpdateModeAuto ||
-				resolvedVer == "" || (cfg.AutoUpdate && len(resolvedSHA) != len(requiredClientUpdateAssets)) {
+				resolvedVer == "" || (cfg.AutoUpdate && !hasAllRequiredSHA256(resolvedSHA)) {
 				needFetch = true
 			}
 		}
@@ -838,7 +837,7 @@ func (m *clientUpdateManager) loop(ctx context.Context) {
 	}
 }
 
-// fetchRelease 按顺序尝试上游源链，获取目标版本（targetVer 为空时自动取最新正式版）及全部 6 平台 SHA256SUMS。
+// fetchRelease 按顺序尝试上游源链，获取目标版本（targetVer 为空时自动取最新正式版）及全部 5 平台 SHA256SUMS。
 func (m *clientUpdateManager) fetchRelease(ctx context.Context, customSources []string, targetVer string) (ver string, sums map[string]string, usedSource string, err error) {
 	sources := customSources
 	if len(sources) == 0 {
@@ -869,7 +868,7 @@ func (m *clientUpdateManager) fetchRelease(ctx context.Context, customSources []
 	return "", nil, "", errors.New(strings.Join(errs, "; "))
 }
 
-// fetchFromOneSource 从单个上游源获取版本与完整的 6 平台校验和。
+// fetchFromOneSource 从单个上游源获取版本与完整的 5 平台校验和。
 // 自动区分：
 //   - Listing 源（路径以 /download 结尾，如 https://gh.ifly.qzz.io/remote-assist-tool/download）：
 //     查 <src>/latest 列表拿到最高版本，再拉 <src>/<ver>/SHA256SUMS；
@@ -1098,7 +1097,7 @@ func parseLatestVersionFromListing(body string) (string, error) {
 	return best, nil
 }
 
-// parseRequiredSHA256SUMS 解析 SHA256SUMS 并校验全部 6 个正式发布平台齐全、无冲突。
+// parseRequiredSHA256SUMS 解析 SHA256SUMS 并校验全部 5 个正式发布平台齐全、无冲突。
 func parseRequiredSHA256SUMS(body string) (map[string]string, error) {
 	out := make(map[string]string, len(requiredClientUpdateAssets))
 	sc := bufio.NewScanner(strings.NewReader(body))
@@ -1141,6 +1140,34 @@ func parseRequiredSHA256SUMS(body string) (map[string]string, error) {
 		return nil, fmt.Errorf("SHA256SUMS missing platforms: %s", strings.Join(missing, ", "))
 	}
 	return out, nil
+}
+
+func filterRequiredSHA256(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(requiredClientUpdateAssets))
+	for _, plat := range requiredClientUpdateAssets {
+		if sum := strings.ToLower(strings.TrimSpace(src[plat])); isHexSHA256(sum) {
+			dst[plat] = sum
+		}
+	}
+	if len(dst) == 0 {
+		return nil
+	}
+	return dst
+}
+
+func hasAllRequiredSHA256(sums map[string]string) bool {
+	if len(sums) < len(requiredClientUpdateAssets) {
+		return false
+	}
+	for _, plat := range requiredClientUpdateAssets {
+		if !isHexSHA256(sums[plat]) {
+			return false
+		}
+	}
+	return true
 }
 
 func copyStringMap(src map[string]string) map[string]string {
