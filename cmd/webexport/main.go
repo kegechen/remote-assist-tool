@@ -57,10 +57,19 @@ func run(outDir, wasmPath, defaultRelay, directoryURL, nodesRaw string) error {
 		return err
 	}
 
-	// 1. 写出注入了 web_shim.js 的 index.html
+	// 1. 写出注入了 web_shim.js 的 index.html 与浏览器共享页 share/index.html
 	html := injectWebShim(assets.IndexHTML)
 	if err := os.WriteFile(filepath.Join(outDir, "index.html"), html, 0o644); err != nil {
 		return err
+	}
+	if shareHTML, err := fs.ReadFile(assets.StaticFS, "web/share.html"); err == nil {
+		shareDir := filepath.Join(outDir, "share")
+		if err := os.MkdirAll(shareDir, 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(shareDir, "index.html"), shareHTML, 0o644); err != nil {
+			return err
+		}
 	}
 
 	// 2. 导出所有内嵌静态资源（xterm / pty / web），.gz 文件自动还原为明文交由 CF/CDN 自动 Brotli 压缩
@@ -68,7 +77,7 @@ func run(outDir, wasmPath, defaultRelay, directoryURL, nodesRaw string) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if d.IsDir() || p == "web/share.html" {
 			return nil
 		}
 		raw, err := fs.ReadFile(assets.StaticFS, p)
@@ -122,6 +131,15 @@ func run(outDir, wasmPath, defaultRelay, directoryURL, nodesRaw string) error {
   Cache-Control: no-cache
 
 /index.html
+  Cache-Control: no-cache
+
+/share
+  Cache-Control: no-cache
+
+/share/
+  Cache-Control: no-cache
+
+/share/index.html
   Cache-Control: no-cache
 
 /assets/web/remote_help.wasm

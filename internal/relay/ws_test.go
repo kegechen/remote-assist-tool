@@ -625,6 +625,24 @@ func TestRelayStandaloneWebListenAdmissionAndCleanShutdown(t *testing.T) {
 		t.Fatalf("unexpected standalone web status: %d", resp.StatusCode)
 	}
 
+	shareResp, err := http.Get("http://" + webAddr + "/share")
+	if err != nil {
+		t.Fatalf("GET standalone web /share failed: %v", err)
+	}
+	shareBody, _ := io.ReadAll(shareResp.Body)
+	shareResp.Body.Close()
+	if shareResp.StatusCode != http.StatusOK || !strings.Contains(string(shareBody), "/assets/web/share_app.js") {
+		t.Fatalf("unexpected standalone web /share: status=%d len=%d", shareResp.StatusCode, len(shareBody))
+	}
+	rawShareAsset, err := http.Get("http://" + webAddr + "/assets/web/share.html")
+	if err != nil {
+		t.Fatalf("GET /assets/web/share.html failed: %v", err)
+	}
+	rawShareAsset.Body.Close()
+	if rawShareAsset.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected /assets/web/share.html to be 404, got %d", rawShareAsset.StatusCode)
+	}
+
 	ws, status, err := dialTestWSWithOrigin(webAddr, webAddr, "http://"+webAddr)
 	if err != nil {
 		t.Fatalf("dial standalone /ws failed: status=%q err=%v", status, err)

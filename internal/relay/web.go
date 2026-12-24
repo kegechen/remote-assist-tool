@@ -97,7 +97,9 @@ func buildWebIndexHTML() []byte {
 func (s *Server) newWebHandler(isTLS bool, onWSEnter func() func()) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" && r.URL.Path != "/web" && r.URL.Path != "/web/" {
+		isShare := r.URL.Path == "/share" || r.URL.Path == "/share/"
+		isHelp := r.URL.Path == "/" || r.URL.Path == "/web" || r.URL.Path == "/web/"
+		if !isHelp && !isShare {
 			http.NotFound(w, r)
 			return
 		}
@@ -109,7 +111,17 @@ func (s *Server) newWebHandler(isTLS bool, onWSEnter func() func()) http.Handler
 		s.writeWebSecurityHeaders(w)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
-		html := buildWebIndexHTML()
+		var html []byte
+		if isShare {
+			raw, err := fs.ReadFile(assets.StaticFS, "web/share.html")
+			if err != nil {
+				http.Error(w, "share page unavailable", http.StatusInternalServerError)
+				return
+			}
+			html = raw
+		} else {
+			html = buildWebIndexHTML()
+		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(html)))
 		if r.Method != http.MethodHead {
 			_, _ = w.Write(html)
@@ -158,7 +170,7 @@ func (s *Server) handleWebAssets(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(webAssetWriteTimeout))
 	s.writeWebSecurityHeaders(w)
 	name := strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(r.URL.Path, "/assets/")), "/")
-	if !isSafeAssetRelPath(name) || strings.HasSuffix(strings.ToLower(name), ".gz") {
+	if !isSafeAssetRelPath(name) || strings.HasSuffix(strings.ToLower(name), ".gz") || name == "web/share.html" {
 		http.NotFound(w, r)
 		return
 	}

@@ -54,6 +54,15 @@ func TestWebExportRunAndPreserveConfig(t *testing.T) {
 		t.Fatalf("index.html missing web_shim.js injection")
 	}
 
+	// 1b. share/index.html 正确导出，且不会重复暴露在 assets/web/share.html
+	shareHTML, err := os.ReadFile(filepath.Join(outDir, "share", "index.html"))
+	if err != nil || !bytes.Contains(shareHTML, []byte(`/assets/web/share_app.js`)) {
+		t.Fatalf("share/index.html missing or invalid: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "assets", "web", "share.html")); err == nil {
+		t.Fatalf("assets/web/share.html should not be exported directly")
+	}
+
 	// 2. 关键静态资源已解压导出（非 gzip 头）
 	for _, rel := range []string{
 		"assets/xterm/xterm.js",
@@ -61,6 +70,9 @@ func TestWebExportRunAndPreserveConfig(t *testing.T) {
 		"assets/pty/pty_term.js",
 		"assets/web/web_shim.js",
 		"assets/web/web_worker.js",
+		"assets/web/share_app.js",
+		"assets/web/share_worker.js",
+		"assets/web/share.css",
 		"assets/web/wasm_exec.js",
 	} {
 		b, err := os.ReadFile(filepath.Join(outDir, filepath.FromSlash(rel)))
