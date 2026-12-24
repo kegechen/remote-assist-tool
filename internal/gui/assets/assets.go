@@ -626,9 +626,13 @@ function dropFromErr(s){
   if(/not_connected/.test(s))return dropInfo?dropInfo.text+'：'+dropInfo.hint:'连接已断开，请重新连接';
   return '';
 }
-es.addEventListener('connected',()=>{
-  dropInfo=null;setStatus(true,'已连接');loadDrives();termOnConnected();refreshProto();scheduleTransportPoll();
-  if(activeTab==='desk'){
+es.addEventListener('connected',async ()=>{
+  dropInfo=null;setStatus(true,'已连接');await refreshProto();
+  if(!connected)return;
+  loadDrives();termOnConnected();scheduleTransportPoll();
+  if(peerWebShare&&(!activeTab||activeTab==='term')){
+    openDesk();
+  }else if(activeTab==='desk'){
     if(document.hidden===true){desk.pausedByHidden=true}
     else{
       if(desk.running){if(desk.ac){desk.ac.abort();desk.ac=null}desk.loopId++;desk.running=false}
@@ -654,6 +658,8 @@ async function refreshProto(){
   const r=await api('/api/status?probe=0',{});
   if(!connected||!r||!r.connected)return;
   if(r.peer_host){peerHost=r.peer_host;const w=$('#deskWho');if(w)w.textContent=peerHost.split(' ')[0]}
+  if(r.peer_version)peerVersion=r.peer_version;
+  updatePeerWebShare(isWebSharePeer(peerHost,peerVersion));
   if(r.webui_version||r.help_version||r.cli_version)renderVersionBadge(r.webui_version,r.help_version||r.cli_version);
   if(typeof r.latency_ms==='number')desk.rtt=r.latency_ms;
   if(r.proto_version){protoLegacy=String(r.proto_version)==='1';setCompat(protoLegacy)}
@@ -899,7 +905,14 @@ async function doConnect(allowLegacy){
     const d=parseMCP(r.result);
     protoLegacy=String(d.proto_version||'')==='1';
     protoDatagram=!!d.datagram;
-    setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();window.PtyTerm&&PtyTerm.connected();openTerm();termOnConnected();refreshProto();scheduleTransportPoll();
+    updatePeerWebShare(isWebSharePeer(d.peer_host,d.peer_version));
+    setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();
+    if(peerWebShare){
+      openDesk();
+    }else{
+      window.PtyTerm&&PtyTerm.connected();openTerm();
+    }
+    termOnConnected();refreshProto();scheduleTransportPoll();
     if(protoLegacy||r.fallback){
       const m='对端是旧版，已用兼容模式连接：安全性较低，仅限可信网络';
       connToastShow('warn',m,'协议版本 v1（AAD 绑定、强制密文参数、抗重放已关闭）',9000);
@@ -945,6 +958,7 @@ function resetRemoteState(){
   driveLoadGeneration++;
   for(const k in treeCache)delete treeCache[k];
   remoteOS='';protoLegacy=false;protoDatagram=false;
+  updatePeerWebShare(false);
   $('#treePath').value='';
   peerVersion='';helpVersion='';peerHost='';deskLockUnavailable=false;$('#upgrade-notice').style.display='none';$('#upgrade-notice').className='';
   // 进程页缓存一并作废：连到另一台机器后，旧列表/旧 self_pid 都是错的
@@ -1497,10 +1511,50 @@ function termInterrupt(){
   if(!termRunning||!termAbort)return;
   termAbort.abort(); // 断开 /api/exec/stream：GUI 侧取消 → MCP cancelled → 隧道 ToolCancel → 远端杀进程树
 }
+let peerWebShare=false;
+function isWebSharePeer(host,ver){
+  const h=String(host||'').toLowerCase(),v=String(ver||'').toLowerCase();
+  return v.includes('webshare')||h.startsWith('webshare@');
+}
+function updatePeerWebShare(on){
+  peerWebShare=!!on;
+  const inp=$('#termInput'),st=$('#term-state'),bp=$('#btnProc'),ctl=$('#deskCtl');
+  if(inp){
+    inp.disabled=peerWebShare;
+    inp.placeholder=peerWebShare?'当前为浏览器共享模式，不支持终端命令':'';
+  }
+  document.querySelectorAll('#pty-keys button').forEach(b=>{b.disabled=peerWebShare});
+  if(st&&peerWebShare)st.textContent='当前模式不支持终端命令';
+  if(bp){
+    bp.disabled=peerWebShare;
+    bp.title=peerWebShare?'当前为浏览器共享模式，不支持进程管理':'';
+  }
+  if(ctl){
+    if(peerWebShare){
+      const changed=ctl.checked||!ctl.disabled;
+      ctl.checked=false;
+      ctl.disabled=true;
+      if(ctl.parentElement)ctl.parentElement.title='浏览器共享模式仅支持查看屏幕，不支持远程键鼠操控';
+      if(changed)ctl.dispatchEvent(new Event('change'));
+    }else if(ctl.disabled){
+      ctl.disabled=false;
+      ctl.checked=true;
+      if(ctl.parentElement)ctl.parentElement.title='关闭后只看画面，不向对端发送鼠标键盘';
+      ctl.dispatchEvent(new Event('change'));
+    }
+  }
+}
 // 连接成功后自动“进入 shell”：探测远端 OS/用户/主机/目录并打印欢迎信息
 async function termOnConnected(){
   const now=Date.now();
   if(termProbeBusy||now-termProbeAt<3000)return; // doConnect 与 SSE 'connected' 会各触发一次，只探测一次
+  if(peerWebShare){
+    remoteOS='unix';
+    termProbeAt=now;
+    updatePeerWebShare(true);
+    termLog('<span class="meta">当前对端为浏览器共享模式（Web·Share）：受浏览器沙箱限制，不支持终端命令与进程管理；已自动打开「远程桌面」（只看不控），左侧可浏览对端授权的目录文件。</span>');
+    return;
+  }
   termProbeBusy=true;
   try{
     remoteOS='';termCwd='';termPrevCwd='';termUser='';termHostName='';termHome='';
@@ -1554,6 +1608,10 @@ async function termCd(line){
 }
 async function execCmd(line){
   if(!connected||!line.trim()||termRunning)return;
+  if(peerWebShare){
+    termLog('<span class="meta">当前为浏览器共享模式，不支持执行终端命令。</span>');
+    return;
+  }
   if(!cmdHistory.length||cmdHistory[cmdHistory.length-1]!==line)cmdHistory.push(line);histIdx=-1;
   termLog('<span class="cmd">'+esc(termPromptText()+' '+line)+'</span>');
   // clear/cls 是清「本地终端显示」，远端 shell 的 clear 清的是远端屏幕、传不回来，
@@ -1844,7 +1902,10 @@ function procToast(msg,bad){
   clearTimeout(procToast._t);
   procToast._t=setTimeout(()=>{t.style.display='none'},bad?6000:3000);
 }
-function openProc(){openTab('proc','进程','proc-box',async()=>{renderProc();if(!procState.rows.length&&!procState.loading)await loadProc(false)})}
+function openProc(){
+  if(peerWebShare){procToast('当前为浏览器共享模式，不支持进程管理',false);return}
+  openTab('proc','进程','proc-box',async()=>{renderProc();if(!procState.rows.length&&!procState.loading)await loadProc(false)})
+}
 $('#btnProc').onclick=()=>openProc();
 // 进程页自动刷新：仅在该标签处于活动状态时每 2s 静默刷新一次；手动刷新会重置计时；
 // 正在加载时忽略触发（loadProc 内部也有同样的互斥），避免请求叠加。
@@ -2419,6 +2480,20 @@ function parseWinDrives(stdout){
 }
 async function loadDrives(){
   if(!connected)return;const generation=++driveLoadGeneration,tree=$('#tree');tree.innerHTML='<div class="tloading">加载中...</div>';
+  if(peerWebShare){
+    remoteOS='unix';
+    const result=await fetchDirResult('/');
+    if(generation!==driveLoadGeneration)return;
+    tree.innerHTML='';
+    if(!result.ok){
+      const msg=result.error&&/尚未授权/.test(result.error)?'对端尚未授权共享目录（授权后回车刷新）':('目录不可访问：'+esc(dropFromErr(result.error)||result.error||''));
+      tree.innerHTML='<div class="tloading">'+msg+'</div>';
+      $('#treePath').value='/';
+      return;
+    }
+    $('#treePath').value='/';addDirNode(tree,'/',true,true);
+    return;
+  }
   const psScript="[Console]::OutputEncoding=New-Object Text.UTF8Encoding($false);[IO.DriveInfo]::GetDrives()|%{ $n=$_.Name.TrimEnd('\\:');if($n -match '^[A-Za-z]$'){ $l='';$f=-1;$t=-1;if($_.IsReady){try{$l=$_.VolumeLabel;$f=$_.AvailableFreeSpace;$t=$_.TotalSize}catch{}} [PSCustomObject]@{n=$n;l=$l;f=$f;t=$t} } }|ConvertTo-Json -Compress";
   const r=await api('/api/call',{tool:'exec',args:{argv:['powershell','-NoProfile','-NonInteractive','-Command',psScript]}});
   if(generation!==driveLoadGeneration)return;tree.innerHTML='';
@@ -2637,8 +2712,8 @@ function deskInputUnknown(s){
 }
 function deskErrText(e){
   const s=String(e||'');
-  if(s.indexOf('desktop_disabled')>=0)return '对端未启用远程桌面：请让对端用 share --enable-desktop 重新启动';
-  if(s.indexOf('desktop_unsupported')>=0)return '对端系统暂不支持远程桌面';
+  if(s.indexOf('desktop_disabled')>=0)return peerWebShare?'对端尚未开启屏幕共享：请让对端在浏览器共享页点击「共享屏幕 / 窗口」或「共享摄像头」':'对端未启用远程桌面：请让对端用 share --enable-desktop 重新启动';
+  if(s.indexOf('desktop_unsupported')>=0)return peerWebShare?'当前为浏览器共享模式：仅支持查看屏幕，不支持远程键鼠操控':'对端系统暂不支持远程桌面';
   if(s.indexOf('window_unsupported')>=0)return '对端系统暂不支持窗口枚举/聚焦（仅 Windows 与 Linux X11 支持）';
   if(s.indexOf('unknown_tool')>=0)return '对端版本过旧，没有远程桌面功能';
   if(s.indexOf('sas_unsupported')>=0)return '对端不是 Windows，无法发送 Ctrl+Alt+Del';
@@ -4080,6 +4155,7 @@ async function deskFlush(){
   };
   let deskDropHost='',deskDropDir='';
   async function resolveDeskUploadDir(){
+    if(peerWebShare)return '/';
     if(deskDropDir&&deskDropHost&&deskDropHost===peerHost)return deskDropDir;
     const win=peerHostIsWindows(peerHost);
     // Linux 桌面目录可能是 ~/Desktop 或中文系统的 ~/桌面，且非交互式 sh 通常未导出 XDG_DESKTOP_DIR；
