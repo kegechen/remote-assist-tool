@@ -9,9 +9,12 @@ package main
 import "C"
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/remote-assist/tool/internal/androidshare"
@@ -122,7 +125,25 @@ var (
 	lifecycleMu sync.Mutex
 	hostMu      sync.Mutex
 	activeHost  *androidshare.Host
+
+	adbOnce sync.Once
+	adbMgr  atomic.Pointer[androidshare.ADBManager]
 )
+
+func getADBManager(dataDir string) *androidshare.ADBManager {
+	adbOnce.Do(func() {
+		adbMgr.Store(androidshare.NewADBManager(dataDir, func(st androidshare.ADBStatus) {
+			if b, err := json.Marshal(st); err == nil {
+				jniCallbacks{}.OnEvent("adb_status", string(b))
+			}
+		}))
+	})
+	mgr := adbMgr.Load()
+	if dataDir != "" && mgr != nil {
+		mgr.Configure(dataDir, nil)
+	}
+	return mgr
+}
 
 func writeJSONOut(v any, outPtr *unsafe.Pointer, outLen *C.int) {
 	b, err := json.Marshal(v)
@@ -155,6 +176,7 @@ func goAndroidStart(configUTF8 unsafe.Pointer, configLen C.int, outUTF8 *unsafe.
 		prev.Stop()
 	}
 
+	cfg.ADB = getADBManager(cfg.DataDir)
 	h := androidshare.NewHost(cfg, jniCallbacks{}, nil)
 	if err := h.Start(); err != nil {
 		writeJSONOut(map[string]any{"ok": false, "error": err.Error()}, outUTF8, outLen)
@@ -238,10 +260,85 @@ func goAndroidGetStatus(outUTF8 *unsafe.Pointer, outLen *C.int) {
 	h := activeHost
 	hostMu.Unlock()
 	if h == nil {
-		writeJSONOut(androidshare.StatusSnapshot{Running: false, State: "idle"}, outUTF8, outLen)
+		snap := androidshare.StatusSnapshot{Running: false, State: "idle"}
+		if mgr := adbMgr.Load(); mgr != nil {
+			snap.ADB = mgr.Status()
+		}
+		writeJSONOut(snap, outUTF8, outLen)
 		return
 	}
 	writeJSONOut(h.Status(), outUTF8, outLen)
+}
+
+//export goAndroidAdbPair
+func goAndroidAdbPair(reqUTF8 unsafe.Pointer, reqLen C.int, outUTF8 *unsafe.Pointer, outLen *C.int) {
+	var req struct {
+		DataDir   string `json:"data_dir"`
+		Host      string `json:"host"`
+		Port      int    `json:"port"`
+		Code      string `json:"code"`
+		TimeoutMs int    `json:"timeout_ms"`
+	}
+	if reqUTF8 != nil && reqLen > 0 {
+		if err := json.Unmarshal(C.GoBytes(reqUTF8, reqLen), &req); err != nil {
+			writeJSONOut(map[string]any{"ok": false, "error": err.Error()}, outUTF8, outLen)
+			return
+		}
+	}
+	mgr := getADBManager(req.DataDir)
+	timeout := 15 * time.Second
+	if req.TimeoutMs > 0 && req.TimeoutMs <= 30000 {
+		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	res, err := mgr.Pair(ctx, req.Host, req.Port, req.Code)
+	if err != nil {
+		writeJSONOut(map[string]any{"ok": false, "error": err.Error(), "status": mgr.Status()}, outUTF8, outLen)
+		return
+	}
+	writeJSONOut(map[string]any{"ok": true, "peer_guid": res.PeerGUID, "status": mgr.Status()}, outUTF8, outLen)
+}
+
+//export goAndroidAdbConnect
+func goAndroidAdbConnect(reqUTF8 unsafe.Pointer, reqLen C.int, outUTF8 *unsafe.Pointer, outLen *C.int) {
+	var req struct {
+		DataDir string `json:"data_dir"`
+		Host    string `json:"host"`
+		Port    int    `json:"port"`
+	}
+	if reqUTF8 != nil && reqLen > 0 {
+		if err := json.Unmarshal(C.GoBytes(reqUTF8, reqLen), &req); err != nil {
+			writeJSONOut(map[string]any{"ok": false, "error": err.Error()}, outUTF8, outLen)
+			return
+		}
+	}
+	mgr := getADBManager(req.DataDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	st, err := mgr.Connect(ctx, req.Host, req.Port)
+	if err != nil {
+		writeJSONOut(map[string]any{"ok": false, "error": err.Error(), "status": st}, outUTF8, outLen)
+		return
+	}
+	writeJSONOut(map[string]any{"ok": true, "status": st}, outUTF8, outLen)
+}
+
+//export goAndroidAdbDisconnect
+func goAndroidAdbDisconnect() {
+	if mgr := adbMgr.Load(); mgr != nil {
+		mgr.Disconnect()
+	}
+}
+
+//export goAndroidAdbStatus
+func goAndroidAdbStatus(dataDirUTF8 unsafe.Pointer, dataDirLen C.int, outUTF8 *unsafe.Pointer, outLen *C.int) {
+	var dataDir string
+	if dataDirUTF8 != nil && dataDirLen > 0 {
+		dataDir = string(C.GoBytes(dataDirUTF8, dataDirLen))
+	}
+	mgr := getADBManager(dataDir)
+	writeJSONOut(mgr.Status(), outUTF8, outLen)
 }
 
 func main() {}

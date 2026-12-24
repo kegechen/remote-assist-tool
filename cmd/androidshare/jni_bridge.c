@@ -12,6 +12,10 @@ extern int goAndroidPushFrame(int codec, int flags, int canvas_w, int canvas_h,
                               int screen_w, int screen_h, void* data, int data_len);
 extern void goAndroidSetScreenSize(int screen_w, int screen_h);
 extern void goAndroidGetStatus(void** out_utf8, int* out_len);
+extern void goAndroidAdbPair(void* req_utf8, int req_len, void** out_utf8, int* out_len);
+extern void goAndroidAdbConnect(void* req_utf8, int req_len, void** out_utf8, int* out_len);
+extern void goAndroidAdbDisconnect(void);
+extern void goAndroidAdbStatus(void* data_dir_utf8, int data_dir_len, void** out_utf8, int* out_len);
 
 static JavaVM* g_vm = NULL;
 static jclass g_bridge_cls = NULL;
@@ -366,6 +370,55 @@ Java_cn_kegechen_remoteassist_NativeBridge_nativeGetStatusBytes(JNIEnv* env, jcl
     void* outBuf = NULL;
     int outLen = 0;
     goAndroidGetStatus(&outBuf, &outLen);
+    jbyteArray out = bytes_to_jbytearray(env, (const uint8_t*)outBuf, outLen);
+    if (outBuf) free(outBuf);
+    return out;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_cn_kegechen_remoteassist_NativeBridge_nativeAdbPairBytes(JNIEnv* env, jclass cls, jbyteArray reqUtf8) {
+    (void)cls;
+    int reqLen = 0;
+    uint8_t* reqBuf = copy_jbytearray(env, reqUtf8, &reqLen);
+    void* outBuf = NULL;
+    int outLen = 0;
+    goAndroidAdbPair((void*)reqBuf, reqLen, &outBuf, &outLen);
+    if (reqBuf) free(reqBuf);
+    jbyteArray out = bytes_to_jbytearray(env, (const uint8_t*)outBuf, outLen);
+    if (outBuf) free(outBuf);
+    return out;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_cn_kegechen_remoteassist_NativeBridge_nativeAdbConnectBytes(JNIEnv* env, jclass cls, jbyteArray reqUtf8) {
+    (void)cls;
+    int reqLen = 0;
+    uint8_t* reqBuf = copy_jbytearray(env, reqUtf8, &reqLen);
+    void* outBuf = NULL;
+    int outLen = 0;
+    goAndroidAdbConnect((void*)reqBuf, reqLen, &outBuf, &outLen);
+    if (reqBuf) free(reqBuf);
+    jbyteArray out = bytes_to_jbytearray(env, (const uint8_t*)outBuf, outLen);
+    if (outBuf) free(outBuf);
+    return out;
+}
+
+JNIEXPORT void JNICALL
+Java_cn_kegechen_remoteassist_NativeBridge_nativeAdbDisconnect(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    goAndroidAdbDisconnect();
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_cn_kegechen_remoteassist_NativeBridge_nativeAdbStatusBytes(JNIEnv* env, jclass cls, jbyteArray dataDirUtf8) {
+    (void)cls;
+    int dirLen = 0;
+    uint8_t* dirBuf = copy_jbytearray(env, dataDirUtf8, &dirLen);
+    void* outBuf = NULL;
+    int outLen = 0;
+    goAndroidAdbStatus((void*)dirBuf, dirLen, &outBuf, &outLen);
+    if (dirBuf) free(dirBuf);
     jbyteArray out = bytes_to_jbytearray(env, (const uint8_t*)outBuf, outLen);
     if (outBuf) free(outBuf);
     return out;

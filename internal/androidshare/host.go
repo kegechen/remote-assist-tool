@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/remote-assist/tool/internal/adblocal"
 	"github.com/remote-assist/tool/internal/agent"
 	"github.com/remote-assist/tool/internal/agent/tools"
 	"github.com/remote-assist/tool/internal/client"
@@ -58,26 +59,28 @@ type Config struct {
 	DataDir      string `json:"data_dir,omitempty"`
 	CacheDir     string `json:"cache_dir,omitempty"`
 	FileRoot     string `json:"file_root,omitempty"`
-	MinProto     string `json:"min_proto,omitempty"`
-	Policy       Policy `json:"policy"`
+	MinProto     string      `json:"min_proto,omitempty"`
+	Policy       Policy      `json:"policy"`
+	ADB          *ADBManager `json:"-"`
 }
 
 // StatusSnapshot 返回给 Android UI 的实时状态快照。
 type StatusSnapshot struct {
-	Running      bool   `json:"running"`
-	State        string `json:"state"`
-	Code         string `json:"code,omitempty"`
-	ExpiresAt    int64  `json:"expires_at,omitempty"`
-	CodeSticky   bool   `json:"code_sticky,omitempty"`
-	Server       string `json:"server,omitempty"`
-	NodeLabel    string `json:"node_label,omitempty"`
-	Transport    string `json:"transport,omitempty"`
-	PeerJoined   bool   `json:"peer_joined"`
-	PeerHost     string `json:"peer_host,omitempty"`
-	PeerVersion  string `json:"peer_version,omitempty"`
-	ProtoVersion string `json:"proto_version,omitempty"`
-	Policy       Policy `json:"policy"`
-	Version      string `json:"version"`
+	Running      bool      `json:"running"`
+	State        string    `json:"state"`
+	Code         string    `json:"code,omitempty"`
+	ExpiresAt    int64     `json:"expires_at,omitempty"`
+	CodeSticky   bool      `json:"code_sticky,omitempty"`
+	Server       string    `json:"server,omitempty"`
+	NodeLabel    string    `json:"node_label,omitempty"`
+	Transport    string    `json:"transport,omitempty"`
+	PeerJoined   bool      `json:"peer_joined"`
+	PeerHost     string    `json:"peer_host,omitempty"`
+	PeerVersion  string    `json:"peer_version,omitempty"`
+	ProtoVersion string    `json:"proto_version,omitempty"`
+	Policy       Policy    `json:"policy"`
+	ADB          ADBStatus `json:"adb"`
+	Version      string    `json:"version"`
 }
 
 // ScreenCaptureFrame 表示 Android 侧抓取的一帧 JPEG 截图。
@@ -225,6 +228,13 @@ type Host struct {
 	streamSeq    atomic.Uint64
 	streamGenSeq uint64
 	activeStream *activeDesktopStream
+
+	adb        *ADBManager
+	adbPtrMu   sync.Mutex
+	adbHasDown bool
+	adbDownX   int
+	adbDownY   int
+	adbDownAt  time.Time
 }
 
 // NewHost 创建 Android 共享宿主实例。dialer 传 nil 时使用默认自动选节点拨号器。
@@ -243,6 +253,10 @@ func NewHost(cfg Config, cb PlatformCallbacks, dialer Dialer) *Host {
 	if dialer == nil {
 		dialer = defaultDialer
 	}
+	adbMgr := cfg.ADB
+	if adbMgr == nil {
+		adbMgr = NewADBManager(cfg.DataDir, nil)
+	}
 	return &Host{
 		cfg:         cfg,
 		cb:          cb,
@@ -252,7 +266,20 @@ func NewHost(cfg Config, cb PlatformCallbacks, dialer Dialer) *Host {
 		activeCalls: make(map[uint64]trackedCall),
 		screenW:     1080,
 		screenH:     2400,
+		adb:         adbMgr,
 	}
+}
+
+// ADB 返回宿主绑定的无线调试 ADB 管理器。
+func (h *Host) ADB() *ADBManager {
+	return h.adb
+}
+
+func (h *Host) adbClient() *adblocal.Client {
+	if h.adb == nil {
+		return nil
+	}
+	return h.adb.Client()
 }
 
 // Start 异步启动共享循环（自动选节点连接 Relay、注册协助码、等待协助端接入并自动重连）。
@@ -318,9 +345,11 @@ func (h *Host) SetPolicy(p Policy) {
 	h.policyMu.Unlock()
 
 	if prev.ScreenEnabled && !p.ScreenEnabled {
+		h.resetADBPointerState()
 		h.cancelCallsByCategory("screen")
 		h.cancelCallsByCategory("control")
 	} else if prev.ControlEnabled && !p.ControlEnabled {
+		h.resetADBPointerState()
 		h.cancelCallsByCategory("control")
 	}
 	if prev.FilesEnabled && !p.FilesEnabled {
@@ -438,6 +467,9 @@ func (h *Host) Status() StatusSnapshot {
 	}
 	h.mu.Unlock()
 	snap.Policy = h.Policy()
+	if h.adb != nil {
+		snap.ADB = h.adb.Status()
+	}
 	return snap
 }
 
@@ -776,6 +808,7 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 					d.RotateSession(proto.Session{})
 					d.SetDatagram(nil)
 				}
+				h.resetADBPointerState()
 				h.cancelAllCalls()
 				h.emitEvent("peer_left", map[string]any{"reason": reason})
 				h.emitState("waiting", "")
@@ -1099,33 +1132,10 @@ func (h *Host) buildRegistry() *agent.Registry {
 		return nil
 	}))
 
-	// 终端与进程工具（exec 自动适配 Android /system/bin/sh 与工作目录；PTY 带管道交互回退）
-	reg.Register(&policyTool{
-		h:        h,
-		inner:    tools.NewExec(execSb),
-		category: "exec",
-		check: func(p Policy) error {
-			if !p.ExecEnabled {
-				return errors.New("exec_denied: 手机端未开启命令执行权限")
-			}
-			return nil
-		},
-		rewrite: func(raw json.RawMessage) json.RawMessage {
-			return rewriteExecArgs(raw, h.defaultWorkingDir())
-		},
-	})
-	reg.Register(h.wrapPolicyTool(tools.NewProcessList(), "exec", func(p Policy) error {
-		if !p.ExecEnabled {
-			return errors.New("exec_denied: 手机端未开启命令与进程查看权限")
-		}
-		return nil
-	}))
-	reg.Register(h.wrapPolicyTool(tools.NewProcessKill(), "exec", func(p Policy) error {
-		if !p.ExecEnabled {
-			return errors.New("exec_denied: 手机端未开启命令与进程控制权限")
-		}
-		return nil
-	}))
+	// 终端与进程工具（已连无线 ADB 时自动提权至 uid=2000 shell,v2，否则无缝降级沙箱/管道模式）
+	reg.Register(&androidExecTool{h: h, sb: execSb, fallback: tools.NewExec(execSb)})
+	reg.Register(&androidProcessListTool{h: h, fallback: tools.NewProcessList()})
+	reg.Register(&androidProcessKillTool{h: h, fallback: tools.NewProcessKill()})
 	for _, pt := range newAndroidPTYTools(h) {
 		reg.Register(pt)
 	}
@@ -1488,9 +1498,27 @@ func (t *androidInputTool) Run(ctx context.Context, raw json.RawMessage, _ agent
 	sw, sh := t.h.ScreenSize()
 	applied, err := t.h.cb.OnDesktopInput(string(evBytes), sw, sh)
 	if err != nil {
+		if isAccessibilityUnavailableErr(err) {
+			if adb := t.h.adbClient(); adb != nil {
+				adbApplied, adbErr := t.h.applyInputViaADB(callCtx, adb, a.Events, sw, sh)
+				if adbErr == nil {
+					return json.Marshal(tools.InputResult{Applied: adbApplied})
+				}
+			}
+		}
 		return nil, err
 	}
 	return json.Marshal(tools.InputResult{Applied: applied})
+}
+
+func isAccessibilityUnavailableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "a11y_disabled") ||
+		strings.Contains(msg, "accessibility disabled") ||
+		strings.Contains(msg, "未开启 remote assist 无障碍")
 }
 
 type unsupportedDesktopTool struct {

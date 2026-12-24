@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/remote-assist/tool/internal/adblocal"
 	"github.com/remote-assist/tool/internal/agent"
 	"github.com/remote-assist/tool/internal/agent/tools"
 )
@@ -137,10 +138,11 @@ func (s *pipeShellSession) Close() {
 }
 
 type androidPTYHub struct {
-	h        *Host
-	innerMap map[string]agent.Tool
-	mu       sync.Mutex
-	pipes    map[string]*pipeShellSession
+	h           *Host
+	innerMap    map[string]agent.Tool
+	mu          sync.Mutex
+	pipes       map[string]*pipeShellSession
+	adbSessions map[string]*adblocal.PTYStream
 }
 
 func newAndroidPTYTools(h *Host) []agent.Tool {
@@ -149,9 +151,10 @@ func newAndroidPTYTools(h *Host) []agent.Tool {
 		inner[t.Name()] = t
 	}
 	hub := &androidPTYHub{
-		h:        h,
-		innerMap: inner,
-		pipes:    make(map[string]*pipeShellSession),
+		h:           h,
+		innerMap:    inner,
+		pipes:       make(map[string]*pipeShellSession),
+		adbSessions: make(map[string]*adblocal.PTYStream),
 	}
 	return []agent.Tool{
 		&androidPTYOpenTool{hub: hub},
@@ -167,16 +170,41 @@ func (hub *androidPTYHub) getPipe(id string) *pipeShellSession {
 	return hub.pipes[id]
 }
 
+func (hub *androidPTYHub) getADB(id string) *adblocal.PTYStream {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	return hub.adbSessions[id]
+}
+
 func (hub *androidPTYHub) registerPipe(id string, s *pipeShellSession) error {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	if _, exists := hub.pipes[id]; exists {
 		return fmt.Errorf("bad args: session %q 已存在", id)
 	}
-	if len(hub.pipes) >= maxPipeShellSessions {
+	if _, exists := hub.adbSessions[id]; exists {
+		return fmt.Errorf("bad args: session %q 已存在", id)
+	}
+	if len(hub.pipes)+len(hub.adbSessions) >= maxPipeShellSessions {
 		return fmt.Errorf("server_busy: 终端会话数已达上限 (%d)", maxPipeShellSessions)
 	}
 	hub.pipes[id] = s
+	return nil
+}
+
+func (hub *androidPTYHub) registerADB(id string, s *adblocal.PTYStream) error {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if _, exists := hub.pipes[id]; exists {
+		return fmt.Errorf("bad args: session %q 已存在", id)
+	}
+	if _, exists := hub.adbSessions[id]; exists {
+		return fmt.Errorf("bad args: session %q 已存在", id)
+	}
+	if len(hub.pipes)+len(hub.adbSessions) >= maxPipeShellSessions {
+		return fmt.Errorf("server_busy: 终端会话数已达上限 (%d)", maxPipeShellSessions)
+	}
+	hub.adbSessions[id] = s
 	return nil
 }
 
@@ -188,10 +216,26 @@ func (hub *androidPTYHub) delPipeIf(id string, target *pipeShellSession) {
 	hub.mu.Unlock()
 }
 
+func (hub *androidPTYHub) delADBIf(id string, target *adblocal.PTYStream) {
+	hub.mu.Lock()
+	if hub.adbSessions[id] == target {
+		delete(hub.adbSessions, id)
+	}
+	hub.mu.Unlock()
+}
+
 func (hub *androidPTYHub) delPipe(id string) *pipeShellSession {
 	hub.mu.Lock()
 	s := hub.pipes[id]
 	delete(hub.pipes, id)
+	hub.mu.Unlock()
+	return s
+}
+
+func (hub *androidPTYHub) delADB(id string) *adblocal.PTYStream {
+	hub.mu.Lock()
+	s := hub.adbSessions[id]
+	delete(hub.adbSessions, id)
 	hub.mu.Unlock()
 	return s
 }
@@ -244,6 +288,10 @@ func (t *androidPTYOpenTool) Run(ctx context.Context, raw json.RawMessage, sink 
 		sessID = fmt.Sprintf("android-%d", time.Now().UnixNano())
 	}
 
+	if adb := t.hub.h.adbClient(); adb != nil {
+		return t.runADBPTY(callCtx, adb, sessID, args.Cols, args.Rows, sink)
+	}
+
 	rewritten := rewritePTYOpenArgs(raw, t.hub.h.defaultWorkingDir())
 	if inner := t.hub.innerMap["pty_open"]; inner != nil {
 		res, err := inner.Run(callCtx, rewritten, sink)
@@ -256,6 +304,74 @@ func (t *androidPTYOpenTool) Run(ctx context.Context, raw json.RawMessage, sink 
 	}
 
 	return t.runPipeShell(callCtx, sessID, args.Cwd, args.Env, sink)
+}
+
+func (t *androidPTYOpenTool) runADBPTY(
+	ctx context.Context,
+	adb *adblocal.Client,
+	sessID string,
+	cols, rows uint16,
+	sink agent.StreamSink,
+) (json.RawMessage, error) {
+	if cols == 0 {
+		cols = 80
+	}
+	if rows == 0 {
+		rows = 24
+	}
+	ps, err := adb.OpenPTY(ctx, "xterm-256color", cols, rows)
+	if err != nil {
+		return nil, fmt.Errorf("internal_error: 打开 ADB PTY 失败: %w", err)
+	}
+	if err := t.hub.registerADB(sessID, ps); err != nil {
+		ps.Close()
+		return nil, err
+	}
+	defer func() {
+		t.hub.delADBIf(sessID, ps)
+		ps.Close()
+	}()
+
+	t.hub.h.emitAudit("info", fmt.Sprintf("ADB(uid=2000) 真终端已打开 (%s · %dx%d)", sessID, cols, rows))
+
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			ps.Close()
+		case <-stopWatch:
+		}
+	}()
+
+	for {
+		chunk, rerr := ps.ReadOutput(ctx)
+		if len(chunk) > 0 && sink != nil {
+			if serr := sink.Send("stdout", chunk); serr != nil {
+				ps.Close()
+				break
+			}
+		}
+		if rerr != nil {
+			// ctx 取消或非正常退出时必须立即关闭流，防止 pumpOutput 阻塞导致 ps.Wait() 永久死锁
+			if !errors.Is(rerr, io.EOF) {
+				ps.Close()
+			}
+			break
+		}
+	}
+	close(stopWatch)
+	ps.Close()
+
+	exitCode, _ := ps.Wait()
+	reason := "exited"
+	if ctx.Err() != nil {
+		reason = "cancelled"
+	}
+	return json.Marshal(map[string]any{
+		"session":   sessID,
+		"exit_code": exitCode,
+		"reason":    reason,
+	})
 }
 
 func (t *androidPTYOpenTool) runPipeShell(
@@ -400,6 +516,12 @@ func (t *androidPTYWriteTool) Run(ctx context.Context, raw json.RawMessage, sink
 	if sid == "" {
 		sid = strings.TrimSpace(a.ID)
 	}
+	if aps := t.hub.getADB(sid); aps != nil {
+		if err := aps.Write(callCtx, a.Data); err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"written": len(a.Data)})
+	}
 	if ps := t.hub.getPipe(sid); ps != nil {
 		if err := ps.Write(a.Data); err != nil {
 			return nil, err
@@ -429,11 +551,19 @@ func (t *androidPTYResizeTool) Run(ctx context.Context, raw json.RawMessage, sin
 	var a struct {
 		Session string `json:"session"`
 		ID      string `json:"id"`
+		Cols    uint16 `json:"cols"`
+		Rows    uint16 `json:"rows"`
 	}
 	_ = json.Unmarshal(raw, &a)
 	sid := strings.TrimSpace(a.Session)
 	if sid == "" {
 		sid = strings.TrimSpace(a.ID)
+	}
+	if aps := t.hub.getADB(sid); aps != nil {
+		if err := aps.Resize(a.Cols, a.Rows); err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"ok": true})
 	}
 	if t.hub.getPipe(sid) != nil {
 		return json.Marshal(map[string]any{"ok": true})
@@ -462,6 +592,10 @@ func (t *androidPTYCloseTool) Run(ctx context.Context, raw json.RawMessage, sink
 	sid := strings.TrimSpace(a.Session)
 	if sid == "" {
 		sid = strings.TrimSpace(a.ID)
+	}
+	if aps := t.hub.delADB(sid); aps != nil {
+		aps.Close()
+		return json.Marshal(map[string]any{"closed": true})
 	}
 	if ps := t.hub.delPipe(sid); ps != nil {
 		ps.Close()
