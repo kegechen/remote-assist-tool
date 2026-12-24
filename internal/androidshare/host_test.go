@@ -1,0 +1,411 @@
+package androidshare
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/remote-assist/tool/internal/agent/tools"
+	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/webclient"
+)
+
+type memHelpTransport struct {
+	mu     sync.Mutex
+	closed bool
+	ch     chan string
+}
+
+func newMemHelpTransport(onSend func(string)) *memHelpTransport {
+	m := &memHelpTransport{ch: make(chan string, 256)}
+	go func() {
+		for s := range m.ch {
+			onSend(s)
+		}
+	}()
+	return m
+}
+
+func (m *memHelpTransport) SendText(s string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("closed")
+	}
+	m.ch <- s
+	return nil
+}
+
+func (m *memHelpTransport) Close() error {
+	m.mu.Lock()
+	if !m.closed {
+		m.closed = true
+		close(m.ch)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+type memRelayConn struct {
+	mu     sync.Mutex
+	closed bool
+	inCh   chan *proto.Message
+	onSend func(*proto.Message)
+}
+
+func newMemRelayConn(onSend func(*proto.Message)) *memRelayConn {
+	return &memRelayConn{
+		inCh:   make(chan *proto.Message, 128),
+		onSend: onSend,
+	}
+}
+
+func (m *memRelayConn) SendMessage(msgType proto.MessageType, payload interface{}) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return io.EOF
+	}
+	m.mu.Unlock()
+	msg, err := proto.NewMessage(msgType, payload)
+	if err != nil {
+		return err
+	}
+	if m.onSend != nil {
+		m.onSend(msg)
+	}
+	return nil
+}
+
+func (m *memRelayConn) ReadMessage() (*proto.Message, error) {
+	msg, ok := <-m.inCh
+	if !ok {
+		return nil, io.EOF
+	}
+	return msg, nil
+}
+
+func (m *memRelayConn) SetReadDeadline(time.Time)        {}
+func (m *memRelayConn) StartHeartbeatLoop(time.Duration) {}
+func (m *memRelayConn) TransportName() string            { return "mem" }
+func (m *memRelayConn) SendDatagram([]byte) error        { return errors.New("unsupported") }
+func (m *memRelayConn) SupportsDatagram() bool           { return false }
+
+func (m *memRelayConn) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed {
+		m.closed = true
+		close(m.inCh)
+	}
+}
+
+func (m *memRelayConn) pushRaw(msg *proto.Message) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed {
+		m.inCh <- msg
+	}
+}
+
+func (m *memRelayConn) pushIn(t proto.MessageType, payload interface{}) {
+	msg, err := proto.NewMessage(t, payload)
+	if err != nil {
+		panic(err)
+	}
+	m.pushRaw(msg)
+}
+
+type fakeCallbacks struct {
+	mu           sync.Mutex
+	events       []string
+	streamActive bool
+	lastCodec    string
+	lastFPS      int
+	keyframeReqs int
+	lastInput    string
+	captureJPEG  []byte
+}
+
+func (f *fakeCallbacks) OnEvent(name, data string) {
+	f.mu.Lock()
+	f.events = append(f.events, name+":"+data)
+	f.mu.Unlock()
+}
+
+func (f *fakeCallbacks) OnDesktopStreamControl(active bool, fps, maxWidth, quality int, codec string) {
+	f.mu.Lock()
+	f.streamActive = active
+	if active {
+		f.lastCodec = codec
+		f.lastFPS = fps
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeCallbacks) OnRequestKeyframe() {
+	f.mu.Lock()
+	f.keyframeReqs++
+	f.mu.Unlock()
+}
+
+func (f *fakeCallbacks) OnScreenCapture(maxWidth, quality int) (*ScreenCaptureFrame, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &ScreenCaptureFrame{
+		JPEG:    append([]byte(nil), f.captureJPEG...),
+		Width:   540,
+		Height:  1200,
+		ScreenW: 1080,
+		ScreenH: 2400,
+	}, nil
+}
+
+func (f *fakeCallbacks) OnDesktopInput(eventsJSON string, screenW, screenH int) (int, error) {
+	f.mu.Lock()
+	f.lastInput = eventsJSON
+	f.mu.Unlock()
+	var evs []tools.InputEvent
+	if err := json.Unmarshal([]byte(eventsJSON), &evs); err != nil {
+		return 0, err
+	}
+	return len(evs), nil
+}
+
+func TestAndroidShareWithWebClientE2E(t *testing.T) {
+	rootDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rootDir, "hello.txt"), []byte("android-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const code = "C2A4B6C8"
+	var help *webclient.Client
+	var shareConn *memRelayConn
+
+	shareConn = newMemRelayConn(func(msg *proto.Message) {
+		switch msg.Type {
+		case proto.MsgRegisterRequest:
+			shareConn.pushIn(proto.MsgRegisterResponse, &proto.RegisterResponse{
+				Code:       code,
+				ReuseToken: "tok-1",
+				CodeSticky: true,
+			})
+		case proto.MsgHeartbeat:
+			shareConn.pushIn(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: time.Now().Unix()})
+		case proto.MsgToolHelloAck, proto.MsgToolResp, proto.MsgToolStream:
+			if help != nil {
+				raw, _ := json.Marshal(msg)
+				help.Feed(raw)
+			}
+		}
+	})
+
+	helpTr := newMemHelpTransport(func(raw string) {
+		var msg proto.Message
+		if json.Unmarshal([]byte(raw), &msg) != nil {
+			return
+		}
+		switch msg.Type {
+		case proto.MsgJoinRequest:
+			resp, _ := proto.NewMessage(proto.MsgJoinResponse, &proto.JoinResponse{
+				Success:     true,
+				SessionID:   "sess-1",
+				Code:        code,
+				PeerHost:    "android@TestPhone",
+				PeerVersion: "test-android",
+			})
+			b, _ := json.Marshal(resp)
+			help.Feed(b)
+			shareConn.pushIn(proto.MsgSessionReady, &proto.SessionReady{
+				SessionID:   "sess-1",
+				PeerHost:    "help@Browser",
+				PeerVersion: "test-web",
+			})
+		case proto.MsgToolHello, proto.MsgToolReq, proto.MsgToolCancel, proto.MsgDeskReport:
+			cp := msg
+			shareConn.pushRaw(&cp)
+		}
+	})
+	help = webclient.New(helpTr, nil)
+	defer help.Disconnect()
+
+	cb := &fakeCallbacks{captureJPEG: []byte{0xFF, 0xD8, 0xFF, 0xD9}}
+	host := NewHost(Config{
+		ServerAddr: "127.0.0.1:8443",
+		HostName:   "android@TestPhone",
+		DataDir:    dataDir,
+		FileRoot:   rootDir,
+		Policy: Policy{
+			ScreenEnabled:  true,
+			ControlEnabled: true,
+			FilesEnabled:   true,
+			AllowWrite:     false,
+			ExecEnabled:    false,
+		},
+	}, cb, func(ctx context.Context, cfg Config) (RelayConn, error) {
+		return shareConn, nil
+	})
+
+	if err := host.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer host.Stop()
+
+	// 等待注册完成
+	regDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(regDeadline) {
+		if host.Status().Code == code {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if host.Status().Code != code {
+		t.Fatalf("expected registered code %s, got %q", code, host.Status().Code)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := help.Connect(ctx, webclient.ConnectRequest{Code: code, Server: "127.0.0.1:8443"}); err != nil {
+		t.Fatalf("webclient Connect failed: %v", err)
+	}
+
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// 1. list_dir 在授权根目录下成功
+	listRaw, err := help.CallTool(ctx, "list_dir", mustJSON(map[string]any{"path": rootDir}))
+	if err != nil || !strings.Contains(string(listRaw), "hello.txt") {
+		t.Fatalf("list_dir failed: err=%v raw=%s", err, string(listRaw))
+	}
+
+	// 2. write_file 在只读模式下被拒且错误码为 permission_denied
+	if _, err := help.CallTool(ctx, "write_file", mustJSON(map[string]any{
+		"path":    filepath.Join(rootDir, "new.txt"),
+		"content": "hi",
+	})); err == nil || !strings.Contains(err.Error(), "permission_denied") {
+		t.Fatalf("expected permission_denied in readonly mode, got err=%v", err)
+	}
+
+	// 3. screen_capture 返回模拟 JPEG
+	capRaw, err := help.CallTool(ctx, "screen_capture", mustJSON(map[string]any{"max_width": 720, "quality": 70}))
+	if err != nil || !strings.Contains(string(capRaw), `"format":"jpeg"`) {
+		t.Fatalf("screen_capture failed: err=%v raw=%s", err, string(capRaw))
+	}
+
+	// 4. input 正常转发 + 拒绝越界坐标与超长文本
+	inRaw, err := help.CallTool(ctx, "input", mustJSON(map[string]any{
+		"events": []map[string]any{{"type": "click", "x": 0.5, "y": 0.5}},
+	}))
+	if err != nil || !strings.Contains(string(inRaw), `"applied":1`) {
+		t.Fatalf("input failed: err=%v raw=%s", err, string(inRaw))
+	}
+	if _, err := help.CallTool(ctx, "input", mustJSON(map[string]any{
+		"events": []map[string]any{{"type": "click", "x": 1.5, "y": 0.5}},
+	})); err == nil {
+		t.Fatal("expected out-of-range input coordinate rejected")
+	}
+	if _, err := help.CallTool(ctx, "input", mustJSON(map[string]any{
+		"events": []map[string]any{{"type": "text", "text": strings.Repeat("a", maxDesktopTextBytes+1)}},
+	})); err == nil {
+		t.Fatal("expected oversized text input rejected")
+	}
+
+	// 5. desktop_stream 支持标准 codecs + max_fps 协商（先 JPEG，再并发替换为 H.264 应自动取消旧流）
+	stream1Done := make(chan error, 1)
+	go func() {
+		_, err := help.CallToolStream(ctx, "desktop_stream", mustJSON(map[string]any{
+			"max_fps": 15,
+			"codecs":  []string{"jpeg"},
+		}), func(_ string, _ []byte) {})
+		stream1Done <- err
+	}()
+
+	waitCodec := func(want string, wantFPS int) {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			cb.mu.Lock()
+			ok := cb.streamActive && cb.lastCodec == want && cb.lastFPS == wantFPS
+			cb.mu.Unlock()
+			if ok {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for stream codec=%s fps=%d", want, wantFPS)
+	}
+	waitCodec("jpeg", 15)
+
+	// 启动第二条 H.264 流，验证旧流立即退出且不会反向关闭新流
+	frameCh := make(chan []byte, 4)
+	stream2Done := make(chan error, 1)
+	go func() {
+		_, err := help.CallToolStream(ctx, "desktop_stream", mustJSON(map[string]any{
+			"max_fps": 45,
+			"codecs":  []string{"h265", "h264", "jpeg"},
+		}), func(_ string, data []byte) {
+			cp := append([]byte(nil), data...)
+			select {
+			case frameCh <- cp:
+			default:
+			}
+		})
+		stream2Done <- err
+	}()
+
+	select {
+	case <-stream1Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected superseded desktop_stream #1 to exit promptly")
+	}
+	waitCodec("h264", 45)
+
+	if !host.PushDesktopFrame(tools.DesktopCodecH264, tools.DesktopFlagKeyframe, 540, 1200, 1080, 2400, []byte{0, 0, 0, 1, 0x65, 0x88}) {
+		t.Fatalf("PushDesktopFrame returned false while stream #2 active")
+	}
+
+	select {
+	case pkt := <-frameCh:
+		hdr, payload, err := tools.DecodeDesktopFrame(pkt)
+		if err != nil {
+			t.Fatalf("DecodeDesktopFrame failed: %v", err)
+		}
+		if hdr.Codec != tools.DesktopCodecH264 || len(payload) != 6 {
+			t.Fatalf("unexpected decoded frame: %+v len=%d", hdr, len(payload))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for desktop_stream RATF frame")
+	}
+
+	// 6. 关闭 ControlEnabled 应拒绝 input 但不断开看屏
+	p := host.Policy()
+	p.ControlEnabled = false
+	host.SetPolicy(p)
+	if _, err := help.CallTool(ctx, "input", mustJSON(map[string]any{
+		"events": []map[string]any{{"type": "click", "x": 0.5, "y": 0.5}},
+	})); err == nil || !strings.Contains(err.Error(), "desktop_readonly") {
+		t.Fatalf("expected desktop_readonly when ControlEnabled=false, got err=%v", err)
+	}
+
+	// 7. 关闭 ScreenEnabled 应立即取消在途 desktop_stream #2
+	p.ScreenEnabled = false
+	host.SetPolicy(p)
+	select {
+	case <-stream2Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for desktop_stream cancellation after SetPolicy")
+	}
+}
