@@ -441,6 +441,9 @@ func releaseAssetName(remoteOS, remoteArch string) (string, error) {
 	if arch == "" {
 		return "", fmt.Errorf("一键升级暂不支持远端架构 %q", remoteArch)
 	}
+	if remoteOS == "windows" && arch == "arm64" {
+		return "", fmt.Errorf("一键升级暂不支持远端平台 windows/arm64（Release 未提供该架构产物）")
+	}
 	return fmt.Sprintf("remote-assist-cli-%s-%s%s", remoteOS, arch, exeSuffix(remoteOS)), nil
 }
 

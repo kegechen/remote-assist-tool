@@ -25,9 +25,9 @@ const (
 
 // releasedPlatforms release.yml 实际发布产物的平台；其余平台展开模板只会得到 404。
 var releasedPlatforms = map[string]bool{
-	"windows/amd64": true, "windows/arm64": true,
-	"linux/amd64": true, "linux/arm64": true,
-	"darwin/amd64": true, "darwin/arm64": true,
+	"windows/amd64": true,
+	"linux/amd64":   true, "linux/arm64": true,
+	"darwin/amd64":  true, "darwin/arm64": true,
 }
 
 // describeSuffix git describe 追加的 "-<提交数>-g<哈希>"，表示比该 tag 更新，不是预发布。

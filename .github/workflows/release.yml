@@ -36,6 +36,9 @@ jobs:
       matrix:
         goos: [windows, linux, darwin]
         goarch: [amd64, arm64]
+        exclude:
+          - goos: windows
+            goarch: arm64
     env:
       CGO_ENABLED: 0
     steps:
@@ -152,9 +155,9 @@ jobs:
         run: gh release upload "$RELEASE_TAG" dist/remote-assist-cli-windows-amd64-legacy.exe --clobber
         shell: bash
 
-  # SHA256SUMS 必须单独成 job：build 是 6 条并行的矩阵腿，每条只看得见自己那两三个
+  # SHA256SUMS 必须单独成 job：build 是 5 条并行的矩阵腿，每条只看得见自己那两个
   # 产物，各自生成一份 SHA256SUMS 传上去只会互相覆盖，最后留下的那份是随机的一条腿。
-  # 等 6 条腿全跑完再把产物取回来统一算，才是完整的清单。
+  # 等 5 条腿全跑完再把产物取回来统一算，才是完整的清单。
   #
   # 这里用 runner 自带的 gh 而不是再引一个 upload-artifact/download-artifact 组合：
   # 少两个需要钉 SHA 和跟版本的依赖，产物本来也已经在 release 上了。
@@ -179,14 +182,14 @@ jobs:
           gh release download "$RELEASE_TAG" --dir dist --pattern 'remote-assist-cli-*' --pattern 'remote-assist-webui-*'
           cd dist
           # 正式发版时同时校验两个维度：
-          #  1) 本地下载的 cli+webui 数量 == 13（12 个矩阵产物 + 1 个 legacy cli）；
+          #  1) 本地下载的 cli+webui 数量 == 11（10 个矩阵产物 + 1 个 legacy cli，已排除 windows/arm64）；
           #  2) Release 上除 SHA256SUMS 外的实际资产总数 == 本地下载数，真正防止新增非 cli/webui
           #     命名产物时因白名单不命中而静默漏出 SHA256SUMS。
           if [ "${GITHUB_EVENT_NAME:-}" = "release" ]; then
             n=$(find . -maxdepth 1 -name 'remote-assist-*' -type f | wc -l)
             total=$(gh release view "$RELEASE_TAG" --json assets --jq '[.assets[].name | select(. != "SHA256SUMS")] | length')
-            if [ "$n" -ne 13 ] || [ "$total" -ne "$n" ]; then
-              echo "预期 13 个产物且与 Release 资产一致，实际下载 $n 个、Release 非校验和资产 $total 个；检查 --pattern 是否遗漏新产物" >&2
+            if [ "$n" -ne 11 ] || [ "$total" -ne "$n" ]; then
+              echo "预期 11 个产物且与 Release 资产一致，实际下载 $n 个、Release 非校验和资产 $total 个；检查 --pattern 是否遗漏新产物" >&2
               exit 1
             fi
           fi
@@ -200,7 +203,7 @@ jobs:
   # 只编 ./cmd/relay）。这里在 checksums 之后派发一次，tag 与 sha 都带上：
   # sha 优先，防止 tag 在派发与检出之间被移动。
   #
-  # 本 job 必须放在矩阵之外、只跑一次；放在 build 矩阵腿里会派发 6 次，互相覆盖 release。
+  # 本 job 必须放在矩阵之外、只跑一次；放在 build 矩阵腿里会派发 5 次，互相覆盖 release。
   # 本仓 release 只含 cli 与 webui，不再编 relay；relay 产物只在 relay 仓的 release 里。
   #
   # RELAY_DISPATCH_TOKEN 需要能对 kegechen/remote-assist-relay 写 contents。用 GITHUB_TOKEN

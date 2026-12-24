@@ -83,7 +83,7 @@ func TestExpandURL(t *testing.T) {
 		}
 	}
 	// 未发布产物的平台不拼 404 链接
-	for _, p := range [][2]string{{"", "amd64"}, {"linux", "loong64"}, {"linux", "386"}, {"freebsd", "amd64"}} {
+	for _, p := range [][2]string{{"", "amd64"}, {"windows", "arm64"}, {"linux", "loong64"}, {"linux", "386"}, {"freebsd", "amd64"}} {
 		if got := ExpandURL(DefaultDownloadURL, "v1.1.0", p[0], p[1]); got != "" {
 			t.Errorf("%s/%s 应返回空，得到 %s", p[0], p[1], got)
 		}
