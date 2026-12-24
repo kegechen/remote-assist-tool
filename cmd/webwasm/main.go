@@ -810,6 +810,8 @@ func main() {
 		return nil
 	}))
 
+	registerShareBindings(g)
+
 	// 通知 Worker：WASM 已注册完所有导出函数
 	if ready := g.Get("onRatWasmReady"); ready.Type() == js.TypeFunction {
 		ready.Invoke()

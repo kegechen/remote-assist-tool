@@ -1,0 +1,390 @@
+package webshare
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/remote-assist/tool/internal/agent"
+	"github.com/remote-assist/tool/internal/proto"
+	"github.com/remote-assist/tool/internal/webclient"
+)
+
+// memoryRelay 在内存中模拟最小 relay：转发 share 与 help 之间的配对与工具消息。
+type memoryRelay struct {
+	mu      sync.Mutex
+	code    string
+	share   *Host
+	help    *webclient.Client
+	shareTr *memTransport
+	helpTr  *memTransport
+}
+
+type memTransport struct {
+	mu     sync.Mutex
+	closed bool
+	ch     chan string
+}
+
+func newMemTransport(onSend func(string)) *memTransport {
+	m := &memTransport{ch: make(chan string, 256)}
+	go func() {
+		for msg := range m.ch {
+			onSend(msg)
+		}
+	}()
+	return m
+}
+
+func (m *memTransport) SendText(msg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("transport closed")
+	}
+	m.ch <- msg
+	return nil
+}
+
+func (m *memTransport) Close() error {
+	m.mu.Lock()
+	if !m.closed {
+		m.closed = true
+		close(m.ch)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func newMemoryRelay(code string) *memoryRelay {
+	return &memoryRelay{code: code}
+}
+
+func (r *memoryRelay) attachShare(inv ToolInvoker, onEvent EventHandler) *Host {
+	tr := newMemTransport(func(raw string) {
+		r.fromShare(raw)
+	})
+	h := New(tr, inv, onEvent)
+	r.mu.Lock()
+	r.share = h
+	r.shareTr = tr
+	r.mu.Unlock()
+	return h
+}
+
+func (r *memoryRelay) attachHelp(onEvent webclient.EventHandler) *webclient.Client {
+	tr := newMemTransport(func(raw string) {
+		r.fromHelp(raw)
+	})
+	c := webclient.New(tr, onEvent)
+	r.mu.Lock()
+	r.help = c
+	r.helpTr = tr
+	r.mu.Unlock()
+	return c
+}
+
+func (r *memoryRelay) sendToShare(t proto.MessageType, payload any) {
+	msg, _ := proto.NewMessage(t, payload)
+	raw, _ := json.Marshal(msg)
+	r.mu.Lock()
+	s := r.share
+	r.mu.Unlock()
+	if s != nil {
+		s.Feed(raw)
+	}
+}
+
+func (r *memoryRelay) sendToHelp(t proto.MessageType, payload any) {
+	msg, _ := proto.NewMessage(t, payload)
+	raw, _ := json.Marshal(msg)
+	r.mu.Lock()
+	c := r.help
+	r.mu.Unlock()
+	if c != nil {
+		c.Feed(raw)
+	}
+}
+
+func (r *memoryRelay) fromShare(raw string) {
+	var msg proto.Message
+	if json.Unmarshal([]byte(raw), &msg) != nil {
+		return
+	}
+	switch msg.Type {
+	case proto.MsgRegisterRequest:
+		r.sendToShare(proto.MsgRegisterResponse, &proto.RegisterResponse{
+			Code:       r.code,
+			ExpiresAt:  0,
+			CodeSticky: true,
+			ReuseToken: "tok-test-1",
+		})
+	case proto.MsgHeartbeat:
+		r.sendToShare(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: time.Now().Unix()})
+	case proto.MsgToolHelloAck, proto.MsgToolResp, proto.MsgToolStream:
+		r.mu.Lock()
+		c := r.help
+		r.mu.Unlock()
+		if c != nil {
+			c.Feed([]byte(raw))
+		}
+	}
+}
+
+func (r *memoryRelay) fromHelp(raw string) {
+	var msg proto.Message
+	if json.Unmarshal([]byte(raw), &msg) != nil {
+		return
+	}
+	switch msg.Type {
+	case proto.MsgJoinRequest:
+		var req proto.JoinRequest
+		_ = proto.DecodePayload(&msg, &req)
+		if !strings.EqualFold(req.Code, r.code) {
+			r.sendToHelp(proto.MsgJoinResponse, &proto.JoinResponse{Success: false, Error: "invalid code"})
+			return
+		}
+		r.sendToHelp(proto.MsgJoinResponse, &proto.JoinResponse{
+			Success:     true,
+			SessionID:   "sess-1",
+			Code:        r.code,
+			PeerHost:    "webshare@Chrome",
+			PeerVersion: "test-webshare",
+		})
+		r.sendToShare(proto.MsgSessionReady, &proto.SessionReady{
+			SessionID:   "sess-1",
+			PeerHost:    req.Host,
+			PeerVersion: req.Version,
+		})
+	case proto.MsgHeartbeat:
+		r.sendToHelp(proto.MsgHeartbeat, &proto.Heartbeat{Timestamp: time.Now().Unix()})
+	case proto.MsgToolHello, proto.MsgToolReq, proto.MsgToolCancel, proto.MsgDeskReport:
+		r.mu.Lock()
+		s := r.share
+		r.mu.Unlock()
+		if s != nil {
+			s.Feed([]byte(raw))
+		}
+	}
+}
+
+func TestWebShareEndToEndWithWebClient(t *testing.T) {
+	relay := newMemoryRelay("C2A4B6C8")
+
+	var eventsMu sync.Mutex
+	events := []string{}
+	recordEvent := func(ev, _ string) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+	}
+
+	invoker := ToolInvokerFunc(func(ctx context.Context, tool string, args json.RawMessage, sink agent.StreamSink) (json.RawMessage, error) {
+		switch tool {
+		case "screen_capture":
+			return json.Marshal(map[string]any{
+				"format":        "jpeg",
+				"width":         640,
+				"height":        360,
+				"screen_width":  1280,
+				"screen_height": 720,
+				"displays":      1,
+				"data":          []byte("fake-jpeg"),
+				"seq":           1,
+			})
+		case "desktop_stream":
+			_ = sink.Send("desktop", []byte("RATF-frame-1"))
+			_ = sink.Send("desktop", []byte("RATF-frame-2"))
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "list_dir":
+			return json.Marshal(map[string]any{
+				"entries": []map[string]any{
+					{"name": "hello.txt", "kind": "file", "size": 5, "mtime": 1700000000},
+				},
+				"total": 1,
+			})
+		case "write_file":
+			return json.Marshal(map[string]any{"bytes_written": 5})
+		default:
+			return nil, errors.New("unexpected tool: " + tool)
+		}
+	})
+
+	share := relay.attachShare(invoker, recordEvent)
+	defer share.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	reg, err := share.Start(ctx, StartRequest{
+		Server: "wss://relay.test/ws",
+		Host:   "webshare@Chrome Windows",
+	})
+	if err != nil {
+		t.Fatalf("share.Start failed: %v", err)
+	}
+	if reg.Code != "C2A4B6C8" || !reg.CodeSticky {
+		t.Fatalf("unexpected register result: %+v", reg)
+	}
+
+	help := relay.attachHelp(nil)
+	defer help.Disconnect()
+
+	connRes, err := help.Connect(ctx, webclient.ConnectRequest{
+		Code:   "c2a4-b6c8", // 小写 + 连字符，测试规范化与 AEAD 密钥派生一致
+		Server: "wss://relay.test/ws",
+		Host:   "web@Edge Windows",
+	})
+	if err != nil {
+		t.Fatalf("help.Connect failed: %v", err)
+	}
+	if !connRes.Connected || connRes.ProtoVersion != proto.ToolProtocolVersionV3 {
+		t.Fatalf("unexpected connect result: %+v", connRes)
+	}
+
+	// 1. 默认未开启屏幕与文件时，调用必须被权限门控拒绝
+	if _, err := help.CallTool(ctx, "screen_capture", json.RawMessage(`{}`)); err == nil || !strings.Contains(err.Error(), "desktop_disabled") {
+		t.Fatalf("expected desktop_disabled when screen off, got: %v", err)
+	}
+	if _, err := help.CallTool(ctx, "list_dir", json.RawMessage(`{"path":"."}`)); err == nil || !strings.Contains(err.Error(), "permission") {
+		t.Fatalf("expected permission denied when files off, got: %v", err)
+	}
+
+	// 2. 开启屏幕共享 + 只读文件共享
+	share.SetPolicy(SharePolicy{ScreenEnabled: true, FilesEnabled: true, AllowWrite: false})
+
+	scRaw, err := help.CallTool(ctx, "screen_capture", json.RawMessage(`{"max_width":640}`))
+	if err != nil {
+		t.Fatalf("screen_capture failed: %v", err)
+	}
+	if !strings.Contains(string(scRaw), `"width":640`) {
+		t.Fatalf("unexpected screen_capture result: %s", string(scRaw))
+	}
+
+	lsRaw, err := help.CallTool(ctx, "list_dir", json.RawMessage(`{"path":"."}`))
+	if err != nil {
+		t.Fatalf("list_dir failed: %v", err)
+	}
+	if !strings.Contains(string(lsRaw), "hello.txt") {
+		t.Fatalf("unexpected list_dir result: %s", string(lsRaw))
+	}
+
+	// 3. 只读模式下 write_file 必须被拦截；开启 AllowWrite 后放行
+	if _, err := help.CallTool(ctx, "write_file", json.RawMessage(`{"path":"a.txt","content":"aGVsbG8=","create":true}`)); err == nil || !strings.Contains(err.Error(), "只读") {
+		t.Fatalf("expected read-only rejection for write_file, got: %v", err)
+	}
+	share.SetPolicy(SharePolicy{ScreenEnabled: true, FilesEnabled: true, AllowWrite: true})
+	wrRaw, err := help.CallTool(ctx, "write_file", json.RawMessage(`{"path":"a.txt","content":"aGVsbG8=","create":true}`))
+	if err != nil || !strings.Contains(string(wrRaw), `"bytes_written":5`) {
+		t.Fatalf("write_file after AllowWrite failed: raw=%s err=%v", string(wrRaw), err)
+	}
+
+	// 4. 浏览器沙箱禁止的 OS 工具必须返回清晰结构化错误
+	if _, err := help.CallTool(ctx, "input", json.RawMessage(`{"events":[{"type":"click"}]}`)); err == nil || !strings.Contains(err.Error(), "desktop_unsupported") {
+		t.Fatalf("expected desktop_unsupported for input, got: %v", err)
+	}
+	if _, err := help.CallTool(ctx, "exec", json.RawMessage(`{"cmd":"whoami"}`)); err == nil || !strings.Contains(err.Error(), "exec_denied") {
+		t.Fatalf("expected exec_denied for exec, got: %v", err)
+	}
+
+	// 5. 测试 desktop_stream 实时二进制帧推送与取消
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	var frames [][]byte
+	var framesMu sync.Mutex
+	_, _ = help.CallToolStream(streamCtx, "desktop_stream", json.RawMessage(`{"stream":true}`), func(stream string, data []byte) {
+		if stream != "desktop" {
+			return
+		}
+		framesMu.Lock()
+		frames = append(frames, append([]byte(nil), data...))
+		if len(frames) >= 2 {
+			streamCancel()
+		}
+		framesMu.Unlock()
+	})
+	framesMu.Lock()
+	if len(frames) < 2 || string(frames[0]) != "RATF-frame-1" || string(frames[1]) != "RATF-frame-2" {
+		t.Fatalf("unexpected desktop stream frames: %q", frames)
+	}
+	framesMu.Unlock()
+
+	// 6. 模拟协助端断线：应触发 peer_left，但协助码仍保持 active 可供下一个协助端接入
+	relay.sendToShare(proto.MsgError, &proto.ErrorMessage{
+		Code:    proto.ErrCodePeerDisconnected,
+		Message: "peer gone",
+	})
+	st := share.Status()
+	if !st.Active || st.PeerJoined || st.Code != "C2A4B6C8" {
+		t.Fatalf("unexpected status after peer disconnect: %+v", st)
+	}
+
+	eventsMu.Lock()
+	joinedEvents := strings.Join(events, ",")
+	eventsMu.Unlock()
+	for _, want := range []string{"registered", "peer_joined", "desktop_notice", "peer_left"} {
+		if !strings.Contains(joinedEvents, want) {
+			t.Fatalf("expected event %q in %q", want, joinedEvents)
+		}
+	}
+}
+
+func TestWebShareDisableScreenCancelsActiveStream(t *testing.T) {
+	relay := newMemoryRelay("C9Z8Y7X6")
+	canceledCh := make(chan struct{}, 1)
+
+	invoker := ToolInvokerFunc(func(ctx context.Context, tool string, _ json.RawMessage, sink agent.StreamSink) (json.RawMessage, error) {
+		if tool == "desktop_stream" {
+			_ = sink.Send("desktop", []byte("frame-0"))
+			<-ctx.Done()
+			canceledCh <- struct{}{}
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("unexpected")
+	})
+
+	share := relay.attachShare(invoker, nil)
+	defer share.Stop()
+	share.SetPolicy(SharePolicy{ScreenEnabled: true})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := share.Start(ctx, StartRequest{Server: "wss://relay.test/ws"}); err != nil {
+		t.Fatalf("share.Start: %v", err)
+	}
+	help := relay.attachHelp(nil)
+	defer help.Disconnect()
+	if _, err := help.Connect(ctx, webclient.ConnectRequest{Code: "C9Z8Y7X6", Server: "wss://relay.test/ws"}); err != nil {
+		t.Fatalf("help.Connect: %v", err)
+	}
+
+	gotFrame := make(chan struct{}, 1)
+	go func() {
+		_, _ = help.CallToolStream(ctx, "desktop_stream", json.RawMessage(`{"stream":true}`), func(stream string, data []byte) {
+			if stream == "desktop" && len(data) > 0 {
+				select {
+				case gotFrame <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}()
+
+	select {
+	case <-gotFrame:
+	case <-ctx.Done():
+		t.Fatal("did not receive initial desktop frame")
+	}
+
+	// 用户在浏览器点击「停止屏幕共享」→ 正在运行的 desktop_stream 必须立即被取消
+	share.SetPolicy(SharePolicy{ScreenEnabled: false})
+	select {
+	case <-canceledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("active desktop_stream was not canceled when ScreenEnabled became false")
+	}
+}
