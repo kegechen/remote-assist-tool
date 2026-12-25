@@ -24,6 +24,7 @@ import (
 	"github.com/remote-assist/tool/internal/agent"
 	"github.com/remote-assist/tool/internal/agent/tools"
 	"github.com/remote-assist/tool/internal/client"
+	"github.com/remote-assist/tool/internal/p2p"
 	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/version"
 )
@@ -68,6 +69,7 @@ type Config struct {
 	CacheDir     string `json:"cache_dir,omitempty"`
 	FileRoot     string `json:"file_root,omitempty"`
 	MinProto     string      `json:"min_proto,omitempty"`
+	DisableP2P   bool        `json:"disable_p2p,omitempty"`
 	Policy       Policy      `json:"policy"`
 	ADB          *ADBManager `json:"-"`
 }
@@ -82,6 +84,7 @@ type StatusSnapshot struct {
 	Server       string    `json:"server,omitempty"`
 	NodeLabel    string    `json:"node_label,omitempty"`
 	Transport    string    `json:"transport,omitempty"`
+	P2PDirect    bool      `json:"p2p_direct,omitempty"`
 	PeerJoined   bool      `json:"peer_joined"`
 	PeerHost     string    `json:"peer_host,omitempty"`
 	PeerVersion  string    `json:"peer_version,omitempty"`
@@ -217,6 +220,7 @@ type Host struct {
 	conn         RelayConn
 	daemon       *agent.Daemon
 	daemonCancel context.CancelFunc
+	daemonSess   proto.Session
 	code         string
 	reuseToken   string
 	expiresAt    int64
@@ -225,11 +229,21 @@ type Host struct {
 	nodeLabel    string
 	transport    string
 	clientID     string
+	stunServers  []string
 	peerJoined   bool
 	peerHost     string
 	peerVersion  string
 	protoVersion string
 	relayDgram   bool
+
+	p2pMu          sync.Mutex
+	p2pEpoch       uint64
+	p2pMgr         *p2p.P2PManager
+	p2pTunnel      *p2p.UDPTunnel
+	p2pSwappedConn *client.P2PConn
+	p2pPending     *proto.PeerAddrReady
+	p2pDone        chan struct{}
+	p2pDirect      atomic.Bool
 
 	policyMu sync.RWMutex
 	policy   Policy
@@ -556,6 +570,7 @@ func (h *Host) Status() StatusSnapshot {
 		Server:       h.server,
 		NodeLabel:    h.nodeLabel,
 		Transport:    h.transport,
+		P2PDirect:    h.p2pDirect.Load(),
 		PeerJoined:   h.peerJoined,
 		PeerHost:     h.peerHost,
 		PeerVersion:  h.peerVersion,
@@ -755,6 +770,7 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 	h.mu.Unlock()
 
 	defer func() {
+		h.endP2P()
 		h.stopDaemon()
 		h.cancelAllCalls()
 		conn.Close()
@@ -823,6 +839,7 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 	h.expiresAt = regResp.ExpiresAt
 	h.codeSticky = regResp.CodeSticky
 	h.relayDgram = regResp.Datagram && conn.SupportsDatagram()
+	h.stunServers = append([]string(nil), regResp.STUNServers...)
 	h.state = "waiting"
 	h.mu.Unlock()
 
@@ -869,6 +886,9 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 			})
 			h.emitState("connected", "")
 			h.emitAudit("info", "协助端已加入会话，等待端到端加密握手")
+			h.startP2P(ctx, conn, ready.SessionID)
+		case proto.MsgPeerAddrReady:
+			h.handlePeerAddrReady(m)
 		case proto.MsgToolHello:
 			if fatal, err := h.handleToolHello(ctx, conn, m); err != nil {
 				h.emitAudit("error", "加密握手失败: "+err.Error())
@@ -892,19 +912,24 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 				if reason == "" {
 					reason = "协助端已断开"
 				}
+				// 先终止本轮 P2P epoch 再清零 daemonSess，杜绝残留密钥被 P2P 切回
+				h.endP2P()
+				h.p2pMu.Lock()
 				h.mu.Lock()
 				d := h.daemon
+				h.daemonSess = proto.Session{}
 				h.peerJoined = false
 				h.peerHost = ""
 				h.peerVersion = ""
 				h.protoVersion = ""
 				h.relayDgram = false
 				h.state = "waiting"
-				h.mu.Unlock()
 				if d != nil {
 					d.RotateSession(proto.Session{})
 					d.SetDatagram(nil)
 				}
+				h.mu.Unlock()
+				h.p2pMu.Unlock()
 				h.resetADBPointerState()
 				h.cancelAllCalls()
 				h.emitEvent("peer_left", map[string]any{"reason": reason})
@@ -1021,10 +1046,14 @@ func (h *Host) handleToolHello(ctx context.Context, conn RelayConn, msg *proto.M
 }
 
 func (h *Host) ensureDaemon(parentCtx context.Context, conn RelayConn, sess proto.Session) {
+	// 统一锁序 p2pMu -> mu，与 swapDaemonToP2P / restoreDaemonToRelay 严格互斥
+	h.p2pMu.Lock()
+	h.p2pSwappedConn = nil
+	h.p2pDirect.Store(false)
 	h.mu.Lock()
+	h.daemonSess = sess
 	if h.daemon != nil {
 		d := h.daemon
-		h.mu.Unlock()
 		if sess.DeskDatagram {
 			d.SetDatagram(conn)
 		} else {
@@ -1032,6 +1061,8 @@ func (h *Host) ensureDaemon(parentCtx context.Context, conn RelayConn, sess prot
 		}
 		d.SwapConn(conn, sess)
 		d.SetLane1(nil)
+		h.mu.Unlock()
+		h.p2pMu.Unlock()
 		return
 	}
 	reg := h.buildRegistry()
@@ -1049,21 +1080,27 @@ func (h *Host) ensureDaemon(parentCtx context.Context, conn RelayConn, sess prot
 	h.daemon = d
 	h.daemonCancel = dCancel
 	h.mu.Unlock()
+	h.p2pMu.Unlock()
 
 	go d.RunLoop(dCtx)
 }
 
 func (h *Host) stopDaemon() {
+	h.p2pMu.Lock()
+	h.p2pSwappedConn = nil
+	h.p2pDirect.Store(false)
 	h.mu.Lock()
 	cancel := h.daemonCancel
 	d := h.daemon
 	h.daemon = nil
 	h.daemonCancel = nil
-	h.mu.Unlock()
+	h.daemonSess = proto.Session{}
 	if d != nil {
 		d.RotateSession(proto.Session{})
 		d.SetDatagram(nil)
 	}
+	h.mu.Unlock()
+	h.p2pMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
@@ -1431,16 +1468,19 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &a)
 	}
+	fpsCap := androidRelayMaxFPS
+	if t.h.p2pDirect.Load() {
+		fpsCap = 60
+	}
 	fps := a.MaxFPS
 	if fps <= 0 {
 		fps = a.FPS
 	}
 	if fps <= 0 {
 		fps = androidRelayMaxFPS
-	} else if fps > androidRelayMaxFPS {
-		// 中继推流（含 QUIC Datagram FEC pacer 20ms 节拍与公网中继带宽）下，手机端封顶 30fps，
-		// 彻底避免 60fps 持续打满 pacer 队列造成 50% 丢帧与周期性卡顿。
-		fps = androidRelayMaxFPS
+	} else if fps > fpsCap {
+		// 中继推流封顶 30fps（匹配中继带宽与 FEC pacer）；P2P 局域网/直连隧道下放开至 60fps。
+		fps = fpsCap
 	}
 	maxWidth := a.MaxWidth
 	if maxWidth <= 0 {
@@ -1511,6 +1551,7 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 	lastStallAt := time.Time{}
 	lastDropCount := uint64(0)
 	var lastReportSeq uint64
+	wasP2PDirect := t.h.p2pDirect.Load()
 
 	applyBitrate := func(nextBps int) {
 		if nextBps < abrMinBitrateBps {
@@ -1590,6 +1631,20 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 			// 实时动态 ABR（通过 MediaCodec PARAMETER_KEY_VIDEO_BITRATE 热调码率，零重启无黑屏）
 			if item.codec == tools.DesktopCodecH264 || item.codec == tools.DesktopCodecH265 {
 				now := time.Now()
+				nowP2P := t.h.p2pDirect.Load()
+				if nowP2P && !wasP2PDirect {
+					wasP2PDirect = true
+					// 刚切入直连 P2P：同步清零中继阶段的残留丢包/报告计数，避免下一帧误砍刚拉回的满血码率
+					lastDropCount = st.congestionDrops.Load()
+					if statFB != nil {
+						lastReportSeq = statFB.DatagramStats().ReportSeq
+					}
+					stallStrikes = 0
+					lastCalmStart = now
+					applyBitrate(maxBps)
+					continue
+				}
+				wasP2PDirect = nowP2P
 				congested := false
 				if sendDur >= abrStallThreshold {
 					if !lastStallAt.IsZero() && now.Sub(lastStallAt) <= 2*time.Second {

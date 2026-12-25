@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,32 +18,81 @@ import (
 type relayCandidate struct {
 	Label string
 	Addr  string
+	Delay time.Duration
 }
 
-// 内置直连兜底节点（仅在无法拉取官方签名目录且本地无缓存时使用）。
+// 内置直连兜底节点（仅在无法拉取官方签名目录且本地无缓存时使用）：
+// 国内低延迟节点优先起跑，海外节点错峰 350~450ms，避免国内环境因 QUIC 握手偶发先到而被误路由至高延迟海外中继。
 var builtinDirectNodes = []relayCandidate{
-	{Label: "C·aliyun-sg", Addr: "8.222.226.20:8443"},
-	{Label: "B·windows-cn", Addr: "113.44.139.100:8443"},
-	{Label: "A·linux-overseas", Addr: "23.95.78.14:8443"},
-	{Label: "W·wh-public", Addr: "8.162.4.2:8443"},
+	{Label: "B·windows-cn", Addr: "113.44.139.100:8443", Delay: 0},
+	{Label: "W·wh-public", Addr: "8.162.4.2:8443", Delay: 0},
+	{Label: "C·aliyun-sg", Addr: "8.222.226.20:8443", Delay: 350 * time.Millisecond},
+	{Label: "A·linux-overseas", Addr: "23.95.78.14:8443", Delay: 450 * time.Millisecond},
 }
 
 func extractActiveCandidates(verified *directory.Verified) []relayCandidate {
 	if verified == nil {
 		return nil
 	}
-	out := make([]relayCandidate, 0, len(verified.Nodes))
-	seen := map[string]bool{}
+	nodes := make([]directory.Node, 0, len(verified.Nodes))
 	for _, n := range verified.Nodes {
-		if n.Status != directory.StatusActive {
-			continue
+		if n.Status == directory.StatusActive && n.Weight > 0 {
+			nodes = append(nodes, n)
 		}
-		addrs := make([]string, 0, len(n.QUIC)+len(n.TCP))
-		addrs = append(addrs, n.QUIC...)
+	}
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if nodes[i].Weight != nodes[j].Weight {
+			return nodes[i].Weight > nodes[j].Weight
+		}
+		return nodes[i].Prefix < nodes[j].Prefix
+	})
+	const maxRelayCandidates = 8
+	if len(nodes) > maxRelayCandidates {
+		top := append([]directory.Node(nil), nodes[:maxRelayCandidates]...)
+		if verified.Policy != directory.PolicyFastest && verified.DefaultPrefix != "" {
+			hasDefault := false
+			for _, n := range top {
+				if n.Prefix == verified.DefaultPrefix {
+					hasDefault = true
+					break
+				}
+			}
+			if !hasDefault {
+				for _, n := range nodes[maxRelayCandidates:] {
+					if n.Prefix == verified.DefaultPrefix {
+						top[maxRelayCandidates-1] = n
+						break
+					}
+				}
+			}
+		}
+		nodes = top
+	}
+
+	out := make([]relayCandidate, 0, len(nodes))
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		addrs := make([]string, 0, len(n.TCP)+len(n.QUIC))
 		addrs = append(addrs, n.TCP...)
+		addrs = append(addrs, n.QUIC...)
 		label := n.Name
 		if n.Prefix != "" {
 			label = n.Prefix + "·" + n.Name
+		}
+		// 对齐 internal/client/nodepick.go：高权重与默认节点先起跑，低权重/非默认节点按权重错峰
+		w := n.Weight
+		if w < 0 {
+			w = 0
+		} else if w > 100 {
+			w = 100
+		}
+		delay := time.Duration(100-w) * 3 * time.Millisecond
+		if verified.Policy != directory.PolicyFastest && verified.DefaultPrefix != "" {
+			if n.Prefix == verified.DefaultPrefix {
+				delay = 0
+			} else if delay < 250*time.Millisecond {
+				delay = 250 * time.Millisecond
+			}
 		}
 		for _, addr := range addrs {
 			addr = strings.TrimSpace(addr)
@@ -50,7 +100,7 @@ func extractActiveCandidates(verified *directory.Verified) []relayCandidate {
 				continue
 			}
 			seen[addr] = true
-			out = append(out, relayCandidate{Label: label, Addr: addr})
+			out = append(out, relayCandidate{Label: label, Addr: addr, Delay: delay})
 			break
 		}
 	}
@@ -192,6 +242,22 @@ func raceDialCandidates(ctx context.Context, cfg Config, cands []relayCandidate)
 
 	for _, cand := range cands {
 		go func(c relayCandidate) {
+			if c.Delay > 0 {
+				t := time.NewTimer(c.Delay)
+				select {
+				case <-t.C:
+				case <-raceCtx.Done():
+					t.Stop()
+					mu.Lock()
+					left--
+					if left == 0 && !claimed {
+						claimed = true
+						close(doneCh)
+					}
+					mu.Unlock()
+					return
+				}
+			}
 			conn, err := dialSingleRelay(raceCtx, cfg, c.Addr, c.Label)
 			mu.Lock()
 			if err == nil && conn != nil {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/remote-assist/tool/internal/agent/tools"
+	"github.com/remote-assist/tool/internal/directory"
 	"github.com/remote-assist/tool/internal/proto"
 	"github.com/remote-assist/tool/internal/webclient"
 )
@@ -493,5 +494,28 @@ func TestPushDesktopFrameReferenceChainAndKeyframeRateLimit(t *testing.T) {
 	// 新关键帧之后的 P 帧恢复正常入队
 	if !h.PushDesktopFrame(tools.DesktopCodecH265, 0, 640, 1440, 1200, 2670, []byte{0x88}) {
 		t.Fatal("expected P-frame after fresh keyframe to succeed")
+	}
+}
+
+func TestExtractActiveCandidatesHonorsWeightAndDefaultPrefix(t *testing.T) {
+	v := &directory.Verified{
+		Policy:        directory.PolicyPreferDefault,
+		DefaultPrefix: "B",
+		Nodes: []directory.Node{
+			{NodeCert: directory.NodeCert{Prefix: "C", Name: "aliyun-sg", TCP: []string{"8.222.226.20:8443"}}, Status: directory.StatusActive, Weight: 60},
+			{NodeCert: directory.NodeCert{Prefix: "B", Name: "windows-cn", TCP: []string{"113.44.139.100:8443"}}, Status: directory.StatusActive, Weight: 100},
+			{NodeCert: directory.NodeCert{Prefix: "D", Name: "disabled", TCP: []string{"1.2.3.4:8443"}}, Status: directory.StatusDisabled, Weight: 100},
+			{NodeCert: directory.NodeCert{Prefix: "W", Name: "wh-public", TCP: []string{"8.162.4.2:8443"}}, Status: directory.StatusActive, Weight: 80},
+		},
+	}
+	cands := extractActiveCandidates(v)
+	if len(cands) != 3 {
+		t.Fatalf("expected 3 active candidates, got %d: %+v", len(cands), cands)
+	}
+	if cands[0].Addr != "113.44.139.100:8443" || cands[0].Delay != 0 {
+		t.Fatalf("expected default node B first with 0 delay, got %+v", cands[0])
+	}
+	if cands[1].Delay < 250*time.Millisecond || cands[2].Delay < 250*time.Millisecond {
+		t.Fatalf("expected non-default nodes staggered >=250ms under prefer-default, got %+v", cands)
 	}
 }
