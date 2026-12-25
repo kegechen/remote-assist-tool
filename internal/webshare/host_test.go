@@ -22,6 +22,8 @@ type memoryRelay struct {
 	help    *webclient.Client
 	shareTr *memTransport
 	helpTr  *memTransport
+
+	onShareMsg func(msg proto.Message)
 }
 
 type memTransport struct {
@@ -114,6 +116,12 @@ func (r *memoryRelay) fromShare(raw string) {
 	var msg proto.Message
 	if json.Unmarshal([]byte(raw), &msg) != nil {
 		return
+	}
+	r.mu.Lock()
+	cb := r.onShareMsg
+	r.mu.Unlock()
+	if cb != nil {
+		cb(msg)
 	}
 	switch msg.Type {
 	case proto.MsgRegisterRequest:
@@ -476,5 +484,206 @@ func TestWebShareWebRTCSignalCanceledAndBounded(t *testing.T) {
 	case <-canceledCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("in-flight webrtc_signal was not canceled on OnTransportClosed")
+	}
+}
+
+func TestWebShareP2PStatusReporting(t *testing.T) {
+	relay := newMemoryRelay("C7P2P888")
+
+	// 非阻塞收集器：避免 fromShare 单协程在慢调度下因 channel 写满死锁。
+	var recMu sync.Mutex
+	var p2pConns []proto.P2PConnected
+	var hbAlives []bool
+	notifyCh := make(chan struct{}, 1)
+	signal := func() {
+		select {
+		case notifyCh <- struct{}{}:
+		default:
+		}
+	}
+	relay.onShareMsg = func(msg proto.Message) {
+		switch msg.Type {
+		case proto.MsgP2PConnected:
+			var p proto.P2PConnected
+			if proto.DecodePayload(&msg, &p) == nil {
+				recMu.Lock()
+				p2pConns = append(p2pConns, p)
+				recMu.Unlock()
+				signal()
+			}
+		case proto.MsgHeartbeat:
+			var hb proto.Heartbeat
+			if proto.DecodePayload(&msg, &hb) == nil && hb.P2PAlive != nil {
+				recMu.Lock()
+				hbAlives = append(hbAlives, *hb.P2PAlive)
+				recMu.Unlock()
+				signal()
+			}
+		}
+	}
+
+	waitP2PConn := func(wantIdx int) proto.P2PConnected {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			recMu.Lock()
+			if len(p2pConns) > wantIdx {
+				got := p2pConns[wantIdx]
+				recMu.Unlock()
+				return got
+			}
+			recMu.Unlock()
+			select {
+			case <-notifyCh:
+			case <-deadline:
+				t.Fatalf("timed out waiting for MsgP2PConnected #%d", wantIdx+1)
+			}
+		}
+	}
+
+	hbSnapshotLen := func() int {
+		recMu.Lock()
+		defer recMu.Unlock()
+		return len(hbAlives)
+	}
+
+	waitHBSince := func(fromIdx int, want bool, minCount int) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			recMu.Lock()
+			cnt := 0
+			for i := fromIdx; i < len(hbAlives); i++ {
+				if hbAlives[i] == want {
+					cnt++
+				}
+			}
+			recMu.Unlock()
+			if cnt >= minCount {
+				return
+			}
+			select {
+			case <-notifyCh:
+			case <-deadline:
+				t.Fatalf("timed out waiting for %d heartbeats with P2PAlive=%v from idx %d (got %d)", minCount, want, fromIdx, cnt)
+			}
+		}
+	}
+
+	share := relay.attachShare(nil, nil)
+	share.hbPeriod = 80 * time.Millisecond
+	defer share.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := share.Start(ctx, StartRequest{Server: "wss://relay.test/ws"}); err != nil {
+		t.Fatalf("share.Start: %v", err)
+	}
+
+	// 1. 尚无协助端接入时，上报 P2P=true 应被忽略，不得误发 p2p_connected
+	share.SetP2PStatus(true, proto.P2PPathDirect, 0)
+	if st := share.Status(); st.P2PAlive || st.P2PPath != "" {
+		t.Fatalf("expected P2P off before peer join, got: %+v", st)
+	}
+	time.Sleep(40 * time.Millisecond)
+	recMu.Lock()
+	if len(p2pConns) != 0 {
+		t.Fatalf("unexpected MsgP2PConnected before peer join: %+v", p2pConns)
+	}
+	recMu.Unlock()
+
+	// 2. 协助端 A 接入后，上报 WebRTC 直连：应发送 MsgP2PConnected(direct) 且心跳携带 p2p_alive=true
+	help := relay.attachHelp(nil)
+	defer help.Disconnect()
+	if _, err := help.Connect(ctx, webclient.ConnectRequest{Code: "C7P2P888", Server: "wss://relay.test/ws"}); err != nil {
+		t.Fatalf("help.Connect: %v", err)
+	}
+	gen1 := share.Status().PeerGen
+	if gen1 == 0 {
+		t.Fatalf("expected non-zero PeerGen after peer join")
+	}
+
+	// 错配的 peerGen 应被安全忽略
+	share.SetP2PStatus(true, proto.P2PPathDirect, gen1+99)
+	if st := share.Status(); st.P2PAlive {
+		t.Fatalf("mismatched peerGen should be ignored, got: %+v", st)
+	}
+
+	// 正确 peerGen 建立直连
+	hbFrom := hbSnapshotLen()
+	share.SetP2PStatus(true, proto.P2PPathDirect, gen1)
+	got1 := waitP2PConn(0)
+	if got1.SessionID != "sess-1" || got1.Path != proto.P2PPathDirect {
+		t.Fatalf("unexpected MsgP2PConnected payload: %+v", got1)
+	}
+	waitHBSince(hbFrom, true, 2)
+	if st := share.Status(); !st.P2PAlive || st.P2PPath != proto.P2PPathDirect {
+		t.Fatalf("unexpected status while P2P active: %+v", st)
+	}
+
+	// 3. 模拟 WebRTC 断开回退中继：立即上报 p2p_alive=false
+	hbFrom = hbSnapshotLen()
+	share.SetP2PStatus(false, "", gen1)
+	waitHBSince(hbFrom, false, 1)
+	if st := share.Status(); st.P2PAlive || st.P2PPath != "" {
+		t.Fatalf("expected P2P cleared after disconnect, got: %+v", st)
+	}
+
+	// 4. 再次直连后协助端离场（ErrCodePeerDisconnected）：自动清零并立即发送 p2p_alive=false
+	share.SetP2PStatus(true, proto.P2PPathDirect, gen1)
+	_ = waitP2PConn(1)
+	hbFrom = hbSnapshotLen()
+	relay.sendToShare(proto.MsgError, &proto.ErrorMessage{
+		Code:    proto.ErrCodePeerDisconnected,
+		Message: "peer gone",
+	})
+	waitHBSince(hbFrom, false, 1)
+	if st := share.Status(); st.P2PAlive || st.P2PPath != "" || st.PeerJoined {
+		t.Fatalf("expected P2P cleared on peer disconnect, got: %+v", st)
+	}
+
+	// 5. 同协助码（相同 SessionID="sess-1"）下 MsgSessionReady 换代：
+	//    ① 先在 gen2 建立直连，随后直接收到新 MsgSessionReady(sess-1) 进入 gen3；
+	//    ② 换代应自动清空 P2PAlive 并立即补发 p2p_alive=false；
+	//    ③ 旧代 gen2 迟到的 SetP2PStatus(true) 必须被拦截，新代 gen3 的上报才生效。
+	relay.sendToShare(proto.MsgSessionReady, &proto.SessionReady{
+		SessionID:   "sess-1",
+		PeerHost:    "help-2",
+		PeerVersion: "v2",
+	})
+	gen2 := share.Status().PeerGen
+	if gen2 <= gen1 {
+		t.Fatalf("expected PeerGen to advance: gen1=%d gen2=%d", gen1, gen2)
+	}
+	share.SetP2PStatus(true, proto.P2PPathDirect, gen2)
+	_ = waitP2PConn(2)
+
+	hbFrom = hbSnapshotLen()
+	relay.sendToShare(proto.MsgSessionReady, &proto.SessionReady{
+		SessionID:   "sess-1", // Relay 中同一协助码换协助端时 SessionID 保持不变
+		PeerHost:    "help-3",
+		PeerVersion: "v3",
+	})
+	waitHBSince(hbFrom, false, 1)
+	st3 := share.Status()
+	if st3.P2PAlive || st3.P2PPath != "" || st3.PeerGen <= gen2 {
+		t.Fatalf("expected P2P cleared and PeerGen advanced on replacement: %+v", st3)
+	}
+
+	// 旧代 gen2 迟到上报不得污染新代 gen3
+	share.SetP2PStatus(true, proto.P2PPathDirect, gen2)
+	if st := share.Status(); st.P2PAlive {
+		t.Fatalf("stale peerGen %d polluted replacement peerGen %d: %+v", gen2, st3.PeerGen, st)
+	}
+
+	// 新代 gen3 上报生效，且旧代 gen2 的 false 不会误清 gen3
+	share.SetP2PStatus(true, proto.P2PPathDirect, st3.PeerGen)
+	got3 := waitP2PConn(3)
+	if got3.SessionID != "sess-1" || got3.Path != proto.P2PPathDirect {
+		t.Fatalf("unexpected MsgP2PConnected for gen3: %+v", got3)
+	}
+	share.SetP2PStatus(false, "", gen2)
+	if st := share.Status(); !st.P2PAlive || st.P2PPath != proto.P2PPathDirect {
+		t.Fatalf("stale false from gen2 cleared gen3: %+v", st)
 	}
 }

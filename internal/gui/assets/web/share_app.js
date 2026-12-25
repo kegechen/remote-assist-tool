@@ -67,6 +67,7 @@
   let rtcPathLabel = '';
   let rtcFrameSeq = 0;
   let rtcActiveSid = 0;
+  let rtcPeerGen = 0;
   let rtcPeerBaseText = '';
   let rtcConnectTimer = 0;
   let rtcDisconnectTimer = 0;
@@ -460,6 +461,7 @@
     shareActive = false;
     shareStarting = false;
     activeCode = '';
+    rtcPeerGen = 0;
     rtcPeerBaseText = '';
     $('#codePanel').hidden = true;
     renderShareToggleBtn();
@@ -491,6 +493,7 @@
       case 'peer_joined': {
         closeWebRTC(true);
         const host = data.peer_host || data.peer_version || '远端协助者';
+        rtcPeerGen = Number(data.peer_gen) || 0;
         rtcPeerBaseText = host + (data.peer_version ? ' · ' + data.peer_version : '');
         refreshPeerStatusDisplay();
         setConnStatus('connected', '协助端已连接');
@@ -500,6 +503,7 @@
       case 'peer_left': {
         closeWebRTC(true);
         cancelAllActiveCalls();
+        rtcPeerGen = 0;
         rtcPeerBaseText = '';
         $('#desktopNotice').hidden = true;
         $('#peerStatus').className = 'peer-empty';
@@ -911,6 +915,9 @@
       try { pc.close(); } catch (_) {}
     }
     if (wasDirect) {
+      if (worker) {
+        worker.postMessage({ type: 'set-p2p', alive: false, path: '', peerGen: rtcPeerGen });
+      }
       refreshPeerStatusDisplay();
       if (!silent) {
         appendLog('warn', 'WebRTC 直连已断开，回退至中继通道');
@@ -969,6 +976,9 @@
       rtcDirectActive = true;
       rtcPathLabel = await detectRtcPathLabel(pc);
       if (myGen !== rtcGen || rtcDC !== dc) return;
+      if (worker) {
+        worker.postMessage({ type: 'set-p2p', alive: true, path: 'direct', peerGen: rtcPeerGen });
+      }
       refreshPeerStatusDisplay();
       appendLog('info', '已建立 ' + rtcPathLabel + '（跳过中继服务器，低延迟直连推流已就绪）');
     };

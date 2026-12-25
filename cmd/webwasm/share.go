@@ -286,6 +286,40 @@ func registerShareBindings(g js.Value) {
 		return true
 	}))
 
+	// ratShareSetP2P(aliveBool, pathStr, peerGenNum)
+	g.Set("ratShareSetP2P", js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) < 1 || args[0].Type() != js.TypeBoolean {
+			return false
+		}
+		host := getShareHost()
+		if host == nil {
+			return false
+		}
+		alive := args[0].Bool()
+		path := ""
+		if len(args) > 1 && args[1].Type() == js.TypeString {
+			path = args[1].String()
+		}
+		var peerGen uint64
+		if len(args) > 2 && args[2].Type() == js.TypeNumber {
+			if n := args[2].Int(); n > 0 {
+				peerGen = uint64(n)
+			}
+		}
+		if !shareRxQueue.Push(func() {
+			if getShareHost() == host {
+				host.SetP2PStatus(alive, path, peerGen)
+			}
+		}) {
+			go func() {
+				if getShareHost() == host {
+					host.SetP2PStatus(alive, path, peerGen)
+				}
+			}()
+		}
+		return true
+	}))
+
 	// ratShareStop(doneFn)
 	g.Set("ratShareStop", js.FuncOf(func(_ js.Value, args []js.Value) any {
 		var doneFn js.Value

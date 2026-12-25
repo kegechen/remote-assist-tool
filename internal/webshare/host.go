@@ -83,10 +83,13 @@ type StatusSnapshot struct {
 	CodeSticky   bool        `json:"code_sticky,omitempty"`
 	Server       string      `json:"server,omitempty"`
 	PeerJoined   bool        `json:"peer_joined"`
+	PeerGen      uint64      `json:"peer_gen,omitempty"`
 	SessionID    string      `json:"session_id,omitempty"`
 	PeerHost     string      `json:"peer_host,omitempty"`
 	PeerVersion  string      `json:"peer_version,omitempty"`
 	ProtoVersion string      `json:"proto_version,omitempty"`
+	P2PAlive     bool        `json:"p2p_alive,omitempty"`
+	P2PPath      string      `json:"p2p_path,omitempty"`
 	Policy       SharePolicy `json:"policy"`
 	Version      string      `json:"version"`
 }
@@ -135,14 +138,21 @@ type Host struct {
 	server       string
 	minProto     string
 	peerJoined   bool
+	peerGen      uint64
 	sessionID    string
 	peerHost     string
 	peerVersion  string
 	protoVersion string
+	p2pAlive     bool
+	p2pPath      string
 	policy       SharePolicy
 	daemon       *agent.Daemon
 	daemonCancel context.CancelFunc
 	hbCancel     context.CancelFunc
+
+	// p2pReportMu 串行化向 relay 上报 p2p_connected / heartbeat(p2p_alive) 的状态读取与发帧，
+	// 防止并发切换或周期心跳乱序覆盖直连租约。锁序恒为 p2pReportMu -> mu / msgConn.mu。
+	p2pReportMu sync.Mutex
 
 	activeMu   sync.Mutex
 	screenCanc map[uint64]context.CancelFunc
@@ -332,13 +342,96 @@ func (h *Host) Status() StatusSnapshot {
 		CodeSticky:   h.codeSticky,
 		Server:       h.server,
 		PeerJoined:   h.peerJoined,
+		PeerGen:      h.peerGen,
 		SessionID:    h.sessionID,
 		PeerHost:     h.peerHost,
 		PeerVersion:  h.peerVersion,
 		ProtoVersion: h.protoVersion,
+		P2PAlive:     h.p2pAlive,
+		P2PPath:      h.p2pPath,
 		Policy:       h.policy,
 		Version:      version.Info() + "-webshare",
 	}
+}
+
+// SetP2PStatus 将浏览器侧 WebRTC 直连状态同步到 Relay，使中继看板可准确识别 P2P 直连并维护租约。
+// 当 alive=true 时上报 MsgP2PConnected（默认 path="direct"）并立即发送一次 p2p_alive=true 心跳；
+// 当 alive=false 时立即发送一次 p2p_alive=false 心跳以清掉租约（注：在不改 Relay 的前提下，若协助端仍在线，
+// Relay 的 p2pDirectLocked 租约判定会立刻感知回退中继，看板 ConnMode 则沿用既有逻辑至协助端离场/换代后复位）。
+// peerGen > 0 时会校验当前协助端代数（同协助码换协助端时 SessionID 不变，故必须按单调 peerGen 防跨代串台）。
+func (h *Host) SetP2PStatus(alive bool, path string, peerGen uint64) {
+	normPath := ""
+	if alive {
+		switch strings.TrimSpace(path) {
+		case "", proto.P2PPathDirect:
+			normPath = proto.P2PPathDirect
+		case proto.P2PPathUDPRelay:
+			normPath = proto.P2PPathUDPRelay
+		default:
+			normPath = proto.P2PPathDirect
+		}
+	}
+
+	h.p2pReportMu.Lock()
+	defer h.p2pReportMu.Unlock()
+
+	h.mu.Lock()
+	if !h.active || h.closed {
+		h.mu.Unlock()
+		return
+	}
+	if alive && !h.peerJoined {
+		h.mu.Unlock()
+		return
+	}
+	if peerGen > 0 && h.peerGen != peerGen {
+		h.mu.Unlock()
+		return
+	}
+	if h.p2pAlive == alive && h.p2pPath == normPath {
+		h.mu.Unlock()
+		return
+	}
+	h.p2pAlive = alive
+	h.p2pPath = normPath
+	curSID := h.sessionID
+	h.mu.Unlock()
+
+	if alive && curSID != "" {
+		_ = h.msgConn.SendMessage(proto.MsgP2PConnected, &proto.P2PConnected{
+			SessionID: curSID,
+			Path:      normPath,
+		})
+	}
+	p2pAlive := alive
+	_ = h.msgConn.SendMessage(proto.MsgHeartbeat, &proto.Heartbeat{
+		Timestamp: time.Now().Unix(),
+		P2PAlive:  &p2pAlive,
+	})
+}
+
+func (h *Host) currentP2PAlive() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.active && !h.closed && h.peerJoined && h.p2pAlive
+}
+
+// sendP2PFalseIfIdle 在会话切换或协助端离开清空 p2pAlive 后，立即向 relay 上报一次 p2p_alive=false，
+// 避免中继看板在下一轮 25s 心跳前仍因租约未过期而继续显示 P2P。
+func (h *Host) sendP2PFalseIfIdle() {
+	h.p2pReportMu.Lock()
+	defer h.p2pReportMu.Unlock()
+	h.mu.RLock()
+	stillOff := h.active && !h.closed && (!h.peerJoined || !h.p2pAlive)
+	h.mu.RUnlock()
+	if !stillOff {
+		return
+	}
+	p2pAlive := false
+	_ = h.msgConn.SendMessage(proto.MsgHeartbeat, &proto.Heartbeat{
+		Timestamp: time.Now().Unix(),
+		P2PAlive:  &p2pAlive,
+	})
 }
 
 // Start 在已建连的 Transport 上发送 RegisterRequest 并等待 relay 下发协助码。
@@ -463,11 +556,14 @@ func (h *Host) heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			p2pAlive := false
-			if err := h.msgConn.SendMessage(proto.MsgHeartbeat, &proto.Heartbeat{
+			h.p2pReportMu.Lock()
+			p2pAlive := h.currentP2PAlive()
+			err := h.msgConn.SendMessage(proto.MsgHeartbeat, &proto.Heartbeat{
 				Timestamp: time.Now().Unix(),
 				P2PAlive:  &p2pAlive,
-			}); err != nil {
+			})
+			h.p2pReportMu.Unlock()
+			if err != nil {
 				h.OnTransportClosed("心跳发送失败: " + err.Error())
 				return
 			}
@@ -502,13 +598,22 @@ func (h *Host) Feed(raw []byte) {
 		var ready proto.SessionReady
 		if proto.DecodePayload(&msg, &ready) == nil {
 			h.mu.Lock()
+			wasP2P := h.p2pAlive
+			h.peerGen++
+			gen := h.peerGen
 			h.peerJoined = true
 			h.sessionID = ready.SessionID
 			h.peerHost = ready.PeerHost
 			h.peerVersion = ready.PeerVersion
+			h.p2pAlive = false
+			h.p2pPath = ""
 			h.mu.Unlock()
+			if wasP2P {
+				h.sendP2PFalseIfIdle()
+			}
 			h.emitJSON("peer_joined", map[string]any{
 				"session_id":   ready.SessionID,
+				"peer_gen":     gen,
 				"peer_host":    ready.PeerHost,
 				"peer_version": ready.PeerVersion,
 			})
@@ -559,12 +664,19 @@ func (h *Host) handlePeerDisconnected(reason string) {
 	h.mu.Lock()
 	d := h.daemon
 	wasJoined := h.peerJoined
+	wasP2P := h.p2pAlive
 	h.peerJoined = false
 	h.sessionID = ""
 	h.peerHost = ""
 	h.peerVersion = ""
 	h.protoVersion = ""
+	h.p2pAlive = false
+	h.p2pPath = ""
 	h.mu.Unlock()
+
+	if wasP2P {
+		h.sendP2PFalseIfIdle()
+	}
 
 	// 取消旧协助端的全部在途工具/推流，等待下一个协助端重新握手。
 	h.cancelCategory("webrtc")
@@ -681,6 +793,8 @@ func (h *Host) OnTransportClosed(reason string) {
 	wasActive := h.active
 	h.active = false
 	h.peerJoined = false
+	h.p2pAlive = false
+	h.p2pPath = ""
 	hbCancel := h.hbCancel
 	h.hbCancel = nil
 	daemonCancel := h.daemonCancel
@@ -731,6 +845,8 @@ func (h *Host) Stop() {
 	h.closed = true
 	h.active = false
 	h.peerJoined = false
+	h.p2pAlive = false
+	h.p2pPath = ""
 	hbCancel := h.hbCancel
 	h.hbCancel = nil
 	daemonCancel := h.daemonCancel

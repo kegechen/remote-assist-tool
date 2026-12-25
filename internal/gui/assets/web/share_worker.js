@@ -572,6 +572,12 @@ self.onmessage = async (ev) => {
         self.ratShareSetPolicy(JSON.stringify(currentPolicy));
       }
       break;
+    case 'set-p2p':
+      if (typeof self.ratShareSetP2P === 'function') {
+        const gen = Number(m.peerGen);
+        self.ratShareSetP2P(!!m.alive, String(m.path || ''), Number.isFinite(gen) && gen > 0 ? Math.floor(gen) : 0);
+      }
+      break;
     case 'tool-done':
       if (typeof self.ratShareToolDone === 'function') {
         self.ratShareToolDone(m.callID, !!m.ok, String(m.payload || ''));
