@@ -382,4 +382,22 @@ func TestClientUpdateInvalidDiskStateFailsClosedAndLegacySumsCompatible(t *testi
 	if _, exists := parsed["windows/arm64"]; exists {
 		t.Fatalf("parsed sums must not include windows/arm64: %+v", parsed)
 	}
+
+	// 3. 主仓移出 webui 后，SHA256SUMS 仅含 5 个常规 CLI 平台 + 1 个 legacy CLI（不含 webui / windows/arm64）：
+	// 应精确解析出 5 个常规平台校验和，且忽略 legacy 行，不影响自动更新下发。
+	cliOnlySums := strings.Join([]string{
+		hex("1") + "  remote-assist-cli-windows-amd64.exe",
+		hex("2") + "  remote-assist-cli-linux-amd64",
+		hex("3") + "  remote-assist-cli-linux-arm64",
+		hex("4") + "  remote-assist-cli-darwin-amd64",
+		hex("5") + "  remote-assist-cli-darwin-arm64",
+		hex("e") + "  remote-assist-cli-windows-amd64-legacy.exe",
+	}, "\n") + "\n"
+	parsedCLIOnly, err := parseRequiredSHA256SUMS(cliOnlySums)
+	if err != nil {
+		t.Fatalf("parseRequiredSHA256SUMS should accept cli-only 6-asset SHA256SUMS: %v", err)
+	}
+	if len(parsedCLIOnly) != 5 || !hasAllRequiredSHA256(parsedCLIOnly) {
+		t.Fatalf("expected 5 valid platforms from cli-only SHA256SUMS, got %+v", parsedCLIOnly)
+	}
 }
