@@ -4,8 +4,9 @@ English | [简体中文](README.zh-CN.md)
 
 ![demo](docs/images/demo.gif)
 
-> Relay server binaries live in a separate repository:
-> [kegechen/remote-assist-relay](https://github.com/kegechen/remote-assist-relay) — download the relay from there.
+> Releases in this repository contain only `remote-assist-cli` client binaries:
+> - **Relay server**: published separately at [kegechen/remote-assist-relay](https://github.com/kegechen/remote-assist-relay)
+> - **WebUI desktop console & browser WASM static site**: published separately at [kegechen/remote-assist-webui](https://github.com/kegechen/remote-assist-webui)
 
 A command-line remote assistance tool: it sets up a secure tunnel through a relay server (or LAN direct connection / NAT-traversing P2P). It supports classic SSH remote assistance, and also lets a local **AI agent debug a remote machine directly through an MCP tool channel** — Claude Code, Codex, Doubao, or any other agent that supports MCP.
 
@@ -47,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/kegechen/remote-assist-tool/master/
 
 When there is no terminal (CI, unattended provisioning) the script only installs and does not start `remote`.
 
-Supports amd64 and arm64 on Linux, macOS and Windows (Git Bash / MSYS2 / Cygwin);
+Supports amd64 and arm64 on Linux and macOS, plus amd64 on Windows (Git Bash / MSYS2 / Cygwin);
 on Linux/macOS the downloaded file is made executable automatically; on Windows, if the `curl` / `wget` download fails, the script falls back to
 the system PowerShell.
 
@@ -83,7 +84,7 @@ collide with anything else on your PATH:
 | Artifact | Description |
 |---|---|
 | `bin/remote-assist-cli-windows-amd64.exe` | The client: both the share and help roles, and also the MCP entry point |
-| `bin/remote-assist-webui-windows-amd64.exe` | Browser console (looks for the cli above in the same directory / `bin/`) |
+| `bin/remote-assist-webui-windows-amd64.exe` | Browser console (runs standalone with its built-in Go help engine, or reuses the cli in the same directory / `bin/`) |
 | `bin/remote-assist-relay-windows-amd64.exe` | Relay server |
 | `bin/remote-assist-{cli,relay}-linux-{amd64,arm64}` | Produced by cross-compiling with `scripts/build-linux.bat` |
 
@@ -270,7 +271,7 @@ It works out of the box, but self-hosting is recommended in two cases:
 
 Self-hosting is simple: download the `remote-assist-relay-<os>-<arch>` for your platform from the
 [relay repository's releases](https://github.com/kegechen/remote-assist-relay/releases/latest)
-(amd64 and arm64 for Windows / Linux / macOS are available; relay binaries now ship from
+(amd64 and arm64 for Linux / macOS, plus Windows amd64; relay binaries now ship from
 [kegechen/remote-assist-relay](https://github.com/kegechen/remote-assist-relay)), run it on a machine reachable from both ends,
 and open TCP 8443; on both ends use `--server <host>:8443`, or set the environment variable `REMOTE_RELAY_SERVER=<host>:8443` to point to it.
 When both ends are on the same LAN, it is easier to just use `remote share --standalone`, which needs no separate relay.
