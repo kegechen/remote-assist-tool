@@ -15,9 +15,8 @@
   const DESK_FLAG_UNCHANGED = 1 << 2;
   const RATF_HEADER_SIZE = 36;
   const WEBRTC_ICE_SERVERS = [
-    { urls: 'stun:stun.miwifi.com:3478' },
-    { urls: 'stun:stun.qq.com:3478' },
     { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.l.google.com:19302' },
   ];
   const WEBRTC_CHUNK_MAGIC = 0x52; // 'R'
   const WEBRTC_CHUNK_HDR = 13; // [1B magic][4B sid][4B frameId][2B idx][2B total]
@@ -922,19 +921,29 @@
   async function detectRtcPathLabel(pc) {
     try {
       const stats = await pc.getStats();
+      let selectedPairId = '';
       let activePair = null;
       const cands = new Map();
+      const pairs = new Map();
       stats.forEach((s) => {
         if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
           cands.set(s.id, s);
-        } else if (s.type === 'candidate-pair' && (s.selected || s.state === 'succeeded')) {
-          if (!activePair || s.selected) activePair = s;
+        } else if (s.type === 'transport' && s.selectedCandidatePairId) {
+          selectedPairId = s.selectedCandidatePairId;
+        } else if (s.type === 'candidate-pair') {
+          pairs.set(s.id, s);
+          if (s.nominated || s.selected || s.state === 'succeeded') {
+            if (!activePair || s.nominated || s.selected) activePair = s;
+          }
         }
       });
+      if (selectedPairId && pairs.has(selectedPairId)) {
+        activePair = pairs.get(selectedPairId);
+      }
       if (activePair) {
         const lc = cands.get(activePair.localCandidateId);
         const rc = cands.get(activePair.remoteCandidateId);
-        if (lc && rc && lc.candidateType === 'host' && rc.candidateType === 'host') {
+        if (lc && rc && lc.candidateType === 'host' && (rc.candidateType === 'host' || rc.candidateType === 'prflx')) {
           return 'WebRTC局域网直连';
         }
       }
@@ -1089,13 +1098,18 @@
       await waitIceGatheringComplete(pc, 1500);
       if (myGen !== rtcGen || !pc.localDescription) throw new Error('webrtc canceled');
       // 建连超时看门狗：若 10s 内 DataChannel 未打开（如对称 NAT 阻断），主动回收 ICE/UDP 资源
+      const ansSdp = pc.localDescription.sdp;
+      const hostCnt = (ansSdp.match(/\btyp host\b/g) || []).length;
+      const srflxCnt = (ansSdp.match(/\btyp srflx\b/g) || []).length;
+      appendLog('info', '已回应 WebRTC 直连信令（候选 host=' + hostCnt + ' / srflx=' + srflxCnt + '），等待直连握手…');
       rtcConnectTimer = setTimeout(() => {
         rtcConnectTimer = 0;
         if (myGen === rtcGen && !rtcDirectActive) {
+          appendLog('warn', 'WebRTC 直连握手超时（ice=' + pc.iceConnectionState + ' / conn=' + pc.connectionState + '），继续使用中继通道');
           closeWebRTC(true);
         }
       }, 10000);
-      return { ok: true, sdp: pc.localDescription.sdp };
+      return { ok: true, sdp: ansSdp };
     } catch (err) {
       if (myGen === rtcGen) closeWebRTC(true);
       throw err;
@@ -1141,6 +1155,7 @@
     let h264FrameCount = 0;
     let forceKey = true;
     let awaitingKey = false;
+    let dropGen = 0;
     let frameSent = 0;
     let bytesSent = 0;
     let lastCapAt = 0;
@@ -1159,6 +1174,14 @@
         encoder = null;
         try { if (e.state !== 'closed') e.close(); } catch (_) {}
       }
+    };
+
+    const fallbackToJpeg = () => {
+      useH264 = false;
+      awaitingKey = false;
+      dropGen++;
+      encLabel = 'JPEG';
+      closeEncoder();
     };
 
     let resolveRun = null;
@@ -1255,8 +1278,7 @@
 
           if (stopped) return false;
           if (!chosenCfg) {
-            useH264 = false;
-            encLabel = 'JPEG';
+            fallbackToJpeg();
             return false;
           }
 
@@ -1284,21 +1306,25 @@
               }, payload);
               const res = transport.sendFrame(pkt, isKey);
               if (res && typeof res.then === 'function') {
-                if (isKey) awaitingKey = false;
+                const myDropGen = dropGen;
                 frameSent++;
                 bytesSent += pkt.byteLength;
                 inFlight++;
                 res.then((q) => {
                   inFlight = Math.max(0, inFlight - 1);
                   if (q === -2) {
+                    dropGen++;
                     awaitingKey = true;
                     forceKey = true;
                   } else if (q === -1 && isDirect) {
                     cleanup('webrtc_closed');
+                  } else if (isKey && q >= 0 && myDropGen === dropGen) {
+                    awaitingKey = false;
                   }
                 });
               } else if (res === -2) {
                 // 同步背压丢弃：立即置 awaitingKey=true 保护参考链，零微任务空窗
+                dropGen++;
                 awaitingKey = true;
                 forceKey = true;
               } else if (res === -1 && isDirect) {
@@ -1311,9 +1337,7 @@
             },
             error: () => {
               if (encoder !== enc) return;
-              useH264 = false;
-              encLabel = 'JPEG';
-              closeEncoder();
+              fallbackToJpeg();
             },
           });
           if (stopped) {
@@ -1366,6 +1390,7 @@
       }, jpg);
       encLabel = 'JPEG';
       forceKey = false;
+      awaitingKey = false;
       inFlight++;
       try {
         // JPEG 每帧独立无参考链依赖，按普通帧水位线控制缓冲，避免弱网堆积 2 MiB 延迟。
@@ -1386,6 +1411,9 @@
       const now = performance.now();
       // 严格按目标帧率、2 帧在途背压及 DataChannel 水位线门控，杜绝排队积压。
       if (now - lastCapAt < minIntervalMs - 2 || inFlight >= 2) {
+        return;
+      }
+      if (useH264 && awaitingKey && !forceKey) {
         return;
       }
       if (transport && typeof transport.isCongested === 'function' && transport.isCongested(forceKey)) {
@@ -1456,16 +1484,14 @@
               }
             } catch (_) {
               if (useH264) {
-                useH264 = false;
-                encLabel = 'JPEG';
-                closeEncoder();
+                fallbackToJpeg();
               }
             } finally {
               vf.close();
             }
           }
-          cleanup();
-        })().catch(() => cleanup());
+          cleanup('desktop_disabled: 屏幕画面已停止');
+        })().catch(() => cleanup('desktop_disabled: 屏幕画面已停止'));
       } catch (_) {
         trackReader = null;
       }
@@ -1475,9 +1501,10 @@
     if (!trackReader) {
       callEntry.onTick = async () => {
         if (stopped || busyJpeg || inFlight >= 2) return;
+        if (useH264 && awaitingKey && !forceKey) return;
         if (transport && typeof transport.isCongested === 'function' && transport.isCongested(forceKey)) return;
         if (!mediaStream || !video || !video.videoWidth || !video.videoHeight) {
-          cleanup();
+          cleanup('desktop_disabled: 屏幕画面已停止');
           return;
         }
         const now = performance.now();
@@ -1521,9 +1548,7 @@
           }
         } catch (_) {
           if (useH264) {
-            useH264 = false;
-            encLabel = 'JPEG';
-            closeEncoder();
+            fallbackToJpeg();
           }
         }
       };

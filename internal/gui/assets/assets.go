@@ -678,8 +678,9 @@ async function refreshProto(){
   protoDatagram=!!r.datagram;
   applyTransportBadge(r);
 }
-es.addEventListener('disconnected',()=>{rtcDirectClose(true);setStatus(false,'已断开');termOnDisconnected()});
+es.addEventListener('disconnected',()=>{peerRuntimeReadOnly=false;peerRuntimeReadOnlyReason='';rtcDirectClose(true);setStatus(false,'已断开');termOnDisconnected()});
 es.addEventListener('reconnecting',e=>{
+  peerRuntimeReadOnly=false;peerRuntimeReadOnlyReason='';
   rtcDirectClose(true);
   const d=parseDrop(e);dropInfo=d;
   setStatus(false,d?'重连中（'+d.text+'）':'重连中...');
@@ -692,6 +693,7 @@ es.addEventListener('reconnect-fail',e=>{
   if(changed)termLog('<span class="meta">重连失败：'+esc(d.text)+'。'+esc(d.hint)+'</span>');
 });
 es.addEventListener('lost',e=>{
+  peerRuntimeReadOnly=false;peerRuntimeReadOnlyReason='';
   rtcDirectClose(true);
   const d=parseDrop(e);if(d)dropInfo=d;
   setStatus(false,d?'丢失（'+d.text+'）':'丢失');
@@ -775,10 +777,14 @@ async function showConnectionInfo(){
     return;
   }
   applyTransportBadge(r);
-  const mode=r.p2p?(r.p2p_path==='udp_relay'?'UDP 中继':'P2P 直连'):'中继转发',latency=r.latency_ms!==undefined?r.latency_ms+' ms':'不可用';
+  const rtcOn=!!(rtcDirect&&rtcDirect.open);
+  const mode=rtcOn?(rtcDirect.pathType==='lan'?'WebRTC 局域网直连':'WebRTC P2P 直连'):(r.p2p?(r.p2p_path==='udp_relay'?'UDP 中继':'P2P 直连'):'中继转发');
+  const isDirect=rtcOn||(r.p2p&&r.p2p_path!=='udp_relay');
+  const latency=(rtcOn&&rtcDirect.rttMs>0)?(rtcDirect.rttMs+' ms'):(r.latency_ms!==undefined?r.latency_ms+' ms':'不可用');
+  const deskChan=rtcOn?'WebRTC DataChannel（直连）':(r.datagram?'数据报（QUIC）':'可靠流');
   panel.innerHTML='<div class="conn-title"><span>连接状态</span><span class="ok">'+esc(mode)+'</span></div>'+
-    connectionRow('服务器',r.server)+connectionRow('传输',mode,r.p2p&&r.p2p_path!=='udp_relay'?'transport-p2p':'')+connectionRow('往返延迟',latency)+
-    connectionRow('远端主机',r.peer_host)+connectionRow('远端版本',r.peer_version)+connectionRow('工具协议',r.proto_version?('v'+r.proto_version+(r.proto_version==='1'?'（兼容模式，安全防护已降级）':'')):'')+connectionRow('桌面通道',r.datagram?'数据报（QUIC）':'可靠流')+connectionRow('Help 版本',r.help_version||r.cli_version||cliVersion)+
+    connectionRow('服务器',r.server)+connectionRow('传输',mode,isDirect?'transport-p2p':'')+connectionRow('往返延迟',latency)+
+    connectionRow('远端主机',r.peer_host)+connectionRow('远端版本',r.peer_version)+connectionRow('工具协议',r.proto_version?('v'+r.proto_version+(r.proto_version==='1'?'（兼容模式，安全防护已降级）':'')):'')+connectionRow('桌面通道',deskChan)+connectionRow('Help 版本',r.help_version||r.cli_version||cliVersion)+
     connectionRow('WebUI 版本',r.webui_version||webuiVersion)+
     connectionRow('会话 ID',r.session_id)+connectionRow('已连接',formatConnectedTime(r.connected_seconds));
 }
@@ -1590,7 +1596,7 @@ function updatePeerWebShare(on){
   }
   syncDeskCtlGate();
 }
-const RTC_ICE_SERVERS=[{urls:'stun:stun.miwifi.com:3478'},{urls:'stun:stun.qq.com:3478'},{urls:'stun:stun.cloudflare.com:3478'}];
+const RTC_ICE_SERVERS=[{urls:'stun:stun.cloudflare.com:3478'},{urls:'stun:stun.l.google.com:19302'}];
 const RTC_CHUNK_MAGIC=0x52,RTC_CHUNK_HDR=13,RTC_MAX_CHUNKS=2048,RTC_MAX_FRAME_BYTES=16*1024*1024;
 const rtcDirect={pc:null,dc:null,gen:0,sidSeq:0,activeSid:0,open:false,pathType:'',rttMs:0,pingTimer:0,connTimer:0,discTimer:0,sigAbort:null,sink:null,reasm:null};
 if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
@@ -1738,14 +1744,19 @@ async function rtcDirectStart(){
     rtcDirect.pathType='p2p';
     try{
       const stats=await pc.getStats();
-      let pair=null;const cands=new Map();
+      let selectedPairId='';let pair=null;const cands=new Map();const pairs=new Map();
       stats.forEach(s=>{
         if(s.type==='local-candidate'||s.type==='remote-candidate')cands.set(s.id,s);
-        else if(s.type==='candidate-pair'&&(s.selected||s.state==='succeeded')){if(!pair||s.selected)pair=s}
+        else if(s.type==='transport'&&s.selectedCandidatePairId)selectedPairId=s.selectedCandidatePairId;
+        else if(s.type==='candidate-pair'){
+          pairs.set(s.id,s);
+          if(s.nominated||s.selected||s.state==='succeeded'){if(!pair||s.nominated||s.selected)pair=s}
+        }
       });
+      if(selectedPairId&&pairs.has(selectedPairId))pair=pairs.get(selectedPairId);
       if(pair){
         const lc=cands.get(pair.localCandidateId),rc=cands.get(pair.remoteCandidateId);
-        if(lc&&rc&&lc.candidateType==='host'&&rc.candidateType==='host')rtcDirect.pathType='lan';
+        if(lc&&rc&&lc.candidateType==='host'&&(rc.candidateType==='host'||rc.candidateType==='prflx'))rtcDirect.pathType='lan';
       }
     }catch{}
     if(myGen!==rtcDirect.gen||!rtcDirect.open)return;
@@ -1814,16 +1825,25 @@ async function rtcDirectStart(){
     }
     if(myGen!==rtcDirect.gen||!connected)return;
     const d=r&&r.ok?parseMCP(r.result):null;
-    if(!d||!d.sdp){rtcDirectClose(true);return}
+    if(!d||!d.sdp){
+      termLog('<span class="meta">WebRTC 直连协商未就绪（'+esc((r&&r.error)||'对端未返回应答')+'），继续使用中继通道。</span>');
+      rtcDirectClose(true);return;
+    }
     await pc.setRemoteDescription({type:'answer',sdp:d.sdp});
     if(myGen!==rtcDirect.gen||rtcDirect.open)return;
     // 在 Answer 就绪后启动 8.5s 建连看门狗，避免慢中继信令往返挤占 ICE 建连窗口
     rtcDirect.connTimer=setTimeout(()=>{
       rtcDirect.connTimer=0;
-      if(myGen===rtcDirect.gen&&!rtcDirect.open){rtcDirectClose(true)}
+      if(myGen===rtcDirect.gen&&!rtcDirect.open){
+        termLog('<span class="meta">WebRTC 直连握手超时（ice='+esc(pc.iceConnectionState)+' / conn='+esc(pc.connectionState)+'），继续使用中继通道。</span>');
+        rtcDirectClose(true);
+      }
     },8500);
-  }catch{
-    if(myGen===rtcDirect.gen)rtcDirectClose(true);
+  }catch(e){
+    if(myGen===rtcDirect.gen){
+      termLog('<span class="meta">WebRTC 直连尝试失败（'+esc((e&&e.message)||String(e))+'），继续使用中继通道。</span>');
+      rtcDirectClose(true);
+    }
   }
 }
 function rtcDirectOpenDesktopStream(params,signal){
@@ -1849,12 +1869,13 @@ function rtcDirectOpenDesktopStream(params,signal){
   const sinkObj={
     push(chunk){
       if(closed||!ctrl)return;
-      // 消费侧背压保护：队列积压达高水位时丢弃非关键帧并置 dropUntilKey 守护参考链，超过硬上限连关键帧也丢弃防 OOM。
-      const isKey=chunk.byteLength>=11&&(chunk[10]&2)!==0;
+      // 消费侧背压保护：仅校验 RATF 魔数确认关键帧（防 RATC 光标帧误清），超水位丢弃 P 帧并守护参考链。
+      const isRatf=chunk.byteLength>=11&&chunk[4]===0x52&&chunk[5]===0x41&&chunk[6]===0x54&&chunk[7]===0x46;
+      const isKey=isRatf&&(chunk[10]&2)!==0;
       const ds=ctrl.desiredSize;
-      if(dropUntilKey&&!isKey)return;
+      if(dropUntilKey&&isRatf&&!isKey)return;
       if(typeof ds==='number'&&ds<=0){
-        if(!isKey||ds<-12*1024*1024){dropUntilKey=true;return}
+        if(!isKey||ds<-12*1024*1024){if(isRatf)dropUntilKey=true;return}
       }
       if(isKey)dropUntilKey=false;
       try{ctrl.enqueue(chunk)}catch{}
@@ -3717,6 +3738,10 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
         try{const j=await resp.json();if(j&&j.error)em=j.error}catch{}
         ac.signal.removeEventListener('abort',onAc);
         if(curCtl===ctl)curCtl=null;
+        if(useRtc&&!ac.signal.aborted){
+          rtcDirectClose(false);
+          continue;
+        }
         if((restart||ctl.signal.aborted)&&!ac.signal.aborted)continue;
         return{fallback:false,error:deskErrText(em)};
       }
@@ -3918,7 +3943,13 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
           }
         }
       }catch(e){
-        if(!restart&&!ctl.signal.aborted&&!ac.signal.aborted)return{fallback:false,error:deskErrText(e)};
+        const em=String((e&&e.message)||e||'');
+        if(useRtc&&!ac.signal.aborted&&em.indexOf('desktop_disabled')<0&&em.indexOf('desktop_unsupported')<0){
+          rtcDirectClose(false);
+          restart=true;
+        }else if(!restart&&!ctl.signal.aborted&&!ac.signal.aborted){
+          return{fallback:false,error:deskErrText(e)};
+        }
       }finally{
         ac.signal.removeEventListener('abort',onAc);
         if(curCtl===ctl)curCtl=null;
@@ -4346,7 +4377,13 @@ async function deskFlush(){
       // 早先批次迟到的明确失败：只提示一次，不影响本批结论，也不动队列。
       // 成功、丢弃、失败三种响应都可能带着它，所以先处理再分支。
       if(r.notice){
-        if(isDeskReadOnlyErr(r.notice))lockDeskControlReadOnly(deskErrText(r.notice));
+        if(isDeskReadOnlyErr(r.notice)){
+          lockDeskControlReadOnly(deskErrText(r.notice));
+          deskToast(deskErrText(r.notice));
+          desk.queue=[];
+          desk.lastReleaseEvs=null;
+          break;
+        }
         deskToast(deskErrText(r.notice));
       }
       if(r.ok){
@@ -4785,8 +4822,10 @@ async function deskFlush(){
     const loss=lossPct(),hasLoss=desk.seqGot+desk.seqGap>0;
     const lossCls=!hasLoss?'':(loss>=60?'bad':(loss>=25?'warn':'good'));
     const rttCls=!desk.rtt?'':(desk.rtt>=200?'bad':(desk.rtt>=80?'warn':'good'));
+    const rtcOn=!!(rtcDirect&&rtcDirect.open);
+    const chanText=rtcOn?(rtcDirect.pathType==='lan'?'WebRTC 局域网直连':'WebRTC P2P 直连'):(protoDatagram?'QUIC 数据报':'可靠流 / 中继');
     return '<div class="hd"><span>连接状态</span><button type="button" class="x" id="deskInfoX" aria-label="关闭">×</button></div>'+
-      row('远端系统',peerHost||'—')+row('网络延时',desk.rtt?desk.rtt+' ms':'—',rttCls)+
+      row('远端系统',peerHost||'—')+row('传输通道',chanText,rtcOn?'good':'')+row('网络延时',desk.rtt?desk.rtt+' ms':'—',rttCls)+
       row('帧延时',desk.procMs?desk.procMs+' ms':'—')+
       row('丢帧率',hasLoss?loss.toFixed(1)+'%（背压跳帧）':'—',lossCls)+
       row('实时帧率',desk.fps?desk.fps+' fps':'—')+

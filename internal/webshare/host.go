@@ -269,6 +269,44 @@ func (h *Host) cancelCategory(category string) {
 	}
 }
 
+// replaceCategoryCall 在单次 activeMu 持锁内清空旧分类调用并登记新调用，消除并发 Offer 交错覆盖窗口。
+func (h *Host) replaceCategoryCall(category string, parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	var old []context.CancelFunc
+	h.activeMu.Lock()
+	h.activeSeq++
+	id := h.activeSeq
+	var target *map[uint64]context.CancelFunc
+	switch category {
+	case "screen":
+		target = &h.screenCanc
+	case "write":
+		target = &h.writeCanc
+	case "webrtc":
+		target = &h.webrtcCanc
+	default:
+		target = &h.filesCanc
+	}
+	for oldID, fn := range *target {
+		old = append(old, fn)
+		delete(*target, oldID)
+	}
+	if *target == nil {
+		*target = map[uint64]context.CancelFunc{}
+	}
+	(*target)[id] = cancel
+	h.activeMu.Unlock()
+	for _, fn := range old {
+		fn()
+	}
+	return ctx, func() {
+		cancel()
+		h.activeMu.Lock()
+		delete(*target, id)
+		h.activeMu.Unlock()
+	}
+}
+
 // Policy 返回当前生效的权限快照。
 func (h *Host) Policy() SharePolicy {
 	h.mu.RLock()
@@ -849,9 +887,8 @@ func (h *Host) buildRegistry() *agent.Registry {
 			if len(args) > 64*1024 {
 				return nil, errors.New("invalid_args: webrtc_signal payload too large")
 			}
-			// 新一轮信令开始前先取消旧的在途信令，避免并发 Offer 互杀
-			h.cancelCategory("webrtc")
-			cctx, done := h.trackCall("webrtc", ctx)
+			// 单次持锁内取消旧在途信令并登记新调用，避免并发 Offer 交错覆盖
+			cctx, done := h.replaceCategoryCall("webrtc", ctx)
 			defer done()
 			return h.invoker.Invoke(cctx, "webrtc_signal", args, sink)
 		},
