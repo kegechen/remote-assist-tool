@@ -641,9 +641,18 @@ es.addEventListener('connected',async ()=>{
       deskStart();
     }
   }
+  if(peerWebShare&&!rtcDirect.open&&!rtcDirect.pc){
+    rtcDirectStart();
+  }
 });
 function applyTransportBadge(r){
-  if(!connected||!r||!r.connected)return;
+  if(!connected)return;
+  if(rtcDirect&&rtcDirect.open){
+    status.textContent=rtcDirect.pathType==='lan'?'已连接 · WebRTC局域网直连':'已连接 · WebRTC直连';
+    status.className='ok';
+    return;
+  }
+  if(!r||!r.connected)return;
   const direct=!!(r.p2p&&r.p2p_path!=='udp_relay');
   const udpRelay=!!(r.p2p&&r.p2p_path==='udp_relay');
   status.textContent=direct?'已连接 · P2P':(udpRelay?'已连接 · UDP中转':'已连接 · 中转');
@@ -664,13 +673,14 @@ async function refreshProto(){
   updatePeerWebShare(isWebSharePeer(peerHost,peerVersion));
   if(typeof r.desktop_readonly==='boolean')setPeerHandshakeReadOnly(r.desktop_readonly);
   if(r.webui_version||r.help_version||r.cli_version)renderVersionBadge(r.webui_version,r.help_version||r.cli_version);
-  if(typeof r.latency_ms==='number')desk.rtt=r.latency_ms;
+  if(typeof r.latency_ms==='number'&&!(rtcDirect&&rtcDirect.open&&rtcDirect.rttMs>0))desk.rtt=r.latency_ms;
   if(r.proto_version){protoLegacy=String(r.proto_version)==='1';setCompat(protoLegacy)}
   protoDatagram=!!r.datagram;
   applyTransportBadge(r);
 }
-es.addEventListener('disconnected',()=>{setStatus(false,'已断开');termOnDisconnected()});
+es.addEventListener('disconnected',()=>{rtcDirectClose(true);setStatus(false,'已断开');termOnDisconnected()});
 es.addEventListener('reconnecting',e=>{
+  rtcDirectClose(true);
   const d=parseDrop(e);dropInfo=d;
   setStatus(false,d?'重连中（'+d.text+'）':'重连中...');
   termLog('<span class="meta">连接断开'+(d?'：'+esc(d.text)+'。'+esc(d.hint):'')+'；正在自动重连...</span>');
@@ -682,6 +692,7 @@ es.addEventListener('reconnect-fail',e=>{
   if(changed)termLog('<span class="meta">重连失败：'+esc(d.text)+'。'+esc(d.hint)+'</span>');
 });
 es.addEventListener('lost',e=>{
+  rtcDirectClose(true);
   const d=parseDrop(e);if(d)dropInfo=d;
   setStatus(false,d?'丢失（'+d.text+'）':'丢失');
   // 被 relay 封禁：只说那一句，不附重试建议——重试只会继续被拒
@@ -916,7 +927,9 @@ async function doConnect(allowLegacy){
     setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();
     if(peerWebShare){
       openDesk();
+      if(!rtcDirect.open&&!rtcDirect.pc)rtcDirectStart();
     }else{
+      rtcDirectClose(true);
       window.PtyTerm&&PtyTerm.connected();openTerm();
     }
     termOnConnected();refreshProto();scheduleTransportPoll();
@@ -965,6 +978,7 @@ function resetRemoteState(){
   driveLoadGeneration++;
   for(const k in treeCache)delete treeCache[k];
   remoteOS='';protoLegacy=false;protoDatagram=false;
+  rtcDirectClose(true);
   peerHandshakeReadOnly=false;peerRuntimeReadOnly=false;peerRuntimeReadOnlyReason='';
   updatePeerWebShare(false);
   $('#treePath').value='';
@@ -1576,6 +1590,294 @@ function updatePeerWebShare(on){
   }
   syncDeskCtlGate();
 }
+const RTC_ICE_SERVERS=[{urls:'stun:stun.miwifi.com:3478'},{urls:'stun:stun.qq.com:3478'},{urls:'stun:stun.cloudflare.com:3478'}];
+const RTC_CHUNK_MAGIC=0x52,RTC_CHUNK_HDR=13,RTC_MAX_CHUNKS=2048,RTC_MAX_FRAME_BYTES=16*1024*1024;
+const rtcDirect={pc:null,dc:null,gen:0,sidSeq:0,activeSid:0,open:false,pathType:'',rttMs:0,pingTimer:0,connTimer:0,discTimer:0,sigAbort:null,sink:null,reasm:null};
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
+  window.addEventListener('pagehide',()=>rtcDirectClose(true));
+  window.addEventListener('beforeunload',()=>rtcDirectClose(true));
+}
+function rtcWaitIceGathering(pc,maxMs){
+  if(pc.iceGatheringState==='complete'||pc.signalingState==='closed')return Promise.resolve();
+  return new Promise(resolve=>{
+    let done=false,graceTimer=0,sawHost=false,sawSrflx=false;
+    const finish=()=>{
+      if(done)return;done=true;
+      clearTimeout(hardTimer);if(graceTimer)clearTimeout(graceTimer);
+      pc.removeEventListener('icegatheringstatechange',onState);
+      pc.removeEventListener('signalingstatechange',onSig);
+      pc.removeEventListener('icecandidate',onCand);
+      resolve();
+    };
+    const onState=()=>{if(pc.iceGatheringState==='complete')finish()};
+    const onSig=()=>{if(pc.signalingState==='closed')finish()};
+    const onCand=ev=>{
+      if(!ev.candidate){finish();return}
+      const s=String(ev.candidate.candidate||'');
+      if(!sawSrflx&&/\btyp srflx\b/.test(s)){
+        sawSrflx=true;
+        if(graceTimer)clearTimeout(graceTimer);
+        graceTimer=setTimeout(finish,200);
+      }else if(!sawHost&&!sawSrflx&&/\btyp host\b/.test(s)){
+        sawHost=true;
+        if(!graceTimer)graceTimer=setTimeout(finish,800);
+      }
+    };
+    const hardTimer=setTimeout(finish,maxMs||1500);
+    pc.addEventListener('icegatheringstatechange',onState);
+    pc.addEventListener('signalingstatechange',onSig);
+    pc.addEventListener('icecandidate',onCand);
+  });
+}
+function rtcDirectSendCtrl(obj){
+  if(!rtcDirect.dc||rtcDirect.dc.readyState!=='open')return false;
+  try{rtcDirect.dc.send(JSON.stringify(obj));return true}catch{return false}
+}
+function rtcDirectClose(silent){
+  rtcDirect.gen++;
+  rtcDirect.activeSid=0;
+  if(rtcDirect.sigAbort){try{rtcDirect.sigAbort.abort()}catch{}rtcDirect.sigAbort=null}
+  if(rtcDirect.pingTimer){clearInterval(rtcDirect.pingTimer);rtcDirect.pingTimer=0}
+  if(rtcDirect.connTimer){clearTimeout(rtcDirect.connTimer);rtcDirect.connTimer=0}
+  if(rtcDirect.discTimer){clearTimeout(rtcDirect.discTimer);rtcDirect.discTimer=0}
+  const wasOpen=rtcDirect.open;
+  rtcDirect.open=false;
+  rtcDirect.pathType='';
+  rtcDirect.rttMs=0;
+  rtcDirect.reasm=null;
+  // 先置 open=false 并触发 onTransportSwap（置 restart=true），再关闭旧 sink，实现 0ms 无缝回退中继。
+  if(wasOpen&&connected&&typeof desk!=='undefined'&&desk&&typeof desk.onTransportSwap==='function'){
+    desk.onTransportSwap();
+  }
+  if(rtcDirect.sink){
+    const s=rtcDirect.sink;rtcDirect.sink=null;
+    try{s.close()}catch{}
+  }
+  if(rtcDirect.dc){
+    const dc=rtcDirect.dc;rtcDirect.dc=null;
+    dc.onopen=dc.onmessage=dc.onclose=dc.onerror=null;
+    try{dc.close()}catch{}
+  }
+  if(rtcDirect.pc){
+    const pc=rtcDirect.pc;rtcDirect.pc=null;
+    pc.onconnectionstatechange=null;
+    try{pc.close()}catch{}
+  }
+  if(wasOpen&&connected){
+    status.textContent='已连接 · 中转';status.className='ok relay';
+    const dv=$('#desk-view'),pt=$('#deskPillTxt');
+    if(dv&&dv.dataset.s==='live'&&pt)pt.textContent='已连接';
+    if(typeof deskRenderHud==='function')deskRenderHud();
+    if(typeof refreshProto==='function')refreshProto();
+    if(!silent)termLog('<span class="meta">WebRTC 直连已断开，已自动回退至中继通道。</span>');
+  }
+}
+function rtcHandleBinaryChunk(buf){
+  const u=new Uint8Array(buf);
+  if(u.byteLength<=RTC_CHUNK_HDR||u[0]!==RTC_CHUNK_MAGIC)return;
+  const dv=new DataView(u.buffer,u.byteOffset,u.byteLength);
+  const sid=dv.getUint32(1,false);
+  if(!sid||sid!==rtcDirect.activeSid)return;
+  const fid=dv.getUint32(5,false);
+  const idx=dv.getUint16(9,false);
+  const total=dv.getUint16(11,false);
+  if(total===0||idx>=total||total>RTC_MAX_CHUNKS)return;
+  const payload=u.subarray(RTC_CHUNK_HDR);
+  if(!rtcDirect.reasm||rtcDirect.reasm.sid!==sid||rtcDirect.reasm.fid!==fid||rtcDirect.reasm.total!==total){
+    rtcDirect.reasm={sid,fid,total,parts:new Array(total),got:0,bytes:0};
+  }
+  const r=rtcDirect.reasm;
+  if(!r.parts[idx]){
+    r.parts[idx]=payload;
+    r.got++;
+    r.bytes+=payload.byteLength;
+  }
+  if(r.bytes>RTC_MAX_FRAME_BYTES){rtcDirect.reasm=null;return}
+  if(r.got===r.total){
+    const out=new Uint8Array(4+r.bytes);
+    const odv=new DataView(out.buffer);
+    odv.setUint32(0,r.bytes,false);
+    let off=4;
+    for(let i=0;i<r.total;i++){out.set(r.parts[i],off);off+=r.parts[i].byteLength}
+    rtcDirect.reasm=null;
+    if(rtcDirect.sink)rtcDirect.sink.push(out);
+  }
+}
+async function rtcDirectStart(){
+  if(!connected||!peerWebShare||typeof RTCPeerConnection!=='function')return;
+  rtcDirectClose(true);
+  const myGen=rtcDirect.gen;
+  let pc,dc;
+  try{
+    pc=new RTCPeerConnection({iceServers:RTC_ICE_SERVERS});
+    dc=pc.createDataChannel('rat-direct',{ordered:true});
+    dc.binaryType='arraybuffer';
+  }catch{return}
+  rtcDirect.pc=pc;
+  rtcDirect.dc=dc;
+  pc.onconnectionstatechange=()=>{
+    if(myGen!==rtcDirect.gen||rtcDirect.pc!==pc)return;
+    const st=pc.connectionState;
+    if(st==='connected'){
+      if(rtcDirect.discTimer){clearTimeout(rtcDirect.discTimer);rtcDirect.discTimer=0}
+    }else if(st==='failed'||st==='closed'){
+      rtcDirectClose(false);
+    }else if(st==='disconnected'){
+      if(!rtcDirect.discTimer){
+        rtcDirect.discTimer=setTimeout(()=>{
+          rtcDirect.discTimer=0;
+          if(myGen===rtcDirect.gen&&rtcDirect.pc===pc&&pc.connectionState==='disconnected')rtcDirectClose(false);
+        },2500);
+      }
+    }
+  };
+  dc.onopen=async()=>{
+    if(myGen!==rtcDirect.gen||rtcDirect.dc!==dc)return;
+    if(rtcDirect.connTimer){clearTimeout(rtcDirect.connTimer);rtcDirect.connTimer=0}
+    rtcDirect.open=true;
+    rtcDirect.pathType='p2p';
+    try{
+      const stats=await pc.getStats();
+      let pair=null;const cands=new Map();
+      stats.forEach(s=>{
+        if(s.type==='local-candidate'||s.type==='remote-candidate')cands.set(s.id,s);
+        else if(s.type==='candidate-pair'&&(s.selected||s.state==='succeeded')){if(!pair||s.selected)pair=s}
+      });
+      if(pair){
+        const lc=cands.get(pair.localCandidateId),rc=cands.get(pair.remoteCandidateId);
+        if(lc&&rc&&lc.candidateType==='host'&&rc.candidateType==='host')rtcDirect.pathType='lan';
+      }
+    }catch{}
+    if(myGen!==rtcDirect.gen||!rtcDirect.open)return;
+    applyTransportBadge({connected:true});
+    termLog('<span class="ok">已建立 '+(rtcDirect.pathType==='lan'?'WebRTC 局域网直连':'WebRTC P2P 直连')+'（跳过中继服务器，低延迟桌面通道已激活）</span>');
+    rtcDirectSendCtrl({type:'ping',t:performance.now()});
+    rtcDirect.pingTimer=setInterval(()=>{
+      if(myGen!==rtcDirect.gen||!rtcDirect.open)return;
+      rtcDirectSendCtrl({type:'ping',t:performance.now()});
+    },2000);
+    if(typeof desk!=='undefined'&&desk&&activeTab==='desk'&&desk.running&&!rtcDirect.sink&&typeof desk.onTransportSwap==='function'){
+      desk.onTransportSwap();
+    }
+  };
+  dc.onmessage=ev=>{
+    if(myGen!==rtcDirect.gen||rtcDirect.dc!==dc)return;
+    if(typeof ev.data==='string'){
+      let m;try{m=JSON.parse(ev.data)}catch{return}
+      if(!m||!m.type)return;
+      if(m.type==='pong'&&connected&&Number.isFinite(m.t)){
+        const rtt=Math.max(1,Math.round(performance.now()-m.t));
+        if(Number.isFinite(rtt)&&rtt<60000){
+          rtcDirect.rttMs=rtt;desk.rtt=rtt;desk.rttKnown=true;
+          const dv=$('#desk-view'),pt=$('#deskPillTxt');
+          if(dv&&dv.dataset.s==='live'&&pt)pt.innerHTML='WebRTC直连 · <span class="dk-num" style="min-width:3ch">'+rtt+'</span> ms';
+          if(typeof deskRenderHud==='function')deskRenderHud();
+        }
+      }else if(m.type==='desk_err'){
+        if(!m.sid||m.sid!==rtcDirect.activeSid)return;
+        if(rtcDirect.sink)rtcDirect.sink.fail(m.error||'WebRTC 桌面流失败');
+      }else if(m.type==='desk_end'){
+        if(!m.sid||m.sid!==rtcDirect.activeSid)return;
+        if(m.reason==='webrtc_closed'){
+          rtcDirectClose(false);
+          return;
+        }
+        if(rtcDirect.sink){
+          if(m.reason&&m.reason.indexOf('desktop_disabled')>=0)rtcDirect.sink.fail(m.reason);
+          else rtcDirect.sink.close();
+        }
+      }else if(m.type==='desk_ready'){
+        if(connected&&activeTab==='desk'&&!desk.running&&$('#desk-view').dataset.s==='error'){
+          deskStart();
+        }
+      }
+    }else if(ev.data instanceof ArrayBuffer){
+      rtcHandleBinaryChunk(ev.data);
+    }
+  };
+  dc.onclose=()=>{if(myGen===rtcDirect.gen)rtcDirectClose(false)};
+  dc.onerror=()=>{if(myGen===rtcDirect.gen)rtcDirectClose(false)};
+  try{
+    const offer=await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await rtcWaitIceGathering(pc,1500);
+    if(myGen!==rtcDirect.gen||!connected||!pc.localDescription)return;
+    const sigCtrl=new AbortController();
+    rtcDirect.sigAbort=sigCtrl;
+    const sigTimer=setTimeout(()=>{try{sigCtrl.abort()}catch{}},8000);
+    let r;
+    try{
+      r=await api('/api/call',{tool:'webrtc_signal',args:{action:'offer',sdp:pc.localDescription.sdp}},sigCtrl.signal);
+    }finally{
+      clearTimeout(sigTimer);
+      if(rtcDirect.sigAbort===sigCtrl)rtcDirect.sigAbort=null;
+    }
+    if(myGen!==rtcDirect.gen||!connected)return;
+    const d=r&&r.ok?parseMCP(r.result):null;
+    if(!d||!d.sdp){rtcDirectClose(true);return}
+    await pc.setRemoteDescription({type:'answer',sdp:d.sdp});
+    if(myGen!==rtcDirect.gen||rtcDirect.open)return;
+    // 在 Answer 就绪后启动 8.5s 建连看门狗，避免慢中继信令往返挤占 ICE 建连窗口
+    rtcDirect.connTimer=setTimeout(()=>{
+      rtcDirect.connTimer=0;
+      if(myGen===rtcDirect.gen&&!rtcDirect.open){rtcDirectClose(true)}
+    },8500);
+  }catch{
+    if(myGen===rtcDirect.gen)rtcDirectClose(true);
+  }
+}
+function rtcDirectOpenDesktopStream(params,signal){
+  if(!rtcDirect.open||!rtcDirect.dc||rtcDirect.dc.readyState!=='open'){
+    return Promise.resolve({ok:false,status:503,json:async()=>({error:'webrtc not open'})});
+  }
+  if(rtcDirect.sink){try{rtcDirect.sink.close()}catch{}rtcDirect.sink=null}
+  rtcDirect.reasm=null;
+  const sid=++rtcDirect.sidSeq;
+  rtcDirect.activeSid=sid;
+  let closed=false,ctrl=null;
+  const finish=()=>{
+    if(closed)return;closed=true;
+    if(signal)signal.removeEventListener('abort',onAbort);
+    if(rtcDirect.sink===sinkObj)rtcDirect.sink=null;
+    if(rtcDirect.activeSid===sid)rtcDirect.activeSid=0;
+    rtcDirectSendCtrl({type:'desk_stop',sid});
+  };
+  const onAbort=()=>{
+    finish();
+    if(ctrl){try{ctrl.close()}catch{}}
+  };
+  const sinkObj={
+    push(chunk){
+      if(closed||!ctrl)return;
+      // 消费侧背压保护：队列积压达高水位时丢弃非关键帧，超过硬上限连关键帧也丢弃防 OOM。
+      const ds=ctrl.desiredSize;
+      if(typeof ds==='number'&&ds<=0){
+        const isKey=chunk.byteLength>=11&&(chunk[10]&2)!==0;
+        if(!isKey||ds<-12*1024*1024)return;
+      }
+      try{ctrl.enqueue(chunk)}catch{}
+    },
+    close(){if(!closed){finish();if(ctrl){try{ctrl.close()}catch{}}}},
+    fail(err){if(!closed){finish();if(ctrl){try{ctrl.error(new Error(String(err||'webrtc stream error')))}catch{}}}}
+  };
+  const qStrat=typeof ByteLengthQueuingStrategy==='function'?new ByteLengthQueuingStrategy({highWaterMark:12*1024*1024}):undefined;
+  const body=new ReadableStream({
+    start(c){
+      ctrl=c;
+      rtcDirect.sink=sinkObj;
+      if(signal){
+        if(signal.aborted){onAbort();return}
+        signal.addEventListener('abort',onAbort,{once:true});
+      }
+      if(!rtcDirectSendCtrl(Object.assign({type:'desk_start',sid},params))){
+        sinkObj.fail('webrtc send failed');
+      }
+    },
+    cancel(){finish()}
+  },qStrat);
+  return Promise.resolve({ok:true,status:200,body});
+}
+function deskRefreshHzCap(){return (protoDatagram||(rtcDirect&&rtcDirect.open))?60:30}
 // 连接成功后自动“进入 shell”：探测远端 OS/用户/主机/目录并打印欢迎信息
 async function termOnConnected(){
   const now=Date.now();
@@ -3334,7 +3636,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   // 切后台时 rAF 会被节流或挂起，增加 500ms 超时兜底且不把后台估计值写入缓存。
   let deskRawHzPromise=null;
   function deskRefreshHz(){
-    const cap=protoDatagram?60:30;
+    const cap=deskRefreshHzCap();
     if(typeof requestAnimationFrame!=='function'||document.hidden===true)return Promise.resolve(cap);
     if(!deskRawHzPromise){
       deskRawHzPromise=new Promise(res=>{
@@ -3360,8 +3662,9 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
         requestAnimationFrame(step);
       });
     }
-    return deskRawHzPromise.then(hz=>Math.min(protoDatagram?60:30,hz));
+    return deskRawHzPromise.then(hz=>Math.min(deskRefreshHzCap(),hz));
   }
+  desk.onTransportSwap=onChange;
   const onFs=()=>{if(!+$('#deskW').value)onChange()};
   document.addEventListener('fullscreenchange',onFs);
   const ctrls=['#deskDisp','#deskW','#deskQ','#deskFps'].map(sel=>{const el=$(sel);if(el)el.addEventListener('change',onChange);return el}).filter(Boolean);
@@ -3387,13 +3690,19 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
       const onAc=()=>ctl.abort();
       ac.signal.addEventListener('abort',onAc,{once:true});
       let resp;
+      const useRtc=!!(rtcDirect&&rtcDirect.open);
+      const streamParams={display:+$('#deskDisp').value||0,max_width:wSel,quality:qSel,max_fps:fpsSel,delta:true,codecs};
       try{
-        resp=await fetch('/api/desktop/stream',{
-          method:'POST',
-          headers:{'Content-Type':'application/json','X-Auth-Token':TOKEN},
-          body:JSON.stringify({display:+$('#deskDisp').value||0,max_width:wSel,quality:qSel,max_fps:fpsSel,delta:true,codecs}),
-          signal:ctl.signal
-        });
+        if(useRtc){
+          resp=await rtcDirectOpenDesktopStream(streamParams,ctl.signal);
+        }else{
+          resp=await fetch('/api/desktop/stream',{
+            method:'POST',
+            headers:{'Content-Type':'application/json','X-Auth-Token':TOKEN},
+            body:JSON.stringify(streamParams),
+            signal:ctl.signal
+          });
+        }
       }catch(e){
         ac.signal.removeEventListener('abort',onAc);
         if(curCtl===ctl)curCtl=null;
@@ -3574,7 +3883,8 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
               desk.bps=bps;desk.fps=fpsT;desk.res=resT;desk.cw=cw||sw;desk.ch=ch||sh;desk.mode=curMode;
               if(typeof deskRenderHud==='function')deskRenderHud();
               const spT=bps>=1048576?(bps/1048576).toFixed(1):(bps/1024).toFixed(0),spU=bps>=1048576?'MB/s':'KB/s';
-              $('#deskStat').textContent=fpsT+' fps · '+spT+' '+spU+' · '+resT+' · '+curMode;
+              const rtcTag=useRtc?' · WebRTC直连':'';
+              $('#deskStat').textContent=fpsT+' fps · '+spT+' '+spU+' · '+resT+' · '+curMode+rtcTag;
               // 自动档分辨率调控仅适用于 JPEG 推流：
               // H.264/H.265 已有服务端 ABR（真实发送背压 + 数据报坏帧率反馈）平滑控码率，
               // 且桌面流是变化驱动（静止/轻办公时真实帧率本就远低于 60fps），前端按低 FPS 降档
@@ -3592,7 +3902,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
                 else{
                   const winSec=(now-statT0)/1000;
                   if(winSec>=3){
-                    const cap=protoDatagram?60:30;
+                    const cap=deskRefreshHzCap();
                     const target=Math.min(60,+$('#deskFps').value||cap),fpsNow=desk.drawnWin/winSec,prev=level;
                     const st=deskLevelNext(level,fpsNow,target,downStreak,upStreak);
                     level=st.level;downStreak=st.downStreak;upStreak=st.upStreak;
@@ -3624,6 +3934,7 @@ async function deskRunBinaryStream(my,cv,ctx,ac){
   }finally{
     clearDecWatch();
     closeVdec();
+    if(desk.onTransportSwap===onChange)desk.onTransportSwap=null;
     document.removeEventListener('fullscreenchange',onFs);
     ctrls.forEach(el=>el.removeEventListener('change',onChange));
   }
@@ -4515,9 +4826,11 @@ async function deskFlush(){
   let netTimer=0,netBusy=false;
   async function refreshNet(){
     if(netBusy)return;
+    if(rtcDirect&&rtcDirect.open&&rtcDirect.rttMs>0)return;
     netBusy=true;
     try{
       const r=await api('/api/status',{});
+      if(rtcDirect&&rtcDirect.open&&rtcDirect.rttMs>0)return;
       if(r&&typeof r.latency_ms==='number'){desk.rtt=r.latency_ms;desk.rttKnown=true;renderHud();if(!info.hidden)render()}
     }finally{netBusy=false}
   }

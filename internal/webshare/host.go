@@ -148,6 +148,7 @@ type Host struct {
 	screenCanc map[uint64]context.CancelFunc
 	filesCanc  map[uint64]context.CancelFunc
 	writeCanc  map[uint64]context.CancelFunc
+	webrtcCanc map[uint64]context.CancelFunc
 	activeSeq  uint64
 
 	waitMu sync.Mutex
@@ -215,6 +216,11 @@ func (h *Host) trackCall(category string, parent context.Context) (context.Conte
 			h.writeCanc = map[uint64]context.CancelFunc{}
 		}
 		h.writeCanc[id] = cancel
+	case "webrtc":
+		if h.webrtcCanc == nil {
+			h.webrtcCanc = map[uint64]context.CancelFunc{}
+		}
+		h.webrtcCanc[id] = cancel
 	default:
 		if h.filesCanc == nil {
 			h.filesCanc = map[uint64]context.CancelFunc{}
@@ -230,6 +236,8 @@ func (h *Host) trackCall(category string, parent context.Context) (context.Conte
 			delete(h.screenCanc, id)
 		case "write":
 			delete(h.writeCanc, id)
+		case "webrtc":
+			delete(h.webrtcCanc, id)
 		default:
 			delete(h.filesCanc, id)
 		}
@@ -246,6 +254,8 @@ func (h *Host) cancelCategory(category string) {
 		target = h.screenCanc
 	case "write":
 		target = h.writeCanc
+	case "webrtc":
+		target = h.webrtcCanc
 	default:
 		target = h.filesCanc
 	}
@@ -519,6 +529,7 @@ func (h *Host) handlePeerDisconnected(reason string) {
 	h.mu.Unlock()
 
 	// 取消旧协助端的全部在途工具/推流，等待下一个协助端重新握手。
+	h.cancelCategory("webrtc")
 	if d != nil {
 		d.RotateSession(proto.Session{})
 	}
@@ -649,8 +660,7 @@ func (h *Host) OnTransportClosed(reason string) {
 	if d != nil {
 		d.RotateSession(proto.Session{})
 	}
-
-	h.waitMu.Lock()
+	h.cancelCategory("webrtc")
 	errCh := h.errCh
 	h.waitMu.Unlock()
 	if errCh != nil {
@@ -699,6 +709,7 @@ func (h *Host) Stop() {
 	if d != nil {
 		d.RotateSession(proto.Session{})
 	}
+	h.cancelCategory("webrtc")
 	h.waitMu.Lock()
 	errCh := h.errCh
 	h.waitMu.Unlock()
@@ -718,6 +729,7 @@ func webShareCapabilities() []string {
 	return []string{
 		"screen_capture",
 		"desktop_stream",
+		"webrtc_signal",
 		"list_dir",
 		"stat",
 		"glob",
@@ -825,6 +837,24 @@ func (h *Host) buildRegistry() *agent.Registry {
 			},
 		})
 	}
+
+	// 5. WebRTC P2P 局域网直连信令（经已建立的 E2EE 工具通道交换 SDP/ICE，无需中继改动）
+	reg.Register(&policyTool{
+		name: "webrtc_signal",
+		run: func(ctx context.Context, args json.RawMessage, sink agent.StreamSink) (json.RawMessage, error) {
+			if h.invoker == nil {
+				return nil, errors.New("webrtc_unsupported: 浏览器共享桥接未就绪")
+			}
+			if len(args) > 64*1024 {
+				return nil, errors.New("invalid_args: webrtc_signal payload too large")
+			}
+			// 新一轮信令开始前先取消旧的在途信令，避免并发 Offer 互杀
+			h.cancelCategory("webrtc")
+			cctx, done := h.trackCall("webrtc", ctx)
+			defer done()
+			return h.invoker.Invoke(cctx, "webrtc_signal", args, sink)
+		},
+	})
 
 	return reg
 }

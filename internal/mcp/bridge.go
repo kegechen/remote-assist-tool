@@ -43,7 +43,7 @@ const (
 func fallbackTimeoutFor(name string) time.Duration {
 	switch name {
 	case "stat", "list_dir", "process_list", "process_kill", "tail_log", "screen_capture", "input",
-		"list_windows", "focus_window",
+		"list_windows", "focus_window", "webrtc_signal",
 		"pty_write", "pty_resize", "pty_close":
 		return callToolQuickFallbackTimeout
 	case "pty_open", "desktop_stream":

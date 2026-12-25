@@ -71,6 +71,10 @@ func classifyError(err error) (code, msg string) {
 		return "desktop_unsupported", s
 	case strings.Contains(s, "window_unsupported"):
 		return "window_unsupported", s
+	case strings.Contains(s, "webrtc_unsupported"):
+		return "webrtc_unsupported", s
+	case strings.Contains(s, "webrtc_unavailable"):
+		return "webrtc_unavailable", s
 	case strings.Contains(s, "exec_denied"):
 		return "exec_denied", s
 	case strings.Contains(s, "deadline_exceeded"), strings.Contains(s, "context deadline exceeded"):
@@ -93,7 +97,7 @@ const PTYOpenTimeout = 24 * time.Hour
 func defaultToolTimeout(tool string) time.Duration {
 	switch tool {
 	case "stat", "list_dir", "process_list", "process_kill", "tail_log", "glob", "screen_capture", "input",
-		"list_windows", "focus_window",
+		"list_windows", "focus_window", "webrtc_signal",
 		"pty_write", "pty_resize", "pty_close":
 		return 30 * time.Second
 	case "pty_open", "desktop_stream":

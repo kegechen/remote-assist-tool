@@ -14,6 +14,17 @@
   const DESK_FLAG_KEY = 1 << 1;
   const DESK_FLAG_UNCHANGED = 1 << 2;
   const RATF_HEADER_SIZE = 36;
+  const WEBRTC_ICE_SERVERS = [
+    { urls: 'stun:stun.miwifi.com:3478' },
+    { urls: 'stun:stun.qq.com:3478' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ];
+  const WEBRTC_CHUNK_MAGIC = 0x52; // 'R'
+  const WEBRTC_CHUNK_HDR = 13; // [1B magic][4B sid][4B frameId][2B idx][2B total]
+  const WEBRTC_SAFE_MAX_MSG = 16384; // RFC 8831 跨浏览器安全下限 16 KiB
+  const WEBRTC_MAX_FRAME_BYTES = 16 * 1024 * 1024;
+  const WEBRTC_DC_MAX_BUFFERED = 384 * 1024; // P 帧软水位线：超限丢弃保低延迟
+  const WEBRTC_DC_KEY_MAX_BUFFERED = 2 * 1024 * 1024; // 关键帧（IDR）硬上限：避免高码率大关键帧被软水位线反复丢弃
   const READ_DEFAULT_CHUNK = 64 * 1024;
   const READ_MAX_CHUNK = 1024 * 1024;
   const TAIL_MAX_BYTES = 64 * 1024;
@@ -48,6 +59,19 @@
 
   // 进行中的流式调用（desktop_stream）：callID -> { stop(), onTick?() }
   const activeCalls = new Map();
+
+  // WebRTC 局域网/P2P 直连状态（经已认证 E2EE 通道交换 SDP/ICE，跳过中继直推桌面流）
+  let rtcPC = null;
+  let rtcDC = null;
+  let rtcGen = 0;
+  let rtcDirectActive = false;
+  let rtcPathLabel = '';
+  let rtcFrameSeq = 0;
+  let rtcActiveSid = 0;
+  let rtcPeerBaseText = '';
+  let rtcConnectTimer = 0;
+  let rtcDisconnectTimer = 0;
+  const RTC_STREAM_CALL_ID = '__webrtc_desk__';
 
   // ---------------- Worker 通信 ----------------
 
@@ -268,15 +292,25 @@
       sel.appendChild(opt);
     };
 
+    const nodes = (cfg && cfg.nodes && typeof cfg.nodes === 'object') ? cfg.nodes : {};
+    const nodeLabels = (cfg && cfg.nodeLabels && typeof cfg.nodeLabels === 'object') ? cfg.nodeLabels : {};
+    const nodeKeys = Object.keys(nodes);
+    if (nodeKeys.length > 1) {
+      addOpt('自动选优（国内节点优先）', '__auto__');
+    }
+    const orderedKeys = Array.isArray(cfg && cfg.autoOrder) && cfg.autoOrder.length
+      ? cfg.autoOrder.concat(nodeKeys.filter((k) => !cfg.autoOrder.includes(k)))
+      : nodeKeys;
+    for (const prefix of orderedKeys) {
+      const upper = String(prefix || '').toUpperCase();
+      const addr = nodes[prefix] || nodes[upper];
+      if (addr) {
+        const tag = nodeLabels[prefix] || nodeLabels[upper] || ('节点 ' + upper);
+        addOpt(tag + ' (' + shortHost(addr) + ')', addr);
+      }
+    }
     if (cfg && cfg.defaultRelay) {
       addOpt('默认节点 (' + shortHost(cfg.defaultRelay) + ')', cfg.defaultRelay);
-    }
-    if (cfg && cfg.nodes && typeof cfg.nodes === 'object') {
-      for (const [prefix, addr] of Object.entries(cfg.nodes)) {
-        if (addr) {
-          addOpt('节点 ' + prefix + ' (' + shortHost(addr) + ')', addr);
-        }
-      }
     }
     if (sel.options.length === 0) {
       const sameOriginWS = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
@@ -391,6 +425,8 @@
     shareActive = true;
     activeCode = (res.result && res.result.code) || '';
     activeRelay = (res.result && res.result.server) || relay;
+    const nodeLabel = (res.result && res.result.node_label) || '';
+    const connectMs = (res.result && res.result.connect_ms) || 0;
     syncPolicy();
 
     $('#assistCode').textContent = activeCode;
@@ -398,14 +434,16 @@
     renderShareToggleBtn();
     $('#relaySelect').disabled = true;
     $('#customRelay').disabled = true;
-    $('#codeMeta').textContent = '中继 ' + shortHost(activeRelay) + ' · 若网络断开可重新点击开启共享';
+    const relayDesc = (nodeLabel ? (nodeLabel + ' · ') : '') + shortHost(activeRelay) + (connectMs > 0 ? (' · ' + connectMs + ' ms') : '');
+    $('#codeMeta').textContent = '中继 ' + relayDesc + ' · 若网络断开可重新点击开启共享';
     setConnStatus('waiting', '等待协助端加入');
-    appendLog('info', '已分配协助码 ' + activeCode + '，等待协助端连接');
+    appendLog('info', '已分配协助码 ' + activeCode + '（' + relayDesc + '），等待协助端连接');
     sendStatsEvent({ event: 'page_view', client_host: detectShareHost() });
     return true;
   }
 
   async function stopShare() {
+    closeWebRTC(true);
     cancelAllActiveCalls();
     stopMediaShare(true);
     const wasActive = shareActive;
@@ -414,6 +452,7 @@
   }
 
   function resetShareState(reason) {
+    closeWebRTC(true);
     cancelAllActiveCalls();
     for (const [id, fn] of pendingChunkAcks) {
       pendingChunkAcks.delete(id);
@@ -422,6 +461,7 @@
     shareActive = false;
     shareStarting = false;
     activeCode = '';
+    rtcPeerBaseText = '';
     $('#codePanel').hidden = true;
     renderShareToggleBtn();
     $('#relaySelect').disabled = false;
@@ -435,21 +475,33 @@
     }
   }
 
+  function refreshPeerStatusDisplay() {
+    const el = $('#peerStatus');
+    if (!el || !rtcPeerBaseText) return;
+    el.className = 'peer-active';
+    el.textContent = rtcDirectActive
+      ? (rtcPeerBaseText + ' · ' + (rtcPathLabel || 'WebRTC直连'))
+      : rtcPeerBaseText;
+  }
+
   function handleHostEvent(eventName, raw) {
     let data = {};
     try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
 
     switch (eventName) {
       case 'peer_joined': {
+        closeWebRTC(true);
         const host = data.peer_host || data.peer_version || '远端协助者';
-        $('#peerStatus').className = 'peer-active';
-        $('#peerStatus').textContent = host + (data.peer_version ? ' · ' + data.peer_version : '');
+        rtcPeerBaseText = host + (data.peer_version ? ' · ' + data.peer_version : '');
+        refreshPeerStatusDisplay();
         setConnStatus('connected', '协助端已连接');
         appendLog('info', '协助端已接入: ' + host);
         break;
       }
       case 'peer_left': {
+        closeWebRTC(true);
         cancelAllActiveCalls();
+        rtcPeerBaseText = '';
         $('#desktopNotice').hidden = true;
         $('#peerStatus').className = 'peer-empty';
         $('#peerStatus').textContent = '协助端已离开，协助码仍有效';
@@ -507,7 +559,7 @@
           return;
         }
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: { ideal: 30, max: 30 } },
+          video: { frameRate: { ideal: 60, max: 60 } },
           audio: false,
         });
       } else {
@@ -552,6 +604,7 @@
       $('#screenPill').className = 'pill on';
       $('#screenPill').textContent = kind === 'screen' ? '屏幕共享中' : '摄像头共享中';
       syncPolicy();
+      sendRtcControl({ type: 'desk_ready' });
       appendLog('info', '已开启' + (kind === 'screen' ? '屏幕/窗口共享' : '摄像头共享'));
       // 若用户尚未点击开启共享，选完画面后顺手自动注册生成协助码
       if (!shareActive && !shareStarting) {
@@ -570,11 +623,17 @@
 
   function stopMediaShare(silent, keepGen) {
     if (!keepGen) mediaGen++;
-    // 停止所有进行中的桌面流编码
+    const hadRtcStream = activeCalls.has(RTC_STREAM_CALL_ID);
+    const prevSid = rtcActiveSid;
+    rtcActiveSid = 0;
+    // 停止所有进行中的桌面流编码（含中继与 WebRTC 直连）
     for (const [id, c] of activeCalls) {
       if (c.kind === 'desktop_stream') {
         cancelActiveCall(id);
       }
+    }
+    if (hadRtcStream && prevSid > 0) {
+      sendRtcControl({ type: 'desk_end', sid: prevSid, reason: 'desktop_disabled: 屏幕画面已停止' });
     }
     if (mediaStream) {
       mediaStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
@@ -731,17 +790,343 @@
     });
   }
 
+  function sendRtcControl(obj) {
+    if (!rtcDC || rtcDC.readyState !== 'open') return false;
+    try {
+      rtcDC.send(JSON.stringify(obj));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 同步发送分片 RATF 帧并返回当前缓冲状态（>=0 成功 / -1 通道关闭或超限 / -2 拥塞或超限丢弃），
+  // 消除异步 Promise 微任务空窗导致的 H.264 参考链断链风险。
+  function sendRtcRATFFrame(dc, sid, ratfBytes, isKey) {
+    if (!dc || dc.readyState !== 'open') return -1;
+    if (!ratfBytes || ratfBytes.byteLength === 0 || ratfBytes.byteLength > WEBRTC_MAX_FRAME_BYTES) return -2;
+    const bufLimit = isKey ? WEBRTC_DC_KEY_MAX_BUFFERED : WEBRTC_DC_MAX_BUFFERED;
+    if (dc.bufferedAmount > bufLimit) {
+      return -2;
+    }
+    const sctpMax = (rtcPC && rtcPC.sctp && Number.isFinite(rtcPC.sctp.maxMessageSize) && rtcPC.sctp.maxMessageSize > 0)
+      ? rtcPC.sctp.maxMessageSize
+      : WEBRTC_SAFE_MAX_MSG;
+    const maxPayload = Math.max(1024, Math.min(WEBRTC_SAFE_MAX_MSG, sctpMax) - WEBRTC_CHUNK_HDR);
+    const frameId = (++rtcFrameSeq) >>> 0;
+    const total = Math.ceil(ratfBytes.byteLength / maxPayload);
+    if (total > 2048) return -2;
+    try {
+      for (let i = 0; i < total; i++) {
+        const start = i * maxPayload;
+        const end = Math.min(ratfBytes.byteLength, start + maxPayload);
+        const slice = ratfBytes.subarray(start, end);
+        const chunk = new Uint8Array(WEBRTC_CHUNK_HDR + slice.byteLength);
+        const dv = new DataView(chunk.buffer);
+        chunk[0] = WEBRTC_CHUNK_MAGIC;
+        dv.setUint32(1, sid >>> 0, false);
+        dv.setUint32(5, frameId, false);
+        dv.setUint16(9, i, false);
+        dv.setUint16(11, total, false);
+        chunk.set(slice, WEBRTC_CHUNK_HDR);
+        dc.send(chunk);
+      }
+      return dc.bufferedAmount;
+    } catch (_) {
+      return -1;
+    }
+  }
+
+  function waitIceGatheringComplete(pc, maxMs) {
+    if (pc.iceGatheringState === 'complete' || pc.signalingState === 'closed') return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      let graceTimer = 0;
+      let sawHost = false;
+      let sawSrflx = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(hardTimer);
+        if (graceTimer) clearTimeout(graceTimer);
+        pc.removeEventListener('icegatheringstatechange', onState);
+        pc.removeEventListener('signalingstatechange', onSig);
+        pc.removeEventListener('icecandidate', onCand);
+        resolve();
+      };
+      const onState = () => {
+        if (pc.iceGatheringState === 'complete') finish();
+      };
+      const onSig = () => {
+        if (pc.signalingState === 'closed') finish();
+      };
+      const onCand = (ev) => {
+        if (!ev.candidate) {
+          finish();
+          return;
+        }
+        const candStr = String(ev.candidate.candidate || '');
+        if (!sawSrflx && /\btyp srflx\b/.test(candStr)) {
+          sawSrflx = true;
+          if (graceTimer) clearTimeout(graceTimer);
+          graceTimer = setTimeout(finish, 200);
+        } else if (!sawHost && !sawSrflx && /\btyp host\b/.test(candStr)) {
+          sawHost = true;
+          if (!graceTimer) {
+            graceTimer = setTimeout(finish, 800);
+          }
+        }
+      };
+      const hardTimer = setTimeout(finish, maxMs || 1500);
+      pc.addEventListener('icegatheringstatechange', onState);
+      pc.addEventListener('signalingstatechange', onSig);
+      pc.addEventListener('icecandidate', onCand);
+    });
+  }
+
+  function closeWebRTC(silent) {
+    rtcGen++;
+    rtcActiveSid = 0;
+    if (rtcConnectTimer) {
+      clearTimeout(rtcConnectTimer);
+      rtcConnectTimer = 0;
+    }
+    if (rtcDisconnectTimer) {
+      clearTimeout(rtcDisconnectTimer);
+      rtcDisconnectTimer = 0;
+    }
+    cancelActiveCall(RTC_STREAM_CALL_ID);
+    const wasDirect = rtcDirectActive;
+    rtcDirectActive = false;
+    rtcPathLabel = '';
+    if (rtcDC) {
+      const dc = rtcDC;
+      rtcDC = null;
+      dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
+      try { dc.close(); } catch (_) {}
+    }
+    if (rtcPC) {
+      const pc = rtcPC;
+      rtcPC = null;
+      pc.ondatachannel = pc.onconnectionstatechange = null;
+      try { pc.close(); } catch (_) {}
+    }
+    if (wasDirect) {
+      refreshPeerStatusDisplay();
+      if (!silent) {
+        appendLog('warn', 'WebRTC 直连已断开，回退至中继通道');
+      }
+    }
+  }
+
+  async function detectRtcPathLabel(pc) {
+    try {
+      const stats = await pc.getStats();
+      let activePair = null;
+      const cands = new Map();
+      stats.forEach((s) => {
+        if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
+          cands.set(s.id, s);
+        } else if (s.type === 'candidate-pair' && (s.selected || s.state === 'succeeded')) {
+          if (!activePair || s.selected) activePair = s;
+        }
+      });
+      if (activePair) {
+        const lc = cands.get(activePair.localCandidateId);
+        const rc = cands.get(activePair.remoteCandidateId);
+        if (lc && rc && lc.candidateType === 'host' && rc.candidateType === 'host') {
+          return 'WebRTC局域网直连';
+        }
+      }
+    } catch (_) {}
+    return 'WebRTC直连';
+  }
+
+  function attachShareDataChannel(pc, dc, myGen) {
+    if (myGen !== rtcGen || rtcPC !== pc || dc.label !== 'rat-direct' || rtcDC) {
+      try { dc.close(); } catch (_) {}
+      return;
+    }
+    rtcDC = dc;
+    dc.binaryType = 'arraybuffer';
+    let openedOnce = false;
+    const handleOpen = async () => {
+      if (openedOnce || myGen !== rtcGen || rtcDC !== dc) return;
+      openedOnce = true;
+      if (rtcConnectTimer) {
+        clearTimeout(rtcConnectTimer);
+        rtcConnectTimer = 0;
+      }
+      rtcDirectActive = true;
+      rtcPathLabel = await detectRtcPathLabel(pc);
+      if (myGen !== rtcGen || rtcDC !== dc) return;
+      refreshPeerStatusDisplay();
+      appendLog('info', '已建立 ' + rtcPathLabel + '（跳过中继服务器，低延迟直连推流已就绪）');
+    };
+    dc.onopen = handleOpen;
+    dc.onmessage = (ev) => {
+      if (myGen !== rtcGen || rtcDC !== dc || typeof ev.data !== 'string') return;
+      let m;
+      try { m = JSON.parse(ev.data); } catch (_) { return; }
+      if (!m || !m.type) return;
+      if (m.type === 'ping') {
+        sendRtcControl({ type: 'pong', t: m.t });
+        return;
+      }
+      if (m.type === 'desk_stop') {
+        const stopSid = Number(m.sid) || 0;
+        if (!stopSid || stopSid === rtcActiveSid) {
+          rtcActiveSid = 0;
+          cancelActiveCall(RTC_STREAM_CALL_ID);
+        }
+        return;
+      }
+      if (m.type === 'desk_start') {
+        const sid = Number(m.sid) || 0;
+        if (sid <= 0) {
+          sendRtcControl({ type: 'desk_err', sid, error: 'invalid sid' });
+          return;
+        }
+        // 先停止所有在途旧桌面流（含中继 desktop_stream 与旧 WebRTC 流），避免双编码器并发抢帧
+        for (const [id, c] of activeCalls) {
+          if (c.kind === 'desktop_stream') {
+            cancelActiveCall(id);
+          }
+        }
+        if (!mediaStream || !shareActive) {
+          rtcActiveSid = 0;
+          sendRtcControl({ type: 'desk_err', sid, error: 'desktop_disabled: 浏览器共享端尚未开启屏幕或摄像头共享' });
+          return;
+        }
+        rtcActiveSid = sid;
+        $('#desktopNotice').hidden = false;
+        $('#desktopNoticeSub').textContent = '正在经 ' + (rtcPathLabel || 'WebRTC直连') + ' 推送画面，可随时点击右侧按钮立即停止看屏。';
+        appendLog('warn', '远端已开始经 ' + (rtcPathLabel || 'WebRTC直连') + ' 查看共享画面');
+        runDesktopStreamEngine(RTC_STREAM_CALL_ID, m, {
+          isDirect: true,
+          labelSuffix: ' · WebRTC直连',
+          isCongested: (needKey) => dc.readyState !== 'open' || dc.bufferedAmount > (needKey ? WEBRTC_DC_KEY_MAX_BUFFERED : WEBRTC_DC_MAX_BUFFERED),
+          sendFrame: (pkt, isKey) => sendRtcRATFFrame(dc, sid, pkt, isKey),
+          onEnded: (reason) => {
+            if (rtcActiveSid === sid) rtcActiveSid = 0;
+            if (reason && rtcDC === dc && dc.readyState === 'open') {
+              sendRtcControl({ type: 'desk_end', sid, reason });
+            }
+            if (reason === 'webrtc_closed' && myGen === rtcGen) {
+              closeWebRTC(false);
+            }
+          },
+        }).catch((err) => {
+          if (rtcActiveSid === sid) rtcActiveSid = 0;
+          sendRtcControl({ type: 'desk_err', sid, error: (err && err.message) || String(err) });
+        });
+      }
+    };
+    dc.onclose = () => {
+      if (myGen !== rtcGen) return;
+      closeWebRTC(false);
+    };
+    dc.onerror = () => {
+      if (myGen !== rtcGen) return;
+      closeWebRTC(false);
+    };
+    if (dc.readyState === 'open') {
+      handleOpen();
+    }
+  }
+
+  async function runWebRTCSignal(callID, args) {
+    if (!shareActive) {
+      throw new Error('webrtc_unavailable: 当前未开启共享');
+    }
+    if (typeof RTCPeerConnection !== 'function') {
+      throw new Error('webrtc_unsupported: 当前浏览器不支持 WebRTC');
+    }
+    if (!args || args.action !== 'offer' || typeof args.sdp !== 'string' || !args.sdp.trim()) {
+      throw new Error('invalid args: expected action=offer with sdp');
+    }
+    closeWebRTC(true);
+    const myGen = rtcGen;
+    const pc = new RTCPeerConnection({ iceServers: WEBRTC_ICE_SERVERS });
+    rtcPC = pc;
+    const sigEntry = {
+      kind: 'webrtc_signal',
+      stop: () => {
+        if (myGen === rtcGen) closeWebRTC(true);
+      },
+    };
+    if (callID) activeCalls.set(callID, sigEntry);
+    pc.ondatachannel = (ev) => {
+      if (ev && ev.channel) attachShareDataChannel(pc, ev.channel, myGen);
+    };
+    pc.onconnectionstatechange = () => {
+      if (myGen !== rtcGen || rtcPC !== pc) return;
+      const st = pc.connectionState;
+      if (st === 'connected') {
+        if (rtcDisconnectTimer) {
+          clearTimeout(rtcDisconnectTimer);
+          rtcDisconnectTimer = 0;
+        }
+      } else if (st === 'failed' || st === 'closed') {
+        closeWebRTC(false);
+      } else if (st === 'disconnected') {
+        if (!rtcDisconnectTimer) {
+          rtcDisconnectTimer = setTimeout(() => {
+            rtcDisconnectTimer = 0;
+            if (myGen === rtcGen && rtcPC === pc && pc.connectionState === 'disconnected') {
+              closeWebRTC(false);
+            }
+          }, 2500);
+        }
+      }
+    };
+
+    try {
+      await pc.setRemoteDescription({ type: 'offer', sdp: args.sdp });
+      if (myGen !== rtcGen) throw new Error('webrtc canceled');
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await waitIceGatheringComplete(pc, 1500);
+      if (myGen !== rtcGen || !pc.localDescription) throw new Error('webrtc canceled');
+      // 建连超时看门狗：若 10s 内 DataChannel 未打开（如对称 NAT 阻断），主动回收 ICE/UDP 资源
+      rtcConnectTimer = setTimeout(() => {
+        rtcConnectTimer = 0;
+        if (myGen === rtcGen && !rtcDirectActive) {
+          closeWebRTC(true);
+        }
+      }, 10000);
+      return { ok: true, sdp: pc.localDescription.sdp };
+    } catch (err) {
+      if (myGen === rtcGen) closeWebRTC(true);
+      throw err;
+    } finally {
+      if (callID && activeCalls.get(callID) === sigEntry) {
+        activeCalls.delete(callID);
+      }
+    }
+  }
+
   async function startDesktopStream(callID, args) {
+    return runDesktopStreamEngine(callID, args, {
+      isDirect: false,
+      labelSuffix: '',
+      sendFrame: (pkt) => sendStreamChunk(callID, pkt),
+    });
+  }
+
+  async function runDesktopStreamEngine(callID, args, transport) {
     const video = $('#previewVideo');
     const track = mediaStream ? mediaStream.getVideoTracks()[0] : null;
     if (!mediaStream || !track || track.readyState !== 'live') {
       throw new Error('desktop_disabled: 屏幕画面尚未就绪');
     }
 
+    const isDirect = !!(transport && transport.isDirect);
+    const fpsLimit = isDirect ? 60 : 30;
     const reqCodecs = Array.isArray(args && args.codecs) ? args.codecs.map((s) => String(s).toLowerCase()) : [];
-    const maxW = Math.max(320, Math.min(2560, Number(args && args.max_width) || 1280));
-    const quality = Math.max(30, Math.min(92, Number(args && args.quality) || 68));
-    const maxFPS = Math.max(2, Math.min(30, Number(args && args.max_fps) || 24));
+    const maxW = Math.max(320, Math.min(isDirect ? 3840 : 2560, Number(args && args.max_width) || (isDirect ? 1920 : 1280)));
+    const quality = Math.max(30, Math.min(92, Number(args && args.quality) || (isDirect ? 78 : 68)));
+    const maxFPS = Math.max(2, Math.min(fpsLimit, Number(args && args.max_fps) || (isDirect ? 30 : 24)));
     const minIntervalMs = Math.max(16, Math.floor(1000 / maxFPS));
 
     let stopped = false;
@@ -755,6 +1140,7 @@
     let useH264 = reqCodecs.includes('h264') && typeof VideoEncoder === 'function' && typeof VideoFrame === 'function';
     let h264FrameCount = 0;
     let forceKey = true;
+    let awaitingKey = false;
     let frameSent = 0;
     let bytesSent = 0;
     let lastCapAt = 0;
@@ -775,7 +1161,10 @@
       }
     };
 
-    const cleanup = () => {
+    let resolveRun = null;
+    const runDone = new Promise((r) => { resolveRun = r; });
+
+    const cleanup = (endReason) => {
       if (stopped) return;
       stopped = true;
       clearInterval(statTimer);
@@ -788,16 +1177,33 @@
         try { r.cancel(); } catch (_) {}
       }
       closeEncoder();
-      $('#streamStat').textContent = '待机（无远端拉流）';
+      if (activeCalls.get(callID) === callEntry) {
+        activeCalls.delete(callID);
+      }
+      if (transport && typeof transport.onEnded === 'function' && endReason) {
+        try { transport.onEnded(endReason); } catch (_) {}
+      }
+      let hasOtherDesk = false;
+      for (const c of activeCalls.values()) {
+        if (c.kind === 'desktop_stream') {
+          hasOtherDesk = true;
+          break;
+        }
+      }
+      if (!hasOtherDesk) {
+        $('#streamStat').textContent = '待机（无远端拉流）';
+      }
+      if (resolveRun) resolveRun();
     };
 
-    const callEntry = { kind: 'desktop_stream', stop: cleanup, onTick: null };
+    const callEntry = { kind: 'desktop_stream', stop: () => cleanup(''), onTick: null };
     activeCalls.set(callID, callEntry);
 
     statTimer = setInterval(() => {
       if (stopped) return;
       const kbps = Math.round((bytesSent * 8) / 1000);
-      $('#streamStat').textContent = '推流中 · ' + encLabel + ' · ' + frameSent + ' fps · ' + kbps + ' kbps';
+      const suffix = (transport && transport.labelSuffix) || '';
+      $('#streamStat').textContent = '推流中 · ' + encLabel + suffix + ' · ' + frameSent + ' fps · ' + kbps + ' kbps';
       frameSent = 0;
       bytesSent = 0;
     }, 1000);
@@ -813,8 +1219,9 @@
       encInitPromise = (async () => {
         try {
           closeEncoder();
-          // 控制实时码率上限（最高 2.5 Mbps），兼顾清晰度与低排队延迟。
-          const bitrate = Math.max(350_000, Math.min(2_500_000, Math.round(w * h * maxFPS * (0.025 + (quality / 100) * 0.045))));
+          // 中继上限 2.5 Mbps 防排队雪崩；WebRTC 局域网直连放开至 6 Mbps 保持高清 60fps。
+          const maxBitrate = isDirect ? 6_000_000 : 2_500_000;
+          const bitrate = Math.max(350_000, Math.min(maxBitrate, Math.round(w * h * maxFPS * (0.025 + (quality / 100) * 0.045))));
           const candidates = h264CodecCandidates(w, h);
           let chosenCfg = null;
           let hwTag = '';
@@ -856,9 +1263,12 @@
           const enc = new VideoEncoder({
             output: (chunk) => {
               if (stopped || encoder !== enc) return;
+              const isKey = chunk.type === 'key';
+              if (awaitingKey && !isKey) {
+                return;
+              }
               const payload = new Uint8Array(chunk.byteLength);
               chunk.copyTo(payload);
-              const isKey = chunk.type === 'key';
               seq++;
               const pkt = packRATFFrame({
                 codec: DESK_CODEC_H264,
@@ -872,15 +1282,32 @@
                 screenH: sh,
                 procMS: 1,
               }, payload);
-              frameSent++;
-              bytesSent += pkt.byteLength;
-              inFlight++;
-              sendStreamChunk(callID, pkt).then((q) => {
-                inFlight = Math.max(0, inFlight - 1);
-                if (q === -2) {
-                  forceKey = true;
-                }
-              });
+              const res = transport.sendFrame(pkt, isKey);
+              if (res && typeof res.then === 'function') {
+                if (isKey) awaitingKey = false;
+                frameSent++;
+                bytesSent += pkt.byteLength;
+                inFlight++;
+                res.then((q) => {
+                  inFlight = Math.max(0, inFlight - 1);
+                  if (q === -2) {
+                    awaitingKey = true;
+                    forceKey = true;
+                  } else if (q === -1 && isDirect) {
+                    cleanup('webrtc_closed');
+                  }
+                });
+              } else if (res === -2) {
+                // 同步背压丢弃：立即置 awaitingKey=true 保护参考链，零微任务空窗
+                awaitingKey = true;
+                forceKey = true;
+              } else if (res === -1 && isDirect) {
+                cleanup('webrtc_closed');
+              } else {
+                if (isKey) awaitingKey = false;
+                frameSent++;
+                bytesSent += pkt.byteLength;
+              }
             },
             error: () => {
               if (encoder !== enc) return;
@@ -900,6 +1327,7 @@
           encLabel = hwTag;
           h264FrameCount = 0;
           forceKey = true;
+          awaitingKey = false;
           return true;
         } finally {
           encInitPromise = null;
@@ -937,11 +1365,18 @@
         procMS: Math.max(1, Math.round(performance.now() - t0)),
       }, jpg);
       encLabel = 'JPEG';
-      frameSent++;
-      bytesSent += pkt.byteLength;
+      forceKey = false;
       inFlight++;
       try {
-        await sendStreamChunk(callID, pkt);
+        // JPEG 每帧独立无参考链依赖，按普通帧水位线控制缓冲，避免弱网堆积 2 MiB 延迟。
+        const res = transport.sendFrame(pkt, false);
+        const q = (res && typeof res.then === 'function') ? await res : res;
+        if (q === -1 && isDirect) {
+          cleanup('webrtc_closed');
+        } else if (q >= 0) {
+          frameSent++;
+          bytesSent += pkt.byteLength;
+        }
       } finally {
         inFlight = Math.max(0, inFlight - 1);
       }
@@ -949,8 +1384,11 @@
 
     async function processVideoFrame(srcFrame) {
       const now = performance.now();
-      // 严格按目标帧率与 2 帧在途背压门控，杜绝排队积压。
+      // 严格按目标帧率、2 帧在途背压及 DataChannel 水位线门控，杜绝排队积压。
       if (now - lastCapAt < minIntervalMs - 2 || inFlight >= 2) {
+        return;
+      }
+      if (transport && typeof transport.isCongested === 'function' && transport.isCongested(forceKey)) {
         return;
       }
       const sw = srcFrame.displayWidth || srcFrame.codedWidth || 0;
@@ -1037,6 +1475,7 @@
     if (!trackReader) {
       callEntry.onTick = async () => {
         if (stopped || busyJpeg || inFlight >= 2) return;
+        if (transport && typeof transport.isCongested === 'function' && transport.isCongested(forceKey)) return;
         if (!mediaStream || !video || !video.videoWidth || !video.videoHeight) {
           cleanup();
           return;
@@ -1091,14 +1530,8 @@
       ensureWorker().postMessage({ type: 'start-tick', callID, intervalMs: minIntervalMs });
     }
 
-    // desktop_stream 持续运行直到被对端取消、断线或本端关闭屏幕共享
-    await new Promise((resolve) => {
-      const origStop = callEntry.stop;
-      callEntry.stop = () => {
-        origStop();
-        resolve();
-      };
-    });
+    // desktop_stream 持续运行直到被对端取消、断线、通道关闭或本端关闭屏幕共享
+    await runDone;
     return { stopped: true };
   }
 
@@ -1770,6 +2203,9 @@
         case 'desktop_stream':
           result = await startDesktopStream(callID, args);
           break;
+        case 'webrtc_signal':
+          result = await runWebRTCSignal(callID, args);
+          break;
         case 'list_dir':
           result = await runListDir(args);
           break;
@@ -1920,6 +2356,7 @@
     });
 
     window.addEventListener('beforeunload', () => {
+      closeWebRTC(true);
       stopMediaShare(true);
       if (worker) {
         try { worker.postMessage({ type: 'stop' }); } catch (_) {}

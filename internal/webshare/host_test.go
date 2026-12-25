@@ -210,6 +210,8 @@ func TestWebShareEndToEndWithWebClient(t *testing.T) {
 			})
 		case "write_file":
 			return json.Marshal(map[string]any{"bytes_written": 5})
+		case "webrtc_signal":
+			return json.Marshal(map[string]any{"ok": true, "sdp": "v=0\r\na=answer\r\n"})
 		default:
 			return nil, errors.New("unexpected tool: " + tool)
 		}
@@ -245,6 +247,18 @@ func TestWebShareEndToEndWithWebClient(t *testing.T) {
 	}
 	if !connRes.Connected || connRes.ProtoVersion != proto.ToolProtocolVersionV3 {
 		t.Fatalf("unexpected connect result: %+v", connRes)
+	}
+	if !connRes.DesktopReadOnly {
+		t.Fatalf("webshare 能力集不含 input，DesktopReadOnly 应为 true: %+v", connRes)
+	}
+
+	// 0. webrtc_signal 经已认证 E2EE 通道随时可用（无需先开屏幕/文件授权）
+	rtcRaw, err := help.CallTool(ctx, "webrtc_signal", json.RawMessage(`{"action":"offer","sdp":"v=0\r\na=offer\r\n"}`))
+	if err != nil {
+		t.Fatalf("webrtc_signal failed: %v", err)
+	}
+	if !strings.Contains(string(rtcRaw), `a=answer`) {
+		t.Fatalf("unexpected webrtc_signal result: %s", string(rtcRaw))
 	}
 
 	// 1. 默认未开启屏幕与文件时，调用必须被权限门控拒绝
@@ -386,5 +400,60 @@ func TestWebShareDisableScreenCancelsActiveStream(t *testing.T) {
 	case <-canceledCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("active desktop_stream was not canceled when ScreenEnabled became false")
+	}
+}
+
+func TestWebShareWebRTCSignalCanceledAndBounded(t *testing.T) {
+	relay := newMemoryRelay("C5D6E7F8")
+	startedCh := make(chan struct{}, 2)
+	canceledCh := make(chan struct{}, 2)
+
+	invoker := ToolInvokerFunc(func(ctx context.Context, tool string, _ json.RawMessage, _ agent.StreamSink) (json.RawMessage, error) {
+		if tool == "webrtc_signal" {
+			startedCh <- struct{}{}
+			<-ctx.Done()
+			canceledCh <- struct{}{}
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("unexpected")
+	})
+
+	share := relay.attachShare(invoker, nil)
+	defer share.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := share.Start(ctx, StartRequest{Server: "wss://relay.test/ws"}); err != nil {
+		t.Fatalf("share.Start: %v", err)
+	}
+	help := relay.attachHelp(nil)
+	defer help.Disconnect()
+	if _, err := help.Connect(ctx, webclient.ConnectRequest{Code: "C5D6E7F8", Server: "wss://relay.test/ws"}); err != nil {
+		t.Fatalf("help.Connect: %v", err)
+	}
+
+	// 1. 超过 64 KiB 的异常 payload 应直接拒绝
+	huge := `{"action":"offer","sdp":"` + strings.Repeat("a", 65*1024) + `"}`
+	if _, err := help.CallTool(ctx, "webrtc_signal", json.RawMessage(huge)); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("expected payload too large error, got: %v", err)
+	}
+
+	// 2. 在途 webrtc_signal 在对端断开时应被立即取消
+	go func() {
+		_, _ = help.CallTool(ctx, "webrtc_signal", json.RawMessage(`{"action":"offer","sdp":"v=0\r\n"}`))
+	}()
+	select {
+	case <-startedCh:
+	case <-ctx.Done():
+		t.Fatal("webrtc_signal did not start")
+	}
+	relay.sendToShare(proto.MsgError, &proto.ErrorMessage{
+		Code:    proto.ErrCodePeerDisconnected,
+		Message: "peer gone",
+	})
+	select {
+	case <-canceledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight webrtc_signal was not canceled on peer disconnect")
 	}
 }

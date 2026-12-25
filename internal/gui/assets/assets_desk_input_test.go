@@ -37,6 +37,9 @@ globalThis.__deskFlush = typeof deskFlush !== 'undefined' ? deskFlush : null;
 globalThis.__deskLevelNext = typeof deskLevelNext !== 'undefined' ? deskLevelNext : null;
 globalThis.__setPeerHandshakeReadOnly = typeof setPeerHandshakeReadOnly !== 'undefined' ? setPeerHandshakeReadOnly : null;
 globalThis.__resetRemoteState = typeof resetRemoteState !== 'undefined' ? resetRemoteState : null;
+globalThis.__rtcDirect = typeof rtcDirect !== 'undefined' ? rtcDirect : null;
+globalThis.__rtcHandleBinaryChunk = typeof rtcHandleBinaryChunk !== 'undefined' ? rtcHandleBinaryChunk : null;
+globalThis.__deskRefreshHzCap = typeof deskRefreshHzCap !== 'undefined' ? deskRefreshHzCap : null;
 globalThis.__setPeer = function (h) { peerHost = h; connected = true; };
 `)
 
@@ -226,6 +229,48 @@ globalThis.__setPeerHandshakeReadOnly(false);
 need(ctl.disabled === true, '运行期锁定只读后，状态轮询 desktop_readonly=false 不应误解锁 #deskCtl');
 globalThis.__resetRemoteState();
 need(ctl.disabled === false && ctl.checked === true, '断开重置后应恢复 #deskCtl 可用状态');
+
+// 8) WebRTC 分片重组（含 sid 过滤与异常边界）与 60fps 帧率上限解锁：两片分包应精准拼出 [4B len][payload]。
+const rtc = globalThis.__rtcDirect;
+const pushed = [];
+rtc.sink = { push(b) { pushed.push(b); }, close() {}, fail() {} };
+rtc.reasm = null;
+rtc.activeSid = 3;
+const mkChunk = (sid, fid, idx, total, body, magic = 0x52) => {
+  const out = new Uint8Array(13 + body.length);
+  const dv = new DataView(out.buffer);
+  out[0] = magic;
+  dv.setUint32(1, sid, false);
+  dv.setUint32(5, fid, false);
+  dv.setUint16(9, idx, false);
+  dv.setUint16(11, total, false);
+  out.set(body, 13);
+  return out.buffer;
+};
+// 异常分片：错误 magic / 错误 sid / total=0 / idx>=total / total>2048 均应忽略
+globalThis.__rtcHandleBinaryChunk(mkChunk(3, 1, 0, 1, new Uint8Array([1]), 0x00));
+globalThis.__rtcHandleBinaryChunk(mkChunk(2, 1, 0, 1, new Uint8Array([1]))); // 旧流 sid=2
+globalThis.__rtcHandleBinaryChunk(mkChunk(0, 1, 0, 1, new Uint8Array([1]))); // sid=0
+globalThis.__rtcHandleBinaryChunk(mkChunk(3, 1, 0, 0, new Uint8Array([1])));
+globalThis.__rtcHandleBinaryChunk(mkChunk(3, 1, 2, 2, new Uint8Array([1])));
+globalThis.__rtcHandleBinaryChunk(mkChunk(3, 1, 0, 2049, new Uint8Array([1])));
+need(pushed.length === 0, '异常或旧 sid 分片不得投递');
+
+// 半帧切换 fid 应丢弃不完整旧帧，且重复分片应幂等去重
+globalThis.__rtcHandleBinaryChunk(mkChunk(3, 6, 0, 2, new Uint8Array([9, 9])));
+globalThis.__rtcHandleBinaryChunk(mkChunk(3, 7, 0, 2, new Uint8Array([0x52, 0x41, 0x54, 0x46])));
+globalThis.__rtcHandleBinaryChunk(mkChunk(3, 7, 0, 2, new Uint8Array([0x52, 0x41, 0x54, 0x46]))); // 重复分片
+need(pushed.length === 0, '未收齐分片前不得提前投递');
+globalThis.__rtcHandleBinaryChunk(mkChunk(3, 7, 1, 2, new Uint8Array([1, 2, 3])));
+need(pushed.length === 1 && pushed[0].byteLength === 11, '收齐两片后应拼出 4+7=11 字节帧，实际: ' + (pushed[0] && pushed[0].byteLength));
+need(new DataView(pushed[0].buffer).getUint32(0, false) === 7, '前 4 字节长度头应为 7');
+rtc.sink = null;
+rtc.activeSid = 0;
+rtc.open = false;
+need(globalThis.__deskRefreshHzCap() === 30, '未开 WebRTC 且无数据报时自动帧率上限应为 30');
+rtc.open = true;
+need(globalThis.__deskRefreshHzCap() === 60, '开启 WebRTC 直连后自动帧率上限应解锁至 60');
+rtc.open = false;
 
 if (fail) process.exit(1);
 say('DESK INPUT OK');

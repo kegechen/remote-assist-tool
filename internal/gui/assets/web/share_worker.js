@@ -206,6 +206,200 @@ function openWebSocket(wsUrl) {
   });
 }
 
+function buildAutoCandidates(cfg) {
+  const seen = new Set();
+  const list = [];
+  const domesticSet = new Set(
+    Array.isArray(cfg && cfg.domesticNodes) && cfg.domesticNodes.length
+      ? cfg.domesticNodes.map((s) => String(s).toUpperCase())
+      : ['B', 'W', 'A']
+  );
+  const labels = (cfg && cfg.nodeLabels && typeof cfg.nodeLabels === 'object') ? cfg.nodeLabels : {};
+  const nodes = (cfg && cfg.nodes && typeof cfg.nodes === 'object') ? cfg.nodes : {};
+  const add = (prefix, rawUrl) => {
+    if (!rawUrl) return;
+    let url;
+    try { url = normalizeWSUrl(rawUrl); } catch (_) { return; }
+    if (seen.has(url)) return;
+    seen.add(url);
+    const key = String(prefix || '').toUpperCase();
+    list.push({
+      prefix: key,
+      label: (key && (labels[key] || labels[prefix])) || (key ? ('节点 ' + key) : url),
+      url,
+      domestic: key ? domesticSet.has(key) : false,
+    });
+  };
+  const order = Array.isArray(cfg && cfg.autoOrder) && cfg.autoOrder.length
+    ? cfg.autoOrder
+    : Object.keys(nodes);
+  for (const p of order) {
+    const key = String(p || '').toUpperCase();
+    if (nodes[key] || nodes[p]) {
+      add(key, nodes[key] || nodes[p]);
+    }
+  }
+  for (const [p, addr] of Object.entries(nodes)) {
+    add(p, addr);
+  }
+  if (cfg && cfg.defaultRelay) {
+    add('', cfg.defaultRelay);
+  }
+  if (list.length === 0) {
+    list.push({
+      prefix: '',
+      label: '当前站点',
+      url: normalizeWSUrl(''),
+      domestic: true,
+    });
+  }
+  return list;
+}
+
+// 国内优先并发竞速连接 WebSocket：
+// - 国内候选节点（B / W / A）立即并发拨号，最先连上者胜出，其余立即关闭；
+// - 海外/非国内兜底节点（如 C）延迟 500ms 起跑（若所有国内节点提前全部失败则立即起跑），
+//   保证国内网络永远优先走国内低延迟节点，海外或国内节点全挂时仍可无感兜底。
+function raceBestWebSocket(candidates, myGen) {
+  return new Promise((resolve, reject) => {
+    if (myGen !== shareGen) {
+      reject(new Error('连接已取消'));
+      return;
+    }
+    if (!candidates || !candidates.length) {
+      reject(new Error('没有可用的中继节点'));
+      return;
+    }
+    const domestic = candidates.filter((c) => c.domestic);
+    const fallback = candidates.filter((c) => !c.domestic);
+    const firstWave = domestic.length ? domestic : candidates;
+    const secondWave = domestic.length ? fallback : [];
+
+    let settled = false;
+    let pending = candidates.length;
+    let firstWavePending = firstWave.length;
+    let secondStarted = false;
+    let secondTimer = null;
+    const sockets = new Set();
+    const errors = [];
+
+    const cleanupAll = (winnerWS) => {
+      if (secondTimer) {
+        clearTimeout(secondTimer);
+        secondTimer = null;
+      }
+      clearTimeout(totalTimer);
+      if (abortPendingWS === abortRace) abortPendingWS = null;
+      for (const s of sockets) {
+        if (s === winnerWS) continue;
+        s.onopen = s.onmessage = s.onerror = s.onclose = null;
+        try { s.close(1000, 'race_lost'); } catch (_) {}
+      }
+      sockets.clear();
+    };
+
+    const failIfDone = () => {
+      if (settled) return;
+      if (!secondStarted && firstWavePending <= 0 && secondWave.length > 0) {
+        startSecondWave();
+        return;
+      }
+      if (pending <= 0) {
+        settled = true;
+        cleanupAll(null);
+        reject(new Error('所有候选节点均连接失败：' + (errors[0] || '网络不可达')));
+      }
+    };
+
+    const launchCandidate = (cand, isFirstWave) => {
+      if (settled) return;
+      if (myGen !== shareGen) {
+        abortRace();
+        return;
+      }
+      const t0 = Date.now();
+      let ws;
+      try {
+        ws = new WebSocket(cand.url);
+      } catch (err) {
+        errors.push(cand.label + ': ' + err.message);
+        pending--;
+        if (isFirstWave) firstWavePending--;
+        failIfDone();
+        return;
+      }
+      sockets.add(ws);
+      let done = false;
+      const onFail = (reason) => {
+        if (done) return;
+        done = true;
+        sockets.delete(ws);
+        ws.onopen = ws.onerror = ws.onclose = null;
+        try { ws.close(); } catch (_) {}
+        errors.push(cand.label + ': ' + reason);
+        pending--;
+        if (isFirstWave) firstWavePending--;
+        failIfDone();
+      };
+      ws.onopen = () => {
+        if (done) return;
+        done = true;
+        ws.onopen = null;
+        if (settled || myGen !== shareGen) {
+          ws.onerror = ws.onclose = null;
+          try { ws.close(1000, 'race_lost'); } catch (_) {}
+          if (!settled && myGen !== shareGen) abortRace();
+          return;
+        }
+        settled = true;
+        const connectMs = Math.max(1, Date.now() - t0);
+        cleanupAll(ws);
+        resolve({ ws, url: cand.url, label: cand.label, prefix: cand.prefix, connectMs });
+      };
+      ws.onerror = () => onFail('连接失败');
+      ws.onclose = (ev) => onFail('关闭 code=' + ev.code);
+    };
+
+    const startSecondWave = () => {
+      if (secondStarted || settled) return;
+      if (myGen !== shareGen) {
+        abortRace();
+        return;
+      }
+      secondStarted = true;
+      if (secondTimer) {
+        clearTimeout(secondTimer);
+        secondTimer = null;
+      }
+      for (const cand of secondWave) {
+        launchCandidate(cand, false);
+      }
+    };
+
+    const totalTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanupAll(null);
+      reject(new Error('自动选优连接中继超时（请检查网络或手动指定节点）'));
+    }, 15000);
+
+    const abortRace = () => {
+      if (settled) return;
+      settled = true;
+      cleanupAll(null);
+      reject(new Error('连接已取消'));
+    };
+    abortPendingWS = abortRace;
+
+    for (const cand of firstWave) {
+      launchCandidate(cand, true);
+    }
+    if (secondWave.length > 0 && !settled && !secondStarted) {
+      secondTimer = setTimeout(startSecondWave, 500);
+    }
+  });
+}
+
 async function handleStart(msg) {
   const myGen = ++shareGen;
   try {
@@ -224,17 +418,46 @@ async function handleStart(msg) {
       return;
     }
 
-    let wsUrl = String(msg.relay || '').trim();
-    if (!wsUrl) {
-      const cfg = await loadWebConfig();
-      if (cfg && cfg.defaultRelay) {
-        wsUrl = cfg.defaultRelay;
-      }
-    }
-    wsUrl = normalizeWSUrl(wsUrl);
-    emitLog('info', '正在连接中继 ' + wsUrl + ' ...');
+    const rawRelay = String(msg.relay || '').trim();
+    const isAuto = !rawRelay || rawRelay === '__auto__';
+    let ws;
+    let wsUrl = '';
+    let nodeLabel = '';
+    let connectMs = 0;
 
-    const ws = await openWebSocket(wsUrl);
+    if (isAuto) {
+      const cfg = await loadWebConfig();
+      if (myGen !== shareGen) {
+        self.postMessage({ type: 'rpc-res', id: msg.id, data: { ok: false, error: '连接已取消' } });
+        return;
+      }
+      const candidates = buildAutoCandidates(cfg);
+      if (candidates.length > 1) {
+        const names = candidates.filter((c) => c.domestic).map((c) => c.prefix || c.label).join('/');
+        emitLog('info', '正在自动测速选优（国内节点优先：' + (names || '全部节点') + '）...');
+        const picked = await raceBestWebSocket(candidates, myGen);
+        ws = picked.ws;
+        wsUrl = picked.url;
+        nodeLabel = picked.label;
+        connectMs = picked.connectMs;
+        emitLog('info', '已自动接入最快节点 ' + nodeLabel + ' (' + wsUrl + ' · ' + connectMs + ' ms)');
+      } else {
+        const fallbackCand = candidates[0] || { url: normalizeWSUrl(''), label: '当前站点' };
+        wsUrl = fallbackCand.url;
+        nodeLabel = fallbackCand.label;
+        emitLog('info', '正在连接中继 ' + wsUrl + ' ...');
+        const t0 = Date.now();
+        ws = await openWebSocket(wsUrl);
+        connectMs = Math.max(1, Date.now() - t0);
+      }
+    } else {
+      wsUrl = normalizeWSUrl(rawRelay);
+      emitLog('info', '正在连接中继 ' + wsUrl + ' ...');
+      const t0 = Date.now();
+      ws = await openWebSocket(wsUrl);
+      connectMs = Math.max(1, Date.now() - t0);
+    }
+
     if (myGen !== shareGen) {
       try { ws.close(); } catch (_) {}
       self.postMessage({ type: 'rpc-res', id: msg.id, data: { ok: false, error: '连接已取消' } });
@@ -305,8 +528,14 @@ async function handleStart(msg) {
     });
 
     const parsed = JSON.parse(resultJSON);
-    if (parsed.ok && myGen === shareGen && typeof self.ratShareSetPolicy === 'function') {
-      self.ratShareSetPolicy(JSON.stringify(currentPolicy));
+    if (parsed.ok && myGen === shareGen) {
+      if (parsed.result) {
+        if (nodeLabel) parsed.result.node_label = nodeLabel;
+        if (connectMs > 0) parsed.result.connect_ms = connectMs;
+      }
+      if (typeof self.ratShareSetPolicy === 'function') {
+        self.ratShareSetPolicy(JSON.stringify(currentPolicy));
+      }
     }
     self.postMessage({ type: 'rpc-res', id: msg.id, data: parsed });
   } catch (err) {
