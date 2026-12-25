@@ -661,6 +661,7 @@ func (h *Host) OnTransportClosed(reason string) {
 		d.RotateSession(proto.Session{})
 	}
 	h.cancelCategory("webrtc")
+	h.waitMu.Lock()
 	errCh := h.errCh
 	h.waitMu.Unlock()
 	if errCh != nil {

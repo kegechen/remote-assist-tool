@@ -456,4 +456,25 @@ func TestWebShareWebRTCSignalCanceledAndBounded(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("in-flight webrtc_signal was not canceled on peer disconnect")
 	}
+
+	// 3. 底层传输断开（OnTransportClosed）同样应安全取消在途 webrtc_signal 且不触发锁异常
+	help2 := relay.attachHelp(nil)
+	defer help2.Disconnect()
+	if _, err := help2.Connect(ctx, webclient.ConnectRequest{Code: "C5D6E7F8", Server: "wss://relay.test/ws"}); err != nil {
+		t.Fatalf("help2.Connect: %v", err)
+	}
+	go func() {
+		_, _ = help2.CallTool(ctx, "webrtc_signal", json.RawMessage(`{"action":"offer","sdp":"v=0\r\n"}`))
+	}()
+	select {
+	case <-startedCh:
+	case <-ctx.Done():
+		t.Fatal("second webrtc_signal did not start")
+	}
+	share.OnTransportClosed("test transport closed")
+	select {
+	case <-canceledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight webrtc_signal was not canceled on OnTransportClosed")
+	}
 }

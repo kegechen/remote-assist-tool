@@ -1834,7 +1834,7 @@ function rtcDirectOpenDesktopStream(params,signal){
   rtcDirect.reasm=null;
   const sid=++rtcDirect.sidSeq;
   rtcDirect.activeSid=sid;
-  let closed=false,ctrl=null;
+  let closed=false,ctrl=null,dropUntilKey=false;
   const finish=()=>{
     if(closed)return;closed=true;
     if(signal)signal.removeEventListener('abort',onAbort);
@@ -1849,12 +1849,14 @@ function rtcDirectOpenDesktopStream(params,signal){
   const sinkObj={
     push(chunk){
       if(closed||!ctrl)return;
-      // 消费侧背压保护：队列积压达高水位时丢弃非关键帧，超过硬上限连关键帧也丢弃防 OOM。
+      // 消费侧背压保护：队列积压达高水位时丢弃非关键帧并置 dropUntilKey 守护参考链，超过硬上限连关键帧也丢弃防 OOM。
+      const isKey=chunk.byteLength>=11&&(chunk[10]&2)!==0;
       const ds=ctrl.desiredSize;
+      if(dropUntilKey&&!isKey)return;
       if(typeof ds==='number'&&ds<=0){
-        const isKey=chunk.byteLength>=11&&(chunk[10]&2)!==0;
-        if(!isKey||ds<-12*1024*1024)return;
+        if(!isKey||ds<-12*1024*1024){dropUntilKey=true;return}
       }
+      if(isKey)dropUntilKey=false;
       try{ctrl.enqueue(chunk)}catch{}
     },
     close(){if(!closed){finish();if(ctrl){try{ctrl.close()}catch{}}}},
