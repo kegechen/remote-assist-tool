@@ -35,6 +35,8 @@ globalThis.__deskErrText = typeof deskErrText !== 'undefined' ? deskErrText : nu
 globalThis.__deskInputUnknown = typeof deskInputUnknown !== 'undefined' ? deskInputUnknown : null;
 globalThis.__deskFlush = typeof deskFlush !== 'undefined' ? deskFlush : null;
 globalThis.__deskLevelNext = typeof deskLevelNext !== 'undefined' ? deskLevelNext : null;
+globalThis.__setPeerHandshakeReadOnly = typeof setPeerHandshakeReadOnly !== 'undefined' ? setPeerHandshakeReadOnly : null;
+globalThis.__resetRemoteState = typeof resetRemoteState !== 'undefined' ? resetRemoteState : null;
 globalThis.__setPeer = function (h) { peerHost = h; connected = true; };
 `)
 
@@ -198,6 +200,32 @@ desk.queue.push({ type: 'key_down', key: 'q' }, { type: 'key_up', key: 'q' }, { 
 await globalThis.__deskFlush();
 need(toastShown(), '带 conn_lost 的失败应弹提示');
 need(desk.queue.length === 0, '带 conn_lost 时应停发，不依赖文案匹配，实际: ' + JSON.stringify(desk.queue));
+
+// 7) 对端无操控权限（如手机未开启无障碍）：握手阶段与运行期 desktop_readonly 均必须禁用并取消勾选 #deskCtl。
+const ctl = q('#deskCtl');
+ctl.checked = true;
+ctl.disabled = false;
+ctl.parentElement = { title: '' };
+globalThis.__setPeerHandshakeReadOnly(true);
+need(ctl.checked === false && ctl.disabled === true, '握手 desktop_readonly=true 时必须取消勾选并禁用 #deskCtl');
+globalThis.__setPeerHandshakeReadOnly(false);
+need(ctl.disabled === false && ctl.checked === true, '恢复支持操控的对端时应重新启用 #deskCtl');
+
+globalThis.fetch = async (p, opts) => {
+  if (p === '/api/desktop/input') return { ok: true, json: async () => ({ ok: false, error: 'permission denied: desktop_readonly 手机端未开启无障碍远程触控（当前仅支持看屏）' }) };
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+resetToast();
+desk.queue.length = 0;
+desk.queue.push({ type: 'down', x: 0.5, y: 0.5, button: 'left' }, { type: 'up', x: 0.5, y: 0.5, button: 'left' });
+await globalThis.__deskFlush();
+need(ctl.checked === false && ctl.disabled === true, '运行期收到 desktop_readonly 必须取消勾选并禁用 #deskCtl');
+need(toastShown() && q('#deskToast').textContent.indexOf('无障碍') >= 0, 'desktop_readonly 应给出中文只看提示');
+need(desk.queue.length === 0, 'desktop_readonly 应清空队列且不重试，实际: ' + JSON.stringify(desk.queue));
+globalThis.__setPeerHandshakeReadOnly(false);
+need(ctl.disabled === true, '运行期锁定只读后，状态轮询 desktop_readonly=false 不应误解锁 #deskCtl');
+globalThis.__resetRemoteState();
+need(ctl.disabled === false && ctl.checked === true, '断开重置后应恢复 #deskCtl 可用状态');
 
 if (fail) process.exit(1);
 say('DESK INPUT OK');

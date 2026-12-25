@@ -52,9 +52,10 @@ type ConnectResult struct {
 	PeerHost     string `json:"peer_host"`
 	PeerVersion  string `json:"peer_version"`
 	HelpVersion  string `json:"help_version"`
-	ProtoVersion string `json:"proto_version"`
-	Datagram     bool   `json:"datagram"`
-	P2P          bool   `json:"p2p"`
+	ProtoVersion    string `json:"proto_version"`
+	Datagram        bool   `json:"datagram"`
+	DesktopReadOnly bool   `json:"desktop_readonly,omitempty"`
+	P2P             bool   `json:"p2p"`
 	P2PPath      string `json:"p2p_path"`
 	Warning      string `json:"warning,omitempty"`
 	Fallback     bool   `json:"fallback,omitempty"`
@@ -91,6 +92,7 @@ type StatusSnapshot struct {
 	P2PPath          string `json:"p2p_path"`
 	ProtoVersion     string `json:"proto_version"`
 	Datagram         bool   `json:"datagram"`
+	DesktopReadOnly  bool   `json:"desktop_readonly,omitempty"`
 	Mode             string `json:"mode"`
 	ConnectedSeconds int64  `json:"connected_seconds,omitempty"`
 	LatencyMs        *int64 `json:"latency_ms,omitempty"`
@@ -135,10 +137,11 @@ type Client struct {
 	bridge      *mcp.Bridge
 	sessionID   string
 	server      string
-	peerHost    string
-	peerVersion string
-	protoVer    string
-	connectedAt time.Time
+	peerHost        string
+	peerVersion     string
+	protoVer        string
+	desktopReadOnly bool
+	connectedAt     time.Time
 	hbCancel    context.CancelFunc
 
 	// 握手阶段同步接收通道（连接建立后置 nil）
@@ -291,6 +294,7 @@ func (c *Client) Connect(ctx context.Context, req ConnectRequest) (*ConnectResul
 	c.peerHost = joinResp.PeerHost
 	c.peerVersion = joinResp.PeerVersion
 	c.protoVer = sess.Version
+	c.desktopReadOnly = sess.PeerInputDisabled
 	c.connectedAt = time.Now()
 	c.hbCancel = hbCancel
 	c.mu.Unlock()
@@ -305,9 +309,10 @@ func (c *Client) Connect(ctx context.Context, req ConnectRequest) (*ConnectResul
 		PeerHost:     joinResp.PeerHost,
 		PeerVersion:  joinResp.PeerVersion,
 		HelpVersion:  helpVer,
-		ProtoVersion: sess.Version,
-		Datagram:     false,
-		P2P:          false,
+		ProtoVersion:    sess.Version,
+		Datagram:        false,
+		DesktopReadOnly: sess.PeerInputDisabled,
+		P2P:             false,
 		P2PPath:      "",
 		Fallback:     sess.Version == proto.ToolProtocolVersionV1 && req.AllowLegacy,
 	}
@@ -359,11 +364,12 @@ func (c *Client) handshakeTool(
 	}
 
 	return proto.Session{
-		Key:          proto.DeriveSessionKey(code, ack.NonceB64, hello.NonceB64, ver),
-		Version:      ver,
-		StreamLanes:  proto.HasCapability(ack.Capabilities, proto.CapStreamLanes),
-		DeskCursor:   proto.HasCapability(ack.Capabilities, proto.CapDeskCursor),
-		DeskDatagram: false,
+		Key:               proto.DeriveSessionKey(code, ack.NonceB64, hello.NonceB64, ver),
+		Version:           ver,
+		StreamLanes:       proto.HasCapability(ack.Capabilities, proto.CapStreamLanes),
+		DeskCursor:        proto.HasCapability(ack.Capabilities, proto.CapDeskCursor),
+		DeskDatagram:      false,
+		PeerInputDisabled: len(ack.Capabilities) > 0 && !proto.HasCapability(ack.Capabilities, "input"),
 	}, nil
 }
 
@@ -615,9 +621,10 @@ func (c *Client) Status(ctx context.Context, probe bool) StatusSnapshot {
 		WebUIVersion: version.Info() + "-web",
 		P2P:          false,
 		P2PPath:      "",
-		ProtoVersion: c.protoVer,
-		Datagram:     false,
-		Mode:         "web-wasm",
+		ProtoVersion:    c.protoVer,
+		Datagram:        false,
+		DesktopReadOnly: c.desktopReadOnly,
+		Mode:            "web-wasm",
 	}
 	if c.connected && !c.connectedAt.IsZero() {
 		snap.ConnectedSeconds = int64(time.Since(c.connectedAt).Seconds())

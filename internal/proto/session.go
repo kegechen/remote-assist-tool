@@ -32,6 +32,10 @@ type Session struct {
 	// （SessionReady/JoinResponse.Datagram，要求两端连接都是支持 RFC 9221 的 QUIC），由两端在
 	// 握手完成处用 DeskDatagramNegotiated 算出。零值 false 即走现有可靠 JSON 流。
 	DeskDatagram bool
+	// PeerInputDisabled 对端在 HelloAck 中显式通告了非空能力集且不包含 "input"
+	// （如浏览器共享模式或未开启无障碍服务的 Android 共享端）。
+	// 零值 false 表示允许（或老版本未通告能力集），保持向后兼容。
+	PeerInputDisabled bool
 }
 
 // ProtoV3 报告协商出的工具协议版本是否是 v3（数据报语义的前提之一）。

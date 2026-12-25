@@ -344,6 +344,7 @@ func (s *Server) setLiveTarget(code, server string, meta connectMetadata) {
 		s.sessionID = meta.SessionID
 	}
 	s.datagram = meta.Datagram
+	s.desktopReadOnly = meta.DesktopReadOnly
 	s.connected = true
 }
 

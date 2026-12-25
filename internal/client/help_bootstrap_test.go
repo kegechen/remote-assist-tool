@@ -186,3 +186,49 @@ func TestReconnectSkipsDialWhenCancelled(t *testing.T) {
 		t.Fatalf("ctx 已取消应直接返回 context.Canceled，实际: %v", err)
 	}
 }
+
+func TestSessionFromAckPeerInputDisabled(t *testing.T) {
+	h := &HelpMode{code: "B2C4D6E8", minProto: proto.ToolProtocolVersionV1}
+	hello := proto.NewHello(proto.ToolProtocolVersionV1)
+
+	// 1. 显式通告非空能力集且不含 input → 只看不控
+	sessRO, err := h.sessionFromAck(proto.HelloAck{
+		Version:      proto.ToolProtocolVersionV2,
+		Accept:       true,
+		NonceB64:     proto.NewNonceB64(),
+		Capabilities: []string{"screen_capture", "desktop_stream"},
+	}, hello)
+	if err != nil {
+		t.Fatalf("sessionFromAck readonly: %v", err)
+	}
+	if !sessRO.PeerInputDisabled {
+		t.Fatal("能力集不含 input 时 PeerInputDisabled 应为 true")
+	}
+
+	// 2. 能力集包含 input → 允许操控
+	sessRW, err := h.sessionFromAck(proto.HelloAck{
+		Version:      proto.ToolProtocolVersionV2,
+		Accept:       true,
+		NonceB64:     proto.NewNonceB64(),
+		Capabilities: []string{"screen_capture", "desktop_stream", "input"},
+	}, hello)
+	if err != nil {
+		t.Fatalf("sessionFromAck rw: %v", err)
+	}
+	if sessRW.PeerInputDisabled {
+		t.Fatal("能力集含 input 时 PeerInputDisabled 应为 false")
+	}
+
+	// 3. 老版本空能力集 → 向后兼容默认允许
+	sessLegacy, err := h.sessionFromAck(proto.HelloAck{
+		Version:  proto.ToolProtocolVersionV1,
+		Accept:   true,
+		NonceB64: proto.NewNonceB64(),
+	}, hello)
+	if err != nil {
+		t.Fatalf("sessionFromAck legacy: %v", err)
+	}
+	if sessLegacy.PeerInputDisabled {
+		t.Fatal("老版本空能力集时 PeerInputDisabled 应为 false")
+	}
+}

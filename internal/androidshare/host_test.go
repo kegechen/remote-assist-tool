@@ -519,3 +519,51 @@ func TestExtractActiveCandidatesHonorsWeightAndDefaultPrefix(t *testing.T) {
 		t.Fatalf("expected non-default nodes staggered >=250ms under prefer-default, got %+v", cands)
 	}
 }
+
+func TestHandleToolHelloAdvertisesInputOnlyWhenControlEnabled(t *testing.T) {
+	check := func(controlEnabled bool) bool {
+		t.Helper()
+		var gotAck proto.HelloAck
+		var got bool
+		conn := newMemRelayConn(func(msg *proto.Message) {
+			if msg.Type == proto.MsgToolHelloAck {
+				_ = proto.DecodePayload(msg, &gotAck)
+				got = true
+			}
+		})
+		defer conn.Close()
+
+		h := NewHost(Config{
+			DataDir:  t.TempDir(),
+			FileRoot: t.TempDir(),
+			Policy: Policy{
+				ScreenEnabled:  true,
+				ControlEnabled: controlEnabled,
+			},
+		}, &fakeCallbacks{}, nil)
+		h.mu.Lock()
+		h.code = "B2C4D6E8"
+		h.mu.Unlock()
+		defer h.stopDaemon()
+
+		hello := proto.NewHello("")
+		helloMsg, err := proto.NewMessage(proto.MsgToolHello, &hello)
+		if err != nil {
+			t.Fatalf("build hello msg: %v", err)
+		}
+		if _, err := h.handleToolHello(context.Background(), conn, helloMsg); err != nil {
+			t.Fatalf("handleToolHello(control=%v): %v", controlEnabled, err)
+		}
+		if !got || !gotAck.Accept {
+			t.Fatalf("expected accepted HelloAck, got=%v ack=%+v", got, gotAck)
+		}
+		return proto.HasCapability(gotAck.Capabilities, "input")
+	}
+
+	if check(false) {
+		t.Fatal("ControlEnabled=false 时 HelloAck 不得通告 input 能力")
+	}
+	if !check(true) {
+		t.Fatal("ControlEnabled=true 时 HelloAck 应通告 input 能力")
+	}
+}

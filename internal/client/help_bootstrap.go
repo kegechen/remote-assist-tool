@@ -376,8 +376,11 @@ type connectResult struct {
 	ProtoVersion string `json:"proto_version,omitempty"`
 	// Datagram 会话是否协商到桌面流数据报（工具协议 v3 + 双方能力位 + relay 2.0 会话级
 	// 数据报可用）。前端据此选自动帧率上限：有数据报用刷新率（≤60），没有则按可靠流 30。
-	Datagram bool   `json:"datagram,omitempty"`
-	Warning  string `json:"warning,omitempty"`
+	Datagram bool `json:"datagram,omitempty"`
+	// DesktopReadOnly 对端明确通告当前不支持远程操控（例如手机未开启无障碍或浏览器共享模式），
+	// 控制端前端据此默认禁用「允许操控」开关（仅支持看屏）。
+	DesktopReadOnly bool   `json:"desktop_readonly,omitempty"`
+	Warning         string `json:"warning,omitempty"`
 	// UpdateNotice / PeerUpdateNotice 本机 / 被协助端版本落后于 relay 下发的最新版本时给出，
 	// 附带按各自平台展开的下载链接。只是建议，连接照常可用；同 Warning，放进结果才能让
 	// AI 转告用户。
@@ -710,14 +713,15 @@ func (b *HelpMCPBootstrap) connectLocked(ctx context.Context, a connectArgs, fro
 	// P2P 起始为 false：连接先在 relay 上可用，升级成功后由 upgradeToP2P 回填
 	// b.activeResult.P2P，重复 connect 走幂等复用路径即可读到最新状态。
 	result := connectResult{
-		Connected:    true,
-		SessionID:    resp.SessionID,
-		Server:       target.Server,
-		PeerVersion:  resp.PeerVersion,
-		PeerHost:     resp.PeerHost,
-		HelpVersion:  version.Info(),
-		ProtoVersion: sess.Version,
-		Datagram:     sess.DeskDatagram,
+		Connected:       true,
+		SessionID:       resp.SessionID,
+		Server:          target.Server,
+		PeerVersion:     resp.PeerVersion,
+		PeerHost:        resp.PeerHost,
+		HelpVersion:     version.Info(),
+		ProtoVersion:    sess.Version,
+		Datagram:        sess.DeskDatagram,
+		DesktopReadOnly: sess.PeerInputDisabled,
 	}
 	if sess.Version == proto.ToolProtocolVersionV1 {
 		result.Warning = v1CompatWarning
@@ -1077,6 +1081,11 @@ func (b *HelpMCPBootstrap) downgradeToRelay(
 			return
 		}
 		bridge.SwapConn(h.client, newSess)
+		b.mu.Lock()
+		if b.help == h {
+			b.activeResult.DesktopReadOnly = newSess.PeerInputDisabled
+		}
+		b.mu.Unlock()
 		if h.dgramMux != nil {
 			h.dgramMux.SetP2P(nil)
 		}

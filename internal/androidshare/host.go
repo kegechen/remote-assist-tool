@@ -262,12 +262,7 @@ type Host struct {
 	streamGenSeq uint64
 	activeStream *activeDesktopStream
 
-	adb        *ADBManager
-	adbPtrMu   sync.Mutex
-	adbHasDown bool
-	adbDownX   int
-	adbDownY   int
-	adbDownAt  time.Time
+	adb *ADBManager
 }
 
 // NewHost 创建 Android 共享宿主实例。dialer 传 nil 时使用默认自动选节点拨号器。
@@ -378,11 +373,9 @@ func (h *Host) SetPolicy(p Policy) {
 	h.policyMu.Unlock()
 
 	if prev.ScreenEnabled && !p.ScreenEnabled {
-		h.resetADBPointerState()
 		h.cancelCallsByCategory("screen")
 		h.cancelCallsByCategory("control")
 	} else if prev.ControlEnabled && !p.ControlEnabled {
-		h.resetADBPointerState()
 		h.cancelCallsByCategory("control")
 	}
 	if prev.FilesEnabled && !p.FilesEnabled {
@@ -930,7 +923,6 @@ func (h *Host) serveConnection(ctx context.Context) (registered bool, retErr err
 				}
 				h.mu.Unlock()
 				h.p2pMu.Unlock()
-				h.resetADBPointerState()
 				h.cancelAllCalls()
 				h.emitEvent("peer_left", map[string]any{"reason": reason})
 				h.emitState("waiting", "")
@@ -985,7 +977,6 @@ func (h *Host) handleToolHello(ctx context.Context, conn RelayConn, msg *proto.M
 	caps := []string{
 		"screen_capture",
 		"desktop_stream",
-		"input",
 		"list_dir",
 		"stat",
 		"glob",
@@ -1001,6 +992,9 @@ func (h *Host) handleToolHello(ctx context.Context, conn RelayConn, msg *proto.M
 		"pty_close",
 		"process_list",
 		"process_kill",
+	}
+	if h.Policy().ControlEnabled {
+		caps = append(caps, "input")
 	}
 	useDgram := relayDgram && conn.SupportsDatagram() &&
 		proto.HasCapability(hello.Capabilities, proto.CapDeskDatagram) &&
@@ -1770,12 +1764,7 @@ func (t *androidInputTool) Run(ctx context.Context, raw json.RawMessage, _ agent
 	applied, err := t.h.cb.OnDesktopInput(string(evBytes), sw, sh)
 	if err != nil {
 		if isAccessibilityUnavailableErr(err) {
-			if adb := t.h.adbClient(); adb != nil {
-				adbApplied, adbErr := t.h.applyInputViaADB(callCtx, adb, a.Events, sw, sh)
-				if adbErr == nil {
-					return json.Marshal(tools.InputResult{Applied: adbApplied})
-				}
-			}
+			return nil, errors.New("permission denied: desktop_readonly 手机端未开启无障碍远程触控（当前仅支持看屏）")
 		}
 		return nil, err
 	}

@@ -271,5 +271,7 @@ func (h *HelpMode) sessionFromAck(ack proto.HelloAck, hello proto.Hello) (proto.
 		// 桌面流数据报：v3 + 本端 Hello 实际声明 + 对端能力位 + relay 会话数据报可用（JoinResponse.Datagram）。
 		DeskDatagram: proto.HasCapability(hello.Capabilities, proto.CapDeskDatagram) &&
 			proto.DeskDatagramNegotiated(version, ack.Capabilities, h.relayDgram.Load()),
+		// 仅当对端显式通告了非空能力集且不包含 "input" 时，判定为只看不可控；老版本空能力集仍默认允许。
+		PeerInputDisabled: len(ack.Capabilities) > 0 && !proto.HasCapability(ack.Capabilities, "input"),
 	}, nil
 }

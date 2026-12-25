@@ -408,6 +408,8 @@ body.log-resizing{user-select:none;cursor:row-resize}
 #deskCtl::after{content:"";position:absolute;left:2px;top:2px;width:11px;height:11px;border-radius:50%;background:var(--muted);transition:transform .15s,background .15s}
 #deskCtl:checked{background:var(--accent);border-color:transparent}
 #deskCtl:checked::after{transform:translateX(13px);background:var(--accent-ink)}
+#deskCtl:disabled{opacity:.45;cursor:not-allowed}
+.dk-sw:has(#deskCtl:disabled){opacity:.65;cursor:not-allowed}
 /* 画面区：纯色底，不叠任何 blur，无内边距与圆角，最大化展示远端桌面空间 */
 #desk-view{position:relative;flex:1;min-height:0;overflow:auto;background:var(--well);display:flex;padding:0}
 #deskStage{position:relative;margin:auto;flex:none;line-height:0}
@@ -660,6 +662,7 @@ async function refreshProto(){
   if(r.peer_host){peerHost=r.peer_host;const w=$('#deskWho');if(w)w.textContent=peerHost.split(' ')[0]}
   if(r.peer_version)peerVersion=r.peer_version;
   updatePeerWebShare(isWebSharePeer(peerHost,peerVersion));
+  if(typeof r.desktop_readonly==='boolean')setPeerHandshakeReadOnly(r.desktop_readonly);
   if(r.webui_version||r.help_version||r.cli_version)renderVersionBadge(r.webui_version,r.help_version||r.cli_version);
   if(typeof r.latency_ms==='number')desk.rtt=r.latency_ms;
   if(r.proto_version){protoLegacy=String(r.proto_version)==='1';setCompat(protoLegacy)}
@@ -905,7 +908,11 @@ async function doConnect(allowLegacy){
     const d=parseMCP(r.result);
     protoLegacy=String(d.proto_version||'')==='1';
     protoDatagram=!!d.datagram;
+    peerRuntimeReadOnly=false;
+    peerRuntimeReadOnlyReason='';
+    peerHandshakeReadOnly=!!d.desktop_readonly;
     updatePeerWebShare(isWebSharePeer(d.peer_host,d.peer_version));
+    syncDeskCtlGate();
     setStatus(true,'已连接');setUpgradeInfo(d);loadDrives();
     if(peerWebShare){
       openDesk();
@@ -958,6 +965,7 @@ function resetRemoteState(){
   driveLoadGeneration++;
   for(const k in treeCache)delete treeCache[k];
   remoteOS='';protoLegacy=false;protoDatagram=false;
+  peerHandshakeReadOnly=false;peerRuntimeReadOnly=false;peerRuntimeReadOnlyReason='';
   updatePeerWebShare(false);
   $('#treePath').value='';
   peerVersion='';helpVersion='';peerHost='';deskLockUnavailable=false;$('#upgrade-notice').style.display='none';$('#upgrade-notice').className='';
@@ -1512,13 +1520,50 @@ function termInterrupt(){
   termAbort.abort(); // 断开 /api/exec/stream：GUI 侧取消 → MCP cancelled → 隧道 ToolCancel → 远端杀进程树
 }
 let peerWebShare=false;
+let peerHandshakeReadOnly=false;
+let peerRuntimeReadOnly=false;
+let peerRuntimeReadOnlyReason='';
 function isWebSharePeer(host,ver){
   const h=String(host||'').toLowerCase(),v=String(ver||'').toLowerCase();
   return v.includes('webshare')||h.startsWith('webshare@');
 }
+function isDeskReadOnlyErr(e){
+  const s=String(e||'');
+  return s.indexOf('desktop_readonly')>=0||s.indexOf('a11y_disabled')>=0;
+}
+function syncDeskCtlGate(){
+  const ctl=$('#deskCtl');
+  if(!ctl)return;
+  const locked=peerWebShare||peerHandshakeReadOnly||peerRuntimeReadOnly;
+  if(locked){
+    const changed=ctl.checked||!ctl.disabled;
+    ctl.checked=false;
+    ctl.disabled=true;
+    if(ctl.parentElement){
+      ctl.parentElement.title=peerWebShare
+        ?'浏览器共享模式仅支持查看屏幕，不支持远程键鼠操控'
+        :(peerRuntimeReadOnlyReason||'对端未开启操控权限（如手机未开启无障碍），当前仅支持看屏');
+    }
+    if(changed&&typeof ctl.dispatchEvent==='function')ctl.dispatchEvent(new Event('change'));
+  }else if(ctl.disabled){
+    ctl.disabled=false;
+    ctl.checked=true;
+    if(ctl.parentElement)ctl.parentElement.title='关闭后只看画面，不向对端发送鼠标键盘';
+    if(typeof ctl.dispatchEvent==='function')ctl.dispatchEvent(new Event('change'));
+  }
+}
+function setPeerHandshakeReadOnly(on){
+  peerHandshakeReadOnly=!!on;
+  syncDeskCtlGate();
+}
+function lockDeskControlReadOnly(reason){
+  peerRuntimeReadOnly=true;
+  if(reason)peerRuntimeReadOnlyReason=String(reason);
+  syncDeskCtlGate();
+}
 function updatePeerWebShare(on){
   peerWebShare=!!on;
-  const inp=$('#termInput'),st=$('#term-state'),bp=$('#btnProc'),ctl=$('#deskCtl');
+  const inp=$('#termInput'),st=$('#term-state'),bp=$('#btnProc');
   if(inp){
     inp.disabled=peerWebShare;
     inp.placeholder=peerWebShare?'当前为浏览器共享模式，不支持终端命令':'';
@@ -1529,20 +1574,7 @@ function updatePeerWebShare(on){
     bp.disabled=peerWebShare;
     bp.title=peerWebShare?'当前为浏览器共享模式，不支持进程管理':'';
   }
-  if(ctl){
-    if(peerWebShare){
-      const changed=ctl.checked||!ctl.disabled;
-      ctl.checked=false;
-      ctl.disabled=true;
-      if(ctl.parentElement)ctl.parentElement.title='浏览器共享模式仅支持查看屏幕，不支持远程键鼠操控';
-      if(changed)ctl.dispatchEvent(new Event('change'));
-    }else if(ctl.disabled){
-      ctl.disabled=false;
-      ctl.checked=true;
-      if(ctl.parentElement)ctl.parentElement.title='关闭后只看画面，不向对端发送鼠标键盘';
-      ctl.dispatchEvent(new Event('change'));
-    }
-  }
+  syncDeskCtlGate();
 }
 // 连接成功后自动“进入 shell”：探测远端 OS/用户/主机/目录并打印欢迎信息
 async function termOnConnected(){
@@ -2712,6 +2744,7 @@ function deskInputUnknown(s){
 }
 function deskErrText(e){
   const s=String(e||'');
+  if(s.indexOf('desktop_readonly')>=0||s.indexOf('a11y_disabled')>=0)return '对端未开启操控权限（如手机未开启无障碍或关闭了触控开关），当前仅支持看屏；开启后请重新连接';
   if(s.indexOf('desktop_disabled')>=0)return peerWebShare?'对端尚未开启屏幕共享：请让对端在浏览器共享页点击「共享屏幕 / 窗口」或「共享摄像头」':'对端未启用远程桌面：请让对端用 share --enable-desktop 重新启动';
   if(s.indexOf('desktop_unsupported')>=0)return peerWebShare?'当前为浏览器共享模式：仅支持查看屏幕，不支持远程键鼠操控':'对端系统暂不支持远程桌面';
   if(s.indexOf('window_unsupported')>=0)return '对端系统暂不支持窗口枚举/聚焦（仅 Windows 与 Linux X11 支持）';
@@ -3811,6 +3844,11 @@ function deskReleaseAllInputs(){
     for(const k of mods)rel.push({type:'key_up',key:k});
   }
   if(rel.length){
+    // 对端已进入只读锁定态时仅清空本地按下态，不再向只读对端发送注定失败的释放包。
+    if(peerWebShare||peerHandshakeReadOnly||peerRuntimeReadOnly){
+      desk.lastReleaseEvs=null;
+      return;
+    }
     // 保留最近一次尚未确认送达的抬起批次：若页面随即关闭导致 blur 触发的普通 fetch 被中止，
     // pagehide 可借此通过 keepalive:true 兜底重发。
     desk.lastReleaseEvs=rel.slice();
@@ -3933,6 +3971,10 @@ async function deskCombo(id){
         deskLockUnavailable=true;deskKeysRender();
         deskToast('对端系统不支持远程锁屏（Windows 走 LockWorkStation，macOS 用 Ctrl+Cmd+Q）',8000);return false;
       }
+      if(isDeskReadOnlyErr(r.error)){
+        lockDeskControlReadOnly(deskErrText(r.error));
+        deskToast(deskErrText(r.error));return false;
+      }
       deskToast('快捷键发送失败：'+deskErrText(r.error));return false;
     }
     return true;
@@ -3990,11 +4032,21 @@ async function deskFlush(){
       const r=await api('/api/desktop/input',args);
       // 早先批次迟到的明确失败：只提示一次，不影响本批结论，也不动队列。
       // 成功、丢弃、失败三种响应都可能带着它，所以先处理再分支。
-      if(r.notice)deskToast(deskErrText(r.notice));
+      if(r.notice){
+        if(isDeskReadOnlyErr(r.notice))lockDeskControlReadOnly(deskErrText(r.notice));
+        deskToast(deskErrText(r.notice));
+      }
       if(r.ok){
         desk.flushRetries=0;
         if(!desk.queue.length)desk.lastReleaseEvs=null;
         continue;
+      }
+      if(isDeskReadOnlyErr(r.error)){
+        lockDeskControlReadOnly(deskErrText(r.error));
+        deskToast(deskErrText(r.error));
+        desk.queue=[];
+        desk.lastReleaseEvs=null;
+        break;
       }
       // 后端显式标记连接已断时按确定失败处理：不依赖错误文案匹配，文案改了也不会静默。
       const unk=!r.conn_lost&&deskInputUnknown(r.error);

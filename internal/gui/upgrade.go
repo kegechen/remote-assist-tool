@@ -39,6 +39,8 @@ type connectMetadata struct {
 	ProtoVersion string `json:"proto_version"`
 	// Datagram 会话是否协商到桌面流数据报（v3 + relay 2.0 可用）。前端据此决定自动帧率上限。
 	Datagram bool `json:"datagram"`
+	// DesktopReadOnly 对端明确不支持远程操控（握手能力集未包含 input）。
+	DesktopReadOnly bool `json:"desktop_readonly"`
 }
 
 type remoteExecResult struct {
@@ -103,6 +105,7 @@ func (s *Server) recordConnectMetadata(raw json.RawMessage, code, server string,
 	s.p2pPath = meta.P2PPath
 	s.protoVersion = meta.ProtoVersion
 	s.datagram = meta.Datagram
+	s.desktopReadOnly = meta.DesktopReadOnly
 	s.connectedAt = time.Now()
 }
 
@@ -684,6 +687,7 @@ func (s *Server) markConnectionLost(client *MCPClient) bool {
 	s.p2pPath = ""
 	s.protoVersion = ""
 	s.datagram = false
+	s.desktopReadOnly = false
 	s.connectedAt = time.Time{}
 	s.mu.Unlock()
 	s.broadcast("event: lost\n")

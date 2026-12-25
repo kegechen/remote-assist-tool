@@ -60,6 +60,7 @@ type Server struct {
 	lastMinProto      string // 经降级/用户确认以 v1 连上时为 "1"；自动重连必须沿用，否则断线重连会退回默认值被拒
 	protoVersion      string
 	datagram          bool // 桌面流数据报是否协商成功（来自 connect 元数据）
+	desktopReadOnly   bool // 对端明确通告不支持远程操控（无 "input" 能力）
 	peerVersion       string
 	helpVersion       string
 	peerHost          string
@@ -627,9 +628,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"ok": connected, "connected": connected, "server": s.effectiveSrv, "default_server": s.defaultServer, "session_id": s.sessionID,
 		"peer_host": s.peerHost, "peer_version": s.peerVersion, "help_version": s.helpVersion, "cli_version": cliVer,
 		"webui_version": version.Info(), "p2p": s.p2p,
-		"p2p_path":      s.p2pPath,
-		"proto_version": s.protoVersion,
-		"datagram":      s.datagram,
+		"p2p_path":         s.p2pPath,
+		"proto_version":    s.protoVersion,
+		"datagram":         s.datagram,
+		"desktop_readonly": s.desktopReadOnly,
 	}
 	if !s.connectedAt.IsZero() {
 		result["connected_seconds"] = int64(time.Since(s.connectedAt).Seconds())
@@ -889,6 +891,7 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 		s.p2pPath = ""
 		s.protoVersion = ""
 		s.datagram = false
+		s.desktopReadOnly = false
 		s.connectedAt = time.Time{}
 	}
 	s.mu.Unlock()

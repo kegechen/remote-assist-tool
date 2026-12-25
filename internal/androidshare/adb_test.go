@@ -344,7 +344,7 @@ func TestHostADBElevatedExecPTYProcessAndInputFallback(t *testing.T) {
 		t.Fatalf("missing ADB PTY interactions in output: %q", allOut)
 	}
 
-	// 4. 无障碍未开启时，input 自动兜底走 ADB input tap/keyevent
+	// 4. 无障碍未开启时，即使无线 ADB 已连接也必须严格拒绝操控（只看不控），不得走 ADB 兜底注入
 	inArgs, _ := json.Marshal(tools.InputArgs{
 		Events: []tools.InputEvent{
 			{Type: "click", X: 0.5, Y: 0.5, Button: "left"},
@@ -352,50 +352,20 @@ func TestHostADBElevatedExecPTYProcessAndInputFallback(t *testing.T) {
 		},
 	})
 	respIn := dispatch("input", inArgs, nil)
-	if !respIn.OK {
-		t.Fatalf("input fallback via ADB failed: %s %s", respIn.ErrorCode, respIn.ErrorMsg)
+	if respIn.OK {
+		t.Fatalf("expected input to be rejected when accessibility is disabled, got OK")
 	}
-	var inRes tools.InputResult
-	_ = json.Unmarshal(respIn.ResultJSON, &inRes)
-	if inRes.Applied != 2 {
-		t.Fatalf("expected 2 applied events, got %+v", inRes)
+	if !strings.Contains(respIn.ErrorMsg, "desktop_readonly") {
+		t.Fatalf("expected desktop_readonly error, got code=%q msg=%q", respIn.ErrorCode, respIn.ErrorMsg)
 	}
 	cmdMu.Lock()
-	foundInput := false
 	for _, c := range *executed {
-		if strings.Contains(c, "input tap 540 1200") && strings.Contains(c, "input keyevent 4") {
-			foundInput = true
+		if strings.Contains(c, "input tap") || strings.Contains(c, "input swipe") || strings.Contains(c, "input keyevent") {
+			cmdMu.Unlock()
+			t.Fatalf("unexpected ADB input command when accessibility is disabled: %q", c)
 		}
 	}
 	cmdMu.Unlock()
-	if !foundInput {
-		t.Fatalf("expected ADB input commands, got %v", *executed)
-	}
-
-	// 4.5 跨批次 down / up 拖拽应保持按下状态并生成 input swipe
-	downArgs, _ := json.Marshal(tools.InputArgs{
-		Events: []tools.InputEvent{{Type: "down", X: 0.2, Y: 0.2, Button: "left"}},
-	})
-	if r := dispatch("input", downArgs, nil); !r.OK {
-		t.Fatalf("cross-batch down failed: %s %s", r.ErrorCode, r.ErrorMsg)
-	}
-	upArgs, _ := json.Marshal(tools.InputArgs{
-		Events: []tools.InputEvent{{Type: "up", X: 0.8, Y: 0.6, Button: "left"}},
-	})
-	if r := dispatch("input", upArgs, nil); !r.OK {
-		t.Fatalf("cross-batch up failed: %s %s", r.ErrorCode, r.ErrorMsg)
-	}
-	cmdMu.Lock()
-	foundSwipe := false
-	for _, c := range *executed {
-		if strings.Contains(c, "input swipe 216 480 864 1440") {
-			foundSwipe = true
-		}
-	}
-	cmdMu.Unlock()
-	if !foundSwipe {
-		t.Fatalf("expected cross-batch ADB swipe command, got %v", *executed)
-	}
 
 	// 5. 关闭 ExecEnabled 后即使 ADB 已连接也必须被策略拦截
 	h.SetPolicy(Policy{ScreenEnabled: true, ControlEnabled: false, ExecEnabled: false, AllowPTY: false})

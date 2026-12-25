@@ -16,12 +16,12 @@ import (
 )
 
 func TestDecodeConnectMetadataFromMCPEnvelope(t *testing.T) {
-	raw := json.RawMessage(`{"content":[{"type":"text","text":"{\"connected\":true,\"peer_version\":\"0.0.5\",\"help_version\":\"0.0.6-7-gabc\",\"server\":\"relay:8443\",\"p2p\":true}"}]}`)
+	raw := json.RawMessage(`{"content":[{"type":"text","text":"{\"connected\":true,\"peer_version\":\"0.0.5\",\"help_version\":\"0.0.6-7-gabc\",\"server\":\"relay:8443\",\"p2p\":true,\"desktop_readonly\":true}"}]}`)
 	got, err := decodeConnectMetadata(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.Connected || got.PeerVersion != "0.0.5" || got.HelpVersion != "0.0.6-7-gabc" || got.Server != "relay:8443" || !got.P2P {
+	if !got.Connected || got.PeerVersion != "0.0.5" || got.HelpVersion != "0.0.6-7-gabc" || got.Server != "relay:8443" || !got.P2P || !got.DesktopReadOnly {
 		t.Fatalf("unexpected metadata: %+v", got)
 	}
 }
