@@ -59,6 +59,10 @@ func (jniCallbacks) OnRequestKeyframe() {
 	C.jni_request_keyframe()
 }
 
+func (jniCallbacks) OnSetVideoBitrate(bitrateBps int) {
+	C.jni_set_video_bitrate(C.int(bitrateBps))
+}
+
 func (jniCallbacks) OnScreenCapture(maxWidth, quality int) (*androidshare.ScreenCaptureFrame, error) {
 	var (
 		outBuf    *C.uint8_t

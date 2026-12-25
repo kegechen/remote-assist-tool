@@ -23,6 +23,7 @@ static jclass g_byte_array_cls = NULL;
 static jmethodID g_mid_on_event = NULL;
 static jmethodID g_mid_on_stream_ctrl = NULL;
 static jmethodID g_mid_on_req_keyframe = NULL;
+static jmethodID g_mid_on_set_bitrate = NULL;
 static jmethodID g_mid_on_screen_capture = NULL;
 static jmethodID g_mid_on_desktop_input = NULL;
 
@@ -138,13 +139,16 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         env, g_bridge_cls, "onNativeDesktopStreamControlBytes", "(ZIII[B)V");
     g_mid_on_req_keyframe = (*env)->GetStaticMethodID(
         env, g_bridge_cls, "onNativeRequestKeyframe", "()V");
+    g_mid_on_set_bitrate = (*env)->GetStaticMethodID(
+        env, g_bridge_cls, "onNativeSetVideoBitrate", "(I)V");
     g_mid_on_screen_capture = (*env)->GetStaticMethodID(
         env, g_bridge_cls, "onNativeScreenCapture", "(II[I)[B");
     g_mid_on_desktop_input = (*env)->GetStaticMethodID(
         env, g_bridge_cls, "onNativeDesktopInputBytes", "([BII[[B)I");
 
     if (clear_exception(env) || !g_mid_on_event || !g_mid_on_stream_ctrl ||
-        !g_mid_on_req_keyframe || !g_mid_on_screen_capture || !g_mid_on_desktop_input) {
+        !g_mid_on_req_keyframe || !g_mid_on_set_bitrate ||
+        !g_mid_on_screen_capture || !g_mid_on_desktop_input) {
         return JNI_ERR;
     }
     return JNI_VERSION_1_6;
@@ -187,6 +191,15 @@ void jni_request_keyframe(void) {
     int attached = 0;
     if (!g_bridge_cls || !g_mid_on_req_keyframe || !attach_env(&env, &attached)) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_mid_on_req_keyframe);
+    clear_exception(env);
+    detach_env(attached);
+}
+
+void jni_set_video_bitrate(int bitrate_bps) {
+    JNIEnv* env = NULL;
+    int attached = 0;
+    if (!g_bridge_cls || !g_mid_on_set_bitrate || !attach_env(&env, &attached)) return;
+    (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_mid_on_set_bitrate, (jint)bitrate_bps);
     clear_exception(env);
     detach_env(attached);
 }

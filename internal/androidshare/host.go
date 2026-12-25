@@ -29,13 +29,21 @@ import (
 )
 
 const (
-	defaultHeartbeatPeriod = 25 * time.Second
-	defaultRegisterTimeout = 15 * time.Second
-	defaultReadIdleTimeout = 90 * time.Second
-	maxDesktopInputEvents  = 200
-	maxDesktopTextBytes    = 64 * 1024
-	maxScreenCaptureWidth  = 2560
-	minScreenCaptureWidth  = 160
+	defaultHeartbeatPeriod   = 25 * time.Second
+	defaultRegisterTimeout   = 15 * time.Second
+	defaultReadIdleTimeout   = 90 * time.Second
+	maxDesktopInputEvents    = 200
+	maxDesktopTextBytes      = 64 * 1024
+	maxScreenCaptureWidth    = 2560
+	minScreenCaptureWidth    = 160
+	androidRelayMaxFPS       = 30
+	keyframeReqMinInterval   = 1200 * time.Millisecond
+	pliKeyframeMinInterval   = 800 * time.Millisecond
+	abrMinBitrateBps         = 350_000
+	abrMaxBitrateBps         = 3_000_000
+	abrStallThreshold        = 50 * time.Millisecond
+	abrCutCooldown           = 1500 * time.Millisecond
+	abrGrowCalmWindow        = 10 * time.Second
 )
 
 // Policy 控制 Android 共享端动态开放的能力边界，支持运行期热更新并立即取消在途受限任务。
@@ -99,6 +107,11 @@ type PlatformCallbacks interface {
 	OnRequestKeyframe()
 	OnScreenCapture(maxWidth, quality int) (*ScreenCaptureFrame, error)
 	OnDesktopInput(eventsJSON string, screenW, screenH int) (int, error)
+}
+
+// VideoBitrateCallbacks 可选扩展回调：支持运行期无缝热调整 Android MediaCodec 目标码率（零重启、无黑屏）。
+type VideoBitrateCallbacks interface {
+	OnSetVideoBitrate(bitrateBps int)
 }
 
 // RelayConn 抽象一条到 Relay 的长连接（默认由 internal/client.Client 实现，单测可注入内存连接）。
@@ -177,6 +190,12 @@ type activeDesktopStream struct {
 	gen    uint64
 	ch     chan desktopFrameItem
 	cancel context.CancelFunc
+
+	mu               sync.Mutex
+	awaitingKeyframe bool
+	lastKeyReqAt     time.Time
+	droppedFrames    atomic.Uint64
+	congestionDrops  atomic.Uint64
 }
 
 type trackedCall struct {
@@ -396,7 +415,8 @@ func (h *Host) ScreenSize() (int, int) {
 }
 
 // PushDesktopFrame 接收 Android MediaCodec 输出的 Annex-B H.265/H.264（或 JPEG）帧并投递至活跃桌面流。
-// 队列满时按低延迟语义丢弃最旧帧，并在发生视频非关键帧丢帧时主动请求补关键帧防止参考链断裂花屏。
+// 对视频编码流严格守护参考链：一旦因下游拥塞发生 P 帧丢弃，绝不把断裂的后续 P 帧发给浏览器解码器，
+// 而是置 awaitingKeyframe=true 并按限频间隔请求补 IDR 关键帧，彻底消除关键帧风暴与参考链花屏卡顿。
 func (h *Host) PushDesktopFrame(codec, flags uint8, canvasW, canvasH, screenW, screenH uint16, payload []byte) bool {
 	if len(payload) == 0 {
 		return false
@@ -410,6 +430,28 @@ func (h *Host) PushDesktopFrame(codec, flags uint8, canvasW, canvasH, screenW, s
 	if st == nil {
 		return false
 	}
+
+	isVideoCodec := codec == tools.DesktopCodecH264 || codec == tools.DesktopCodecH265
+	isKey := (flags & tools.DesktopFlagKeyframe) != 0
+
+	if isVideoCodec && !isKey {
+		st.mu.Lock()
+		waiting := st.awaitingKeyframe
+		needReq := false
+		if waiting && time.Since(st.lastKeyReqAt) >= keyframeReqMinInterval {
+			st.lastKeyReqAt = time.Now()
+			needReq = true
+		}
+		st.mu.Unlock()
+		if waiting {
+			st.droppedFrames.Add(1)
+			if needReq && h.cb != nil {
+				h.cb.OnRequestKeyframe()
+			}
+			return false
+		}
+	}
+
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
 	item := desktopFrameItem{
@@ -421,29 +463,84 @@ func (h *Host) PushDesktopFrame(codec, flags uint8, canvasW, canvasH, screenW, s
 		screenH: screenH,
 		payload: cp,
 	}
-	isVideoCodec := codec == tools.DesktopCodecH264 || codec == tools.DesktopCodecH265
+
+	if !isVideoCodec || isKey {
+		// 关键帧或 JPEG：若此前因丢帧正等待关键帧恢复（或队列已满），先排空积压旧帧再立刻入队最新关键帧，
+		// 既避免发送过期旧帧增加延迟，又为后续 P 帧腾出通道缓冲空间。
+		needDrain := false
+		if isVideoCodec && isKey {
+			st.mu.Lock()
+			needDrain = st.awaitingKeyframe
+			st.mu.Unlock()
+		}
+		if needDrain {
+			for {
+				select {
+				case <-st.ch:
+					st.droppedFrames.Add(1)
+				default:
+					goto tryPushKey
+				}
+			}
+		}
+	tryPushKey:
+		select {
+		case st.ch <- item:
+			if isVideoCodec && isKey {
+				st.mu.Lock()
+				st.awaitingKeyframe = false
+				st.mu.Unlock()
+			}
+			return true
+		default:
+			for {
+				select {
+				case <-st.ch:
+					st.droppedFrames.Add(1)
+				default:
+					goto drained
+				}
+			}
+		drained:
+			select {
+			case st.ch <- item:
+				if isVideoCodec && isKey {
+					st.mu.Lock()
+					st.awaitingKeyframe = false
+					st.mu.Unlock()
+				}
+				return true
+			default:
+				st.droppedFrames.Add(1)
+				if isVideoCodec && isKey {
+					st.mu.Lock()
+					st.awaitingKeyframe = true
+					st.mu.Unlock()
+				}
+				return false
+			}
+		}
+	}
+
+	// 普通视频 P 帧：队列满时丢弃当前帧并等待下一个 IDR 关键帧，绝不丢旧 P 帧而发新 P 帧破坏参考链。
 	select {
 	case st.ch <- item:
 		return true
 	default:
-		droppedOld := false
-		select {
-		case <-st.ch:
-			droppedOld = true
-		default:
+		st.droppedFrames.Add(1)
+		st.congestionDrops.Add(1)
+		needReq := false
+		st.mu.Lock()
+		st.awaitingKeyframe = true
+		if time.Since(st.lastKeyReqAt) >= keyframeReqMinInterval {
+			st.lastKeyReqAt = time.Now()
+			needReq = true
 		}
-		if droppedOld && isVideoCodec && (flags&tools.DesktopFlagKeyframe) == 0 && h.cb != nil {
+		st.mu.Unlock()
+		if needReq && h.cb != nil {
 			h.cb.OnRequestKeyframe()
 		}
-		select {
-		case st.ch <- item:
-			return true
-		default:
-			if isVideoCodec && h.cb != nil {
-				h.cb.OnRequestKeyframe()
-			}
-			return false
-		}
+		return false
 	}
 }
 
@@ -1339,9 +1436,11 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 		fps = a.FPS
 	}
 	if fps <= 0 {
-		fps = 30
-	} else if fps > 60 {
-		fps = 60
+		fps = androidRelayMaxFPS
+	} else if fps > androidRelayMaxFPS {
+		// 中继推流（含 QUIC Datagram FEC pacer 20ms 节拍与公网中继带宽）下，手机端封顶 30fps，
+		// 彻底避免 60fps 持续打满 pacer 队列造成 50% 丢帧与周期性卡顿。
+		fps = androidRelayMaxFPS
 	}
 	maxWidth := a.MaxWidth
 	if maxWidth <= 0 {
@@ -1368,7 +1467,7 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 	myGen := t.h.streamGenSeq
 	st := &activeDesktopStream{
 		gen:    myGen,
-		ch:     make(chan desktopFrameItem, 2),
+		ch:     make(chan desktopFrameItem, 4),
 		cancel: cancel,
 	}
 	t.h.activeStream = st
@@ -1400,6 +1499,51 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 
 	keyFB, _ := sink.(agent.DatagramKeyframeFeedback)
 	dropFB, _ := sink.(agent.DatagramDropFeedback)
+	statFB, _ := sink.(agent.DatagramFeedback)
+	bitrateCB, _ := t.h.cb.(VideoBitrateCallbacks)
+
+	initBps := initialAndroidVideoBitrate(maxWidth, quality, codec == "h265")
+	curBps := initBps
+	maxBps := initBps
+	lastBitrateChange := time.Now()
+	lastCalmStart := time.Now()
+	stallStrikes := 0
+	lastStallAt := time.Time{}
+	lastDropCount := uint64(0)
+	var lastReportSeq uint64
+
+	applyBitrate := func(nextBps int) {
+		if nextBps < abrMinBitrateBps {
+			nextBps = abrMinBitrateBps
+		}
+		if nextBps > maxBps {
+			nextBps = maxBps
+		}
+		if nextBps == curBps {
+			return
+		}
+		curBps = nextBps
+		lastBitrateChange = time.Now()
+		lastCalmStart = time.Now()
+		stallStrikes = 0
+		if bitrateCB != nil {
+			bitrateCB.OnSetVideoBitrate(nextBps)
+		}
+	}
+
+	requestKeyRateLimited := func() {
+		if t.h.cb == nil {
+			return
+		}
+		st.mu.Lock()
+		if time.Since(st.lastKeyReqAt) < pliKeyframeMinInterval {
+			st.mu.Unlock()
+			return
+		}
+		st.lastKeyReqAt = time.Now()
+		st.mu.Unlock()
+		t.h.cb.OnRequestKeyframe()
+	}
 
 	framesSent := 0
 	for {
@@ -1411,14 +1555,16 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 				return nil, errors.New("desktop_disabled: 手机端已停止屏幕共享")
 			}
 			needKey := false
+			dgramDropHit := false
 			if keyFB != nil && keyFB.TakeDatagramKeyframeRequest() {
 				needKey = true
 			}
 			if dropFB != nil && dropFB.TakeDatagramDrop() {
 				needKey = true
+				dgramDropHit = true
 			}
-			if needKey && t.h.cb != nil {
-				t.h.cb.OnRequestKeyframe()
+			if needKey {
+				requestKeyRateLimited()
 			}
 			seq := t.h.streamSeq.Add(1)
 			pkt := tools.EncodeDesktopFrame(tools.DesktopFrameHeader{
@@ -1434,12 +1580,82 @@ func (t *androidDesktopStreamTool) Run(ctx context.Context, raw json.RawMessage,
 				ScreenW:  item.screenW,
 				ScreenH:  item.screenH,
 			}, item.payload)
+			sendStart := time.Now()
 			if err := sink.Send("desktop", pkt); err != nil {
 				return nil, err
 			}
+			sendDur := time.Since(sendStart)
 			framesSent++
+
+			// 实时动态 ABR（通过 MediaCodec PARAMETER_KEY_VIDEO_BITRATE 热调码率，零重启无黑屏）
+			if item.codec == tools.DesktopCodecH264 || item.codec == tools.DesktopCodecH265 {
+				now := time.Now()
+				congested := false
+				if sendDur >= abrStallThreshold {
+					if !lastStallAt.IsZero() && now.Sub(lastStallAt) <= 2*time.Second {
+						stallStrikes++
+					} else {
+						stallStrikes = 1
+					}
+					lastStallAt = now
+					lastCalmStart = now
+					if stallStrikes >= 2 {
+						congested = true
+					}
+				}
+				curDrops := st.congestionDrops.Load()
+				if curDrops > lastDropCount {
+					lastDropCount = curDrops
+					lastCalmStart = now
+					congested = true
+				}
+				if dgramDropHit {
+					lastCalmStart = now
+					congested = true
+				}
+				if statFB != nil {
+					ds := statFB.DatagramStats()
+					if ds.Active && ds.ReportSeq != lastReportSeq {
+						lastReportSeq = ds.ReportSeq
+						if ds.LossPct >= 5.0 && !ds.BurstOnly {
+							lastCalmStart = now
+							congested = true
+						} else if ds.LossPct >= 0.5 {
+							lastCalmStart = now
+						}
+					}
+				}
+				if congested {
+					if curBps > abrMinBitrateBps && now.Sub(lastBitrateChange) >= abrCutCooldown {
+						applyBitrate(int(float64(curBps) * 0.72))
+					}
+				} else if sendDur < 25*time.Millisecond && curBps < maxBps && now.Sub(lastCalmStart) >= abrGrowCalmWindow {
+					applyBitrate(int(float64(curBps) * 1.18))
+				}
+			}
 		}
 	}
+}
+
+func initialAndroidVideoBitrate(maxWidth, quality int, isHevc bool) int {
+	base := 1_500_000
+	if maxWidth <= 1280 {
+		base = 1_100_000
+	} else if maxWidth >= 2560 {
+		base = 2_200_000
+	}
+	if isHevc {
+		base = int(float64(base) * 0.78)
+	}
+	qFactor := 0.5 + 0.65*float64(quality)/100.0
+	bps := int(float64(base) * qFactor)
+	if bps < abrMinBitrateBps {
+		return abrMinBitrateBps
+	}
+	if bps > abrMaxBitrateBps {
+		return abrMaxBitrateBps
+	}
+	return bps
 }
 
 type androidInputTool struct{ h *Host }

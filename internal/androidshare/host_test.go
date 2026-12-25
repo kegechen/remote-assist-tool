@@ -382,7 +382,7 @@ func TestAndroidShareWithWebClientE2E(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected superseded desktop_stream #1 to exit promptly")
 	}
-	waitCodec("h265", 45)
+	waitCodec("h265", 30)
 
 	if !host.PushDesktopFrame(tools.DesktopCodecH265, tools.DesktopFlagKeyframe, 540, 1200, 1080, 2400, []byte{0, 0, 0, 1, 0x26, 0x01}) {
 		t.Fatalf("PushDesktopFrame returned false while stream #2 active")
@@ -418,5 +418,80 @@ func TestAndroidShareWithWebClientE2E(t *testing.T) {
 	case <-stream2Done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for desktop_stream cancellation after SetPolicy")
+	}
+}
+
+type bitrateProbeCallbacks struct {
+	mu       sync.Mutex
+	keyReqs  int
+	bitrates []int
+}
+
+func (b *bitrateProbeCallbacks) OnEvent(string, string)                            {}
+func (b *bitrateProbeCallbacks) OnDesktopStreamControl(bool, int, int, int, string) {}
+func (b *bitrateProbeCallbacks) OnRequestKeyframe() {
+	b.mu.Lock()
+	b.keyReqs++
+	b.mu.Unlock()
+}
+func (b *bitrateProbeCallbacks) OnSetVideoBitrate(bps int) {
+	b.mu.Lock()
+	b.bitrates = append(b.bitrates, bps)
+	b.mu.Unlock()
+}
+func (b *bitrateProbeCallbacks) OnScreenCapture(int, int) (*ScreenCaptureFrame, error) {
+	return nil, errors.New("unused")
+}
+func (b *bitrateProbeCallbacks) OnDesktopInput(string, int, int) (int, error) {
+	return 0, nil
+}
+
+func TestPushDesktopFrameReferenceChainAndKeyframeRateLimit(t *testing.T) {
+	cb := &bitrateProbeCallbacks{}
+	h := NewHost(Config{Policy: Policy{ScreenEnabled: true}}, cb, nil)
+	st := &activeDesktopStream{
+		gen: 1,
+		ch:  make(chan desktopFrameItem, 4),
+	}
+	h.streamMu.Lock()
+	h.activeStream = st
+	h.streamMu.Unlock()
+
+	// 先填满 4 个槽位（1 个 IDR + 3 个 P 帧）
+	if !h.PushDesktopFrame(tools.DesktopCodecH265, tools.DesktopFlagKeyframe, 640, 1440, 1200, 2670, []byte{1}) {
+		t.Fatal("expected keyframe push to succeed")
+	}
+	for i := 0; i < 3; i++ {
+		if !h.PushDesktopFrame(tools.DesktopCodecH265, 0, 640, 1440, 1200, 2670, []byte{byte(i + 2)}) {
+			t.Fatalf("expected P-frame #%d push to succeed", i)
+		}
+	}
+
+	// 队列已满后再塞入 5 个 P 帧：全部丢弃（不破坏前面已入队 P 帧），且只触发 1 次限频 OnRequestKeyframe
+	for i := 0; i < 5; i++ {
+		if h.PushDesktopFrame(tools.DesktopCodecH265, 0, 640, 1440, 1200, 2670, []byte{0x99}) {
+			t.Fatalf("expected P-frame #%d to be dropped when full", i)
+		}
+	}
+	cb.mu.Lock()
+	reqs := cb.keyReqs
+	cb.mu.Unlock()
+	if reqs != 1 {
+		t.Fatalf("expected rate-limited single keyframe request, got %d", reqs)
+	}
+
+	// 即使消费掉 1 帧腾出空位，处于 awaitingKeyframe 时仍必须丢弃断裂的 P 帧
+	<-st.ch
+	if h.PushDesktopFrame(tools.DesktopCodecH265, 0, 640, 1440, 1200, 2670, []byte{0xaa}) {
+		t.Fatal("expected P-frame to be dropped while awaitingKeyframe")
+	}
+
+	// 收到新 IDR 关键帧时立刻清除 awaitingKeyframe 并排空旧帧直接入队
+	if !h.PushDesktopFrame(tools.DesktopCodecH265, tools.DesktopFlagKeyframe, 640, 1440, 1200, 2670, []byte{0x77}) {
+		t.Fatal("expected fresh keyframe to succeed")
+	}
+	// 新关键帧之后的 P 帧恢复正常入队
+	if !h.PushDesktopFrame(tools.DesktopCodecH265, 0, 640, 1440, 1200, 2670, []byte{0x88}) {
+		t.Fatal("expected P-frame after fresh keyframe to succeed")
 	}
 }
