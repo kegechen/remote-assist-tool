@@ -82,7 +82,8 @@
   let rtcFrameSeq = 0;
   let rtcActiveSid = 0;
   let rtcPeerGen = 0;
-  let rtcPeerBaseText = '';
+  let rtcPeerHost = '';
+  let rtcPeerVersion = '';
   let rtcConnectTimer = 0;
   let rtcDisconnectTimer = 0;
   const RTC_STREAM_CALL_ID = '__webrtc_desk__';
@@ -96,10 +97,13 @@
       dead.onmessage = dead.onerror = null;
       try { dead.terminate(); } catch (_) {}
     }
-    const errMsg = i18nTr(String(reason || i18nT('WASM Worker 异常退出', 'WASM Worker exited unexpectedly')));
+    const errPayload = (reason && typeof reason === 'object' && reason.zh)
+      ? reason
+      : { zh: String(reason || 'WASM Worker 异常退出'), en: i18nTr(String(reason || 'WASM Worker 异常退出')) };
+    const errMsg = i18nT(errPayload.zh, errPayload.en);
     for (const [id, p] of pendingRpc) {
       pendingRpc.delete(id);
-      try { p.resolve({ ok: false, error: errMsg }); } catch (_) {}
+      try { p.resolve({ ok: false, error: errMsg, errorI18n: errPayload }); } catch (_) {}
     }
     for (const [id, fn] of pendingChunkAcks) {
       pendingChunkAcks.delete(id);
@@ -154,13 +158,13 @@
       }
       if (m.type === 'worker-error') {
         appendLog('error', i18nT('WASM Worker 异常: ', 'WASM Worker error: ') + (m.error || 'unknown'));
-        resetWorkerOnCrash(i18nT('协议核心异常退出，请重新开启共享', 'Protocol core exited unexpectedly. Please start sharing again.'));
+        resetWorkerOnCrash({ zh: '协议核心异常退出，请重新开启共享', en: 'Protocol core exited unexpectedly. Please start sharing again.' });
       }
     };
     cur.onerror = (ev) => {
       if (worker !== cur) return;
       appendLog('error', i18nT('Worker 错误: ', 'Worker error: ') + ((ev && ev.message) || 'unknown'));
-      resetWorkerOnCrash(i18nT('浏览器 Worker 异常，请重新开启共享', 'Browser Worker error. Please start sharing again.'));
+      resetWorkerOnCrash({ zh: '浏览器 Worker 异常，请重新开启共享', en: 'Browser Worker error. Please start sharing again.' });
     };
     return cur;
   }
@@ -526,7 +530,7 @@
     shareStarting = false;
 
     if (!res || !res.ok) {
-      startErrorRaw = (res && res.error) || { zh: '开启共享失败', en: 'Failed to start sharing' };
+      startErrorRaw = (res && (res.errorI18n || res.error)) || { zh: '开启共享失败', en: 'Failed to start sharing' };
       renderStartError();
       const msg = $('#startError').textContent;
       renderShareToggleBtn();
@@ -584,7 +588,8 @@
     activeNodeCode = '';
     activeConnectMs = 0;
     rtcPeerGen = 0;
-    rtcPeerBaseText = '';
+    rtcPeerHost = '';
+    rtcPeerVersion = '';
     peerState = 'none';
     desktopNoticeInfo = null;
     $('#codePanel').hidden = true;
@@ -603,12 +608,14 @@
   function refreshPeerStatusDisplay() {
     const el = $('#peerStatus');
     if (!el) return;
-    if (peerState === 'active' && rtcPeerBaseText) {
+    if (peerState === 'active') {
       el.className = 'peer-active';
+      const host = rtcPeerHost || rtcPeerVersion || i18nT('远端协助者', 'Remote Helper');
+      const base = host + (rtcPeerVersion ? ' · ' + rtcPeerVersion : '');
       const rtcLbl = i18nTr(rtcPathLabel || 'WebRTC直连');
       el.textContent = rtcDirectActive
-        ? (rtcPeerBaseText + ' · ' + rtcLbl)
-        : rtcPeerBaseText;
+        ? (base + ' · ' + rtcLbl)
+        : base;
     } else if (peerState === 'left') {
       el.className = 'peer-empty';
       el.textContent = i18nT('协助端已离开，协助码仍有效', 'Helper disconnected; assist code is still valid');
@@ -625,9 +632,10 @@
     switch (eventName) {
       case 'peer_joined': {
         closeWebRTC(true);
-        const host = data.peer_host || data.peer_version || i18nT('远端协助者', 'Remote Helper');
+        rtcPeerHost = data.peer_host || '';
+        rtcPeerVersion = data.peer_version || '';
+        const host = rtcPeerHost || rtcPeerVersion || i18nT('远端协助者', 'Remote Helper');
         rtcPeerGen = Number(data.peer_gen) || 0;
-        rtcPeerBaseText = host + (data.peer_version ? ' · ' + data.peer_version : '');
         peerState = 'active';
         refreshPeerStatusDisplay();
         setConnStatus('connected', i18nT('协助端已连接', 'Helper connected'), 'connected');
@@ -638,7 +646,8 @@
         closeWebRTC(true);
         cancelAllActiveCalls();
         rtcPeerGen = 0;
-        rtcPeerBaseText = '';
+        rtcPeerHost = '';
+        rtcPeerVersion = '';
         peerState = 'left';
         desktopNoticeInfo = null;
         $('#desktopNotice').hidden = true;

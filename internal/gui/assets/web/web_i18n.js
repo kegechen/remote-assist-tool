@@ -107,7 +107,9 @@
     '在浏览器中发起屏幕/文件共享并生成协助码': 'Share your screen or files directly from the browser and generate an assist code',
     'Remote Assist Web (WASM 应急入口)': 'Remote Assist Web (WASM Client)',
     '一键升级': 'Auto Upgrade',
+    '将自动下载对端系统架构对应的最新官方版本、校验 SHA256 后上传并热升级远端 share。继续吗？': 'Download the latest official release for the peer architecture, verify SHA256, and hot-upgrade the remote share. Continue?',
     '自动下载对端系统架构对应的最新官方版本、校验 SHA256 后上传并热升级远端 share。继续吗？': 'Download the latest official release for the peer architecture, verify SHA256, and hot-upgrade the remote share. Continue?',
+    '注意：Windows Defender 可能把 share 误报为威胁，结束进程并隔离文件，导致升级中断。建议先为 share 所在目录添加排除项。': 'Note: Windows Defender may flag share as a threat, terminate it, and quarantine the file, interrupting the upgrade. Consider adding an exclusion for the share directory first.',
     '自动下载对端系统架构对应的最新官方版本、校验 SHA256 后升级': 'Auto-download the latest official build for peer arch, verify SHA256, and upgrade',
     '选择升级包': 'Select Package',
     '纯浏览器应急模式暂不支持远端热升级，请使用本地客户端（remote-assist-webui）': 'Remote hot-upgrade is not supported in browser WASM mode. Please use the desktop client (remote-assist-webui).',
@@ -507,10 +509,13 @@
     [/^重连中（([^，]+)，第\s*(\d+(?:\/\d+)?)\s*次失败）$/, function (_, reason, n, d) { return 'Reconnecting (' + tr(reason, d) + ', attempt ' + n + ' failed)'; }],
     [/^重连中（([^）]+)）$/, function (_, reason, d) { return 'Reconnecting (' + tr(reason, d) + ')'; }],
     [/^丢失（([^）]+)）$/, function (_, reason, d) { return 'Lost (' + tr(reason, d) + ')'; }],
+    [/^连接断开：([^。；]+)。([^；]+)；正在自动重连\.\.\.$/, function (_, a, b, d) { return 'Disconnected: ' + tr(a, d) + '. ' + tr(b, d) + '; auto-reconnecting...'; }],
     [/^连接断开：([^；]+)；正在自动重连\.\.\.$/, function (_, reason, d) { return 'Disconnected: ' + tr(reason, d) + '; auto-reconnecting...'; }],
     [/^连接断开（([^）]+)）；正在自动重连\.\.\.$/, function (_, reason, d) { return 'Disconnected (' + tr(reason, d) + '); auto-reconnecting...'; }],
     [/^连接断开；正在自动重连\.\.\.$/, 'Disconnected; auto-reconnecting...'],
+    [/^重连失败：([^。]+)。(.+)$/, function (_, a, b, d) { return 'Reconnect failed: ' + tr(a, d) + '. ' + tr(b, d); }],
     [/^重连失败：(.+)$/, function (_, msg, d) { return 'Reconnect failed: ' + tr(msg, d); }],
+    [/^自动重连失败：([^。；]+)。([^；]+)；请处理后重新点击连接$/, function (_, a, b, d) { return 'Auto-reconnect failed: ' + tr(a, d) + '. ' + tr(b, d) + '; please resolve and click Connect again.'; }],
     [/^自动重连失败：([^；]+)；请处理后重新点击连接$/, function (_, reason, d) { return 'Auto-reconnect failed: ' + tr(reason, d) + '; please resolve and click Connect again.'; }],
     [/^自动重连失败（([^）]+)）；请处理后重新点击连接$/, function (_, reason, d) { return 'Auto-reconnect failed (' + tr(reason, d) + '); please resolve and click Connect again.'; }],
     [/^自动重连失败；请处理后重新点击连接$/, 'Auto-reconnect failed; please resolve and click Connect again.'],
@@ -592,9 +597,11 @@
     [/^系统信息:\s*(.*)$/, 'System Info: $1'],
 
     // 文件 / 目录树 / 搜索 / 上传下载
+    [/^本地磁盘(\s*\([A-Za-z]:\))$/, 'Local Disk$1'],
     [/^目录不可访问：(.+)$/, 'Directory inaccessible: $1'],
     [/^([^—]+)—\s*可用\s*([^/]+)\/\s*共\s*([^（]+)（已用\s*([^）]+)）$/, function (_, drv, free, tot, used) {
-      return drv.trim() + ' — ' + free.trim() + ' free / ' + tot.trim() + ' total (' + used.trim() + ' used)';
+      var drvName = drv.trim().replace(/^本地磁盘(\s*\([A-Za-z]:\))?$/, 'Local Disk$1');
+      return drvName + ' — ' + free.trim() + ' free / ' + tot.trim() + ' total (' + used.trim() + ' used)';
     }],
     [/^图片\s+(.+)$/, 'Image $1'],
     [/^文本试读\s+([^/]+)\/\s*未完$/, function (_, sz) { return 'Text preview ' + sz.trim() + ' / more'; }],
@@ -672,7 +679,14 @@
     [/^正在提交本地升级包\s+(.+)$/, 'Uploading local package $1'],
     [/^一键升级请求失败:\s*(.+)$/, 'Auto-upgrade request failed: $1'],
     [/^升级请求失败:\s*(.+)$/, 'Upgrade request failed: $1'],
-    [/^将\s+([^\s]+)\s*传到远端，验证后以先建后断方式升级 share。继续吗？([\s\S]*)$/, 'Upload $1 to the remote peer and perform a make-before-break upgrade of share. Continue?']
+    [/^将?自动下载对端系统架构对应的最新官方版本、校验 SHA256 后上传并热升级远端 share。继续吗？([\s\S]*)$/, function (_, note, d) {
+      var head = 'Download the latest official release for the peer architecture, verify SHA256, and hot-upgrade the remote share. Continue?';
+      return note ? head + tr(note, d) : head;
+    }],
+    [/^将\s+([^\s]+)\s*传到远端，验证后以先建后断方式升级 share。继续吗？([\s\S]*)$/, function (_, pkg, note, d) {
+      var head = 'Upload ' + pkg + ' to the remote peer and perform a make-before-break upgrade of share. Continue?';
+      return note ? head + tr(note, d) : head;
+    }]
   ];
 
   // 常见节点中文名 -> 英文名映射
@@ -876,8 +890,12 @@
         var nextVal = currentLang === 'en'
           ? target.getAttribute(dataAttr)
           : (saved ? saved[attr] : target.getAttribute(attr));
-        if (nextVal !== null && nextVal !== undefined && target.getAttribute(attr) !== nextVal) {
-          target.setAttribute(attr, nextVal);
+        if (nextVal !== null && nextVal !== undefined) {
+          if (target.getAttribute(attr) !== nextVal) {
+            target.setAttribute(attr, nextVal);
+          }
+        } else if (saved && saved[attr] === null && target.hasAttribute(attr)) {
+          target.removeAttribute(attr);
         }
       }
     }
@@ -947,16 +965,18 @@
     }
 
     // 4. 目录树 #tree：绝不翻译 .tfile / .tdir:not(.tdrv) 中的远端文件名与目录名；
-    //    .tdir.tdrv 仅允许翻译精确短语“本地磁盘”（保护用户自定义卷标）
+    //    .tdir.tdrv 仅允许翻译 .drv-name 中的“本地磁盘”或“本地磁盘 (X:)”（保护用户自定义卷标与 .drv-sp 容量）
     var treeEl = parent.closest ? parent.closest('#tree') : null;
     if (treeEl) {
-      if (parent.classList.contains('tloading')) return false;
-      if (parent.classList.contains('tfile')) return true;
-      if (parent.classList.contains('tdir')) {
-        if (!parent.classList.contains('tdrv')) return true;
+      if (parent.closest('.tloading')) return false;
+      if (parent.closest('.tfile')) return true;
+      var tdir = parent.closest('.tdir');
+      if (tdir) {
+        if (!tdir.classList.contains('tdrv') || !parent.classList.contains('drv-name')) return true;
         var drvTxt = (node.nodeValue || '').trim();
-        var drvOrig = origTextMap ? origTextMap.get(node) : '';
-        return !(drvTxt === '本地磁盘' || (drvOrig && drvOrig.trim() === '本地磁盘'));
+        var drvOrig = origTextMap ? (origTextMap.get(node) || '').trim() : '';
+        var localDiskRe = /^本地磁盘(\s*\([A-Za-z]:\))?$/;
+        return !(localDiskRe.test(drvTxt) || localDiskRe.test(drvOrig));
       }
     }
 

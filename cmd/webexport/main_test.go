@@ -62,10 +62,15 @@ func TestWebExportRunAndPreserveConfig(t *testing.T) {
 		t.Fatalf("expected web_i18n.js (%d) before web_shim.js (%d)", i18nIdx, shimIdx)
 	}
 
-	// 1b. share/index.html 正确导出（含 web_i18n.js 与 share_app.js），且不会重复暴露在 assets/web/share.html
+	// 1b. share/index.html 正确导出（含 web_i18n.js 且位于 share_app.js 之前），且不会重复暴露在 assets/web/share.html
 	shareHTML, err := os.ReadFile(filepath.Join(outDir, "share", "index.html"))
-	if err != nil || !bytes.Contains(shareHTML, []byte(`/assets/web/web_i18n.js`)) || !bytes.Contains(shareHTML, []byte(`/assets/web/share_app.js`)) {
-		t.Fatalf("share/index.html missing or invalid: err=%v", err)
+	if err != nil {
+		t.Fatalf("read share/index.html: %v", err)
+	}
+	shareI18nIdx := bytes.Index(shareHTML, []byte(`/assets/web/web_i18n.js`))
+	shareAppIdx := bytes.Index(shareHTML, []byte(`/assets/web/share_app.js`))
+	if shareI18nIdx < 0 || shareAppIdx < 0 || shareI18nIdx >= shareAppIdx {
+		t.Fatalf("share/index.html invalid script order: web_i18n=%d share_app=%d", shareI18nIdx, shareAppIdx)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "assets", "web", "share.html")); err == nil {
 		t.Fatalf("assets/web/share.html should not be exported directly")

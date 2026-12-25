@@ -456,6 +456,10 @@ async function handleStart(msg) {
     } else {
       wsUrl = normalizeWSUrl(rawRelay);
       const cfg = await loadWebConfig();
+      if (myGen !== shareGen) {
+        self.postMessage({ type: 'rpc-res', id: msg.id, data: { ok: false, error: '连接已取消' } });
+        return;
+      }
       if (cfg && cfg.nodes && typeof cfg.nodes === 'object') {
         const labels = (cfg.nodeLabels && typeof cfg.nodeLabels === 'object') ? cfg.nodeLabels : {};
         for (const prefix of Object.keys(cfg.nodes)) {

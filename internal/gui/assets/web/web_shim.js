@@ -785,23 +785,21 @@
           hdr.appendChild(shareLink);
         }
       }
-      // 顶部栏注入中英文切换按钮（紧邻主题按钮；样式由 web_mobile.css 统一控制以兼容移动端），并启用 `/` 自动国际化
-      const themeBtn = document.querySelector('#themeBtn');
-      if (hdr && !document.querySelector('#langBtn')) {
-        const langBtn = document.createElement('button');
-        langBtn.type = 'button';
-        langBtn.id = 'langBtn';
-        langBtn.className = 'sm';
-        if (themeBtn && themeBtn.parentNode === hdr) {
-          hdr.insertBefore(langBtn, themeBtn);
-        } else {
-          hdr.appendChild(langBtn);
-        }
-        if (window.RatI18n) {
+      // 顶部栏注入中英文切换按钮（仅在 web_i18n.js 已加载时创建，避免缺失时出现空白按钮），并启用 `/` 自动国际化
+      if (window.RatI18n) {
+        const themeBtn = document.querySelector('#themeBtn');
+        if (hdr && !document.querySelector('#langBtn')) {
+          const langBtn = document.createElement('button');
+          langBtn.type = 'button';
+          langBtn.id = 'langBtn';
+          langBtn.className = 'sm';
+          if (themeBtn && themeBtn.parentNode === hdr) {
+            hdr.insertBefore(langBtn, themeBtn);
+          } else {
+            hdr.appendChild(langBtn);
+          }
           window.RatI18n.bindLangButton(langBtn);
         }
-      }
-      if (window.RatI18n) {
         window.RatI18n.onChange(() => {
           document.title = i18nT('Remote Assist Web (WASM 应急入口)', 'Remote Assist Web (WASM Client)');
           const sl = document.querySelector('#webShareLink');

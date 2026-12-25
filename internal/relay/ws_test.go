@@ -339,19 +339,21 @@ func TestRelaySharedPortWebAndWebSocketE2E(t *testing.T) {
 
 	addr := srv.listenAddr.Load().(net.Addr).String()
 
-	// 1. 验证同端口 GET / 返回注入了 web_shim.js 的应急 Web 页面
+	// 1. 验证同端口 GET / 返回注入了 web_i18n.js（在 web_shim.js 之前）的应急 Web 页面
 	resp, err := http.Get("http://" + addr + "/")
 	if err != nil {
 		t.Fatalf("GET / failed: %v", err)
 	}
 	htmlBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !bytes.Contains(htmlBody, []byte(`/assets/web/web_shim.js`)) {
-		t.Fatalf("unexpected / response: status=%d contains_shim=%v", resp.StatusCode, bytes.Contains(htmlBody, []byte(`/assets/web/web_shim.js`)))
+	i18nIdx := bytes.Index(htmlBody, []byte(`/assets/web/web_i18n.js`))
+	shimIdx := bytes.Index(htmlBody, []byte(`/assets/web/web_shim.js`))
+	if resp.StatusCode != http.StatusOK || i18nIdx < 0 || shimIdx < 0 || i18nIdx >= shimIdx {
+		t.Fatalf("unexpected / response: status=%d i18n=%d shim=%d", resp.StatusCode, i18nIdx, shimIdx)
 	}
 
-	// 2. 验证 /assets/web/web_shim.js, web_worker.js, wasm_exec.js（透明解压 .gz）
-	for _, p := range []string{"/assets/web/web_shim.js", "/assets/web/web_worker.js", "/assets/web/wasm_exec.js"} {
+	// 2. 验证 /assets/web/web_i18n.js, web_shim.js, web_worker.js, wasm_exec.js（透明解压 .gz）
+	for _, p := range []string{"/assets/web/web_i18n.js", "/assets/web/web_shim.js", "/assets/web/web_worker.js", "/assets/web/wasm_exec.js"} {
 		r, err := http.Get("http://" + addr + p)
 		if err != nil {
 			t.Fatalf("GET %s failed: %v", p, err)
@@ -631,8 +633,11 @@ func TestRelayStandaloneWebListenAdmissionAndCleanShutdown(t *testing.T) {
 	}
 	shareBody, _ := io.ReadAll(shareResp.Body)
 	shareResp.Body.Close()
-	if shareResp.StatusCode != http.StatusOK || !strings.Contains(string(shareBody), "/assets/web/share_app.js") {
-		t.Fatalf("unexpected standalone web /share: status=%d len=%d", shareResp.StatusCode, len(shareBody))
+	shareBodyStr := string(shareBody)
+	shareI18nIdx := strings.Index(shareBodyStr, "/assets/web/web_i18n.js")
+	shareAppIdx := strings.Index(shareBodyStr, "/assets/web/share_app.js")
+	if shareResp.StatusCode != http.StatusOK || shareI18nIdx < 0 || shareAppIdx < 0 || shareI18nIdx >= shareAppIdx {
+		t.Fatalf("unexpected standalone web /share: status=%d len=%d i18n=%d app=%d", shareResp.StatusCode, len(shareBody), shareI18nIdx, shareAppIdx)
 	}
 	rawShareAsset, err := http.Get("http://" + webAddr + "/assets/web/share.html")
 	if err != nil {
