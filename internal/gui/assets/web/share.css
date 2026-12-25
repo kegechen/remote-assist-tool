@@ -100,11 +100,15 @@ code {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .input {
   height: 30px;
   padding: 0 10px;
+  max-width: 100%;
+  min-width: 0;
   border-radius: var(--r-sm);
   border: 1px solid var(--line-hi);
   background: var(--surface-2);
@@ -112,6 +116,10 @@ code {
   font: inherit;
   font-size: 12.5px;
   outline: none;
+}
+
+.input.select {
+  text-overflow: ellipsis;
 }
 
 .input:focus {
@@ -137,6 +145,30 @@ code {
 }
 
 .nav-link:hover {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.lang-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  min-width: 44px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-hi);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.lang-btn:hover {
   color: var(--text);
   border-color: var(--accent);
   background: var(--accent-soft);
@@ -593,5 +625,20 @@ h2 {
   }
   .code-value {
     font-size: 20px;
+  }
+}
+
+@media (max-width: 480px) {
+  .topbar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .top-controls {
+    width: 100%;
+  }
+  .input.select,
+  .custom-relay {
+    flex: 1 1 100%;
+    width: 100%;
   }
 }

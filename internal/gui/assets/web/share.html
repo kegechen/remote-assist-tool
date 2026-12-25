@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Remote Assist Web · 发起共享 (Share)</title>
   <link rel="stylesheet" href="/assets/web/share.css" />
+  <script src="/assets/web/web_i18n.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -14,14 +15,15 @@
     </div>
 
     <div class="top-controls">
-      <select id="relaySelect" class="input select" title="选择中继节点" aria-label="选择中继节点"></select>
-      <input id="customRelay" class="input custom-relay" type="text" placeholder="自定义 wss://host:8443/ws" hidden />
-      <a class="nav-link" href="/" title="切换到控制端（输入协助码连接远端）">连接远端 (Help)</a>
+      <select id="relaySelect" class="input select" title="选择中继节点" aria-label="选择中继节点" data-i18n-title-en="Select relay node" data-i18n-aria-en="Select relay node"></select>
+      <input id="customRelay" class="input custom-relay" type="text" placeholder="自定义 wss://host:8443/ws" data-i18n-placeholder-en="Custom wss://host:8443/ws" hidden />
+      <a class="nav-link" href="/" title="切换到控制端（输入协助码连接远端）" data-i18n-en="Connect Remote (Help)" data-i18n-title-en="Switch to remote controller (enter an assist code to connect)">连接远端 (Help)</a>
+      <button id="btnLang" type="button" class="lang-btn" aria-label="切换语言 / Switch language">EN</button>
     </div>
 
     <div id="connStatus" class="status" data-state="idle">
       <span class="status-dot"></span>
-      <span id="connStatusText">未开启共享</span>
+      <span id="connStatusText" data-i18n-en="Not sharing">未开启共享</span>
     </div>
   </header>
 
@@ -29,37 +31,37 @@
     <section id="desktopNotice" class="alert-banner" hidden>
       <div class="alert-icon" aria-hidden="true">!</div>
       <div class="alert-body">
-        <strong>远端协助者正在查看你的屏幕</strong>
-        <span id="desktopNoticeSub">你可以随时点击「停止屏幕共享」或「停止本次共享」立即切断画面。</span>
+        <strong data-i18n-en="A remote helper is viewing your screen">远端协助者正在查看你的屏幕</strong>
+        <span id="desktopNoticeSub" data-i18n-en="You can click &quot;Stop Screen Share&quot; or &quot;Stop Sharing&quot; anytime to disconnect immediately.">你可以随时点击「停止屏幕共享」或「停止本次共享」立即切断画面。</span>
       </div>
-      <button id="btnQuickStopScreen" type="button" class="btn danger sm">立即停止看屏</button>
+      <button id="btnQuickStopScreen" type="button" class="btn danger sm" data-i18n-en="Stop Viewing Now">立即停止看屏</button>
     </section>
 
     <!-- 卡片 1：协助码与会话控制 -->
     <section class="card hero-card">
       <div class="card-head">
         <div>
-          <h1>浏览器零安装共享</h1>
-          <p class="subtitle">无需下载客户端：在网页里生成协助码，按需向远端协助者或 AI Agent 开放屏幕查看与授权目录文件访问。</p>
+          <h1 data-i18n-en="Zero-Install Browser Share">浏览器零安装共享</h1>
+          <p class="subtitle" data-i18n-en="No client download required: generate an assist code right in your browser and grant on-demand screen viewing and authorized folder access to a remote helper or AI Agent.">无需下载客户端：在网页里生成协助码，按需向远端协助者或 AI Agent 开放屏幕查看与授权目录文件访问。</p>
         </div>
         <div class="hero-actions">
-          <button id="btnToggleShare" type="button" class="btn primary">开启共享</button>
+          <button id="btnToggleShare" type="button" class="btn primary" data-i18n-en="Start Sharing">开启共享</button>
         </div>
       </div>
 
       <div id="codePanel" class="code-panel" hidden>
         <div class="code-box">
-          <span class="code-label">本次协助码（把此码发给协助端或 AI Agent）</span>
+          <span class="code-label" data-i18n-en="Assist Code (send this code to a helper or AI Agent)">本次协助码（把此码发给协助端或 AI Agent）</span>
           <div class="code-row">
             <code id="assistCode" class="code-value">--------</code>
-            <button id="btnCopyCode" type="button" class="btn secondary sm">复制协助码</button>
+            <button id="btnCopyCode" type="button" class="btn secondary sm" data-i18n-en="Copy Code">复制协助码</button>
           </div>
-          <div id="codeMeta" class="code-meta">正在等待协助端加入…</div>
+          <div id="codeMeta" class="code-meta" data-i18n-en="Waiting for helper to join…">正在等待协助端加入…</div>
         </div>
 
         <div class="peer-box" id="peerBox">
-          <div class="peer-title">当前协助端</div>
-          <div id="peerStatus" class="peer-empty">暂无协助端连接</div>
+          <div class="peer-title" data-i18n-en="Connected Helper">当前协助端</div>
+          <div id="peerStatus" class="peer-empty" data-i18n-en="No helper connected">暂无协助端连接</div>
         </div>
       </div>
 
@@ -72,15 +74,15 @@
       <section class="card">
         <div class="card-head compact">
           <div>
-            <h2>屏幕 / 画面共享</h2>
-            <p class="card-desc">默认关闭；开启后对端仅可查看画面（支持 WebCodecs H.264 / JPEG 流与 AI 截屏），不可操控键鼠。</p>
+            <h2 data-i18n-en="Screen / Camera Sharing">屏幕 / 画面共享</h2>
+            <p class="card-desc" data-i18n-en="Off by default. When enabled, the remote peer can only view the stream (WebCodecs H.264 / JPEG &amp; AI screenshot) — mouse and keyboard control is not allowed.">默认关闭；开启后对端仅可查看画面（支持 WebCodecs H.264 / JPEG 流与 AI 截屏），不可操控键鼠。</p>
           </div>
-          <span id="screenPill" class="pill off">未开启</span>
+          <span id="screenPill" class="pill off" data-i18n-en="Off">未开启</span>
         </div>
 
         <div class="btn-group">
-          <button id="btnShareScreen" type="button" class="btn secondary">共享屏幕 / 窗口</button>
-          <button id="btnShareCamera" type="button" class="btn ghost">共享摄像头</button>
+          <button id="btnShareScreen" type="button" class="btn secondary" data-i18n-en="Share Screen / Window">共享屏幕 / 窗口</button>
+          <button id="btnShareCamera" type="button" class="btn ghost" data-i18n-en="Share Camera">共享摄像头</button>
         </div>
 
         <div id="screenSupportNote" class="hint" hidden></div>
@@ -98,15 +100,15 @@
       <section class="card" id="filesCard">
         <div class="card-head compact">
           <div>
-            <h2>文件与图片共享</h2>
-            <p class="card-desc">严格限定在你拖入的文件夹或选择的文件内，默认只读；适合排查日志、传输图片或拉取诊断文件。</p>
+            <h2 data-i18n-en="Files &amp; Images Sharing">文件与图片共享</h2>
+            <p class="card-desc" data-i18n-en="Strictly scoped to the folder you drop or files you select; read-only by default. Ideal for log inspection, sharing images, or pulling diagnostic files.">严格限定在你拖入的文件夹或选择的文件内，默认只读；适合排查日志、传输图片或拉取诊断文件。</p>
           </div>
-          <span id="filesPill" class="pill off">未授权</span>
+          <span id="filesPill" class="pill off" data-i18n-en="Not granted">未授权</span>
         </div>
 
         <div id="dropZone" class="drop-zone" role="button" tabindex="0">
-          <div class="drop-title">将文件夹、日志或图片拖放到此处共享</div>
-          <div class="drop-sub">大仓库按需懒加载、秒开不卡顿 · 点击此处可选取文件 / 图片</div>
+          <div class="drop-title" data-i18n-en="Drop a folder, logs, or images here to share">将文件夹、日志或图片拖放到此处共享</div>
+          <div class="drop-sub" data-i18n-en="Lazy-loaded on demand for large repos · Click to pick files / images">大仓库按需懒加载、秒开不卡顿 · 点击此处可选取文件 / 图片</div>
         </div>
         <input id="fileInput" type="file" multiple hidden />
 
@@ -114,16 +116,16 @@
           <div class="files-info">
             <strong id="filesRootName">—</strong>
             <span id="filesRootDetail" class="meta-text">—</span>
-            <button id="btnRevokeFiles" type="button" class="btn danger ghost sm">撤销授权</button>
+            <button id="btnRevokeFiles" type="button" class="btn danger ghost sm" data-i18n-en="Revoke Access">撤销授权</button>
           </div>
           <label id="writeToggleWrap" class="switch-row">
             <input id="chkAllowWrite" type="checkbox" />
-            <span>允许对方写入 / 上传文件（默认只读）</span>
+            <span data-i18n-en="Allow remote peer to write / upload files (read-only by default)">允许对方写入 / 上传文件（默认只读）</span>
           </label>
         </div>
 
         <div class="sandbox-note">
-          <strong>浏览器沙箱边界：</strong>浏览器不允许网页按纯路径字符串直接读取磁盘，仅在拖拽或选文件显式授权后生效；远程键鼠操控与本机命令行受沙箱限制不可用。
+          <strong data-i18n-en="Browser Sandbox Boundary: ">浏览器沙箱边界：</strong><span data-i18n-en="Browsers do not allow web pages to read arbitrary disk paths. Access only applies to folders or files you explicitly grant here; remote mouse/keyboard control and local shell commands are unavailable.">浏览器不允许网页按纯路径字符串直接读取磁盘，仅在拖拽或选文件显式授权后生效；远程键鼠操控与本机命令行受沙箱限制不可用。</span>
         </div>
       </section>
     </div>
@@ -132,13 +134,13 @@
     <section class="card">
       <div class="card-head compact">
         <div>
-          <h2>实时审计日志</h2>
-          <p class="card-desc">远端的每一次看屏、目录浏览、文件读写都会实时显示在这里。</p>
+          <h2 data-i18n-en="Live Audit Log">实时审计日志</h2>
+          <p class="card-desc" data-i18n-en="Every remote screen view, directory listing, and file read/write appears here in real time.">远端的每一次看屏、目录浏览、文件读写都会实时显示在这里。</p>
         </div>
-        <button id="btnClearLog" type="button" class="btn ghost sm">清空日志</button>
+        <button id="btnClearLog" type="button" class="btn ghost sm" data-i18n-en="Clear Log">清空日志</button>
       </div>
       <div id="auditLog" class="audit-log" role="log" aria-live="polite">
-        <div class="log-empty">尚未开启共享，所有访问记录将在此实时展示。</div>
+        <div class="log-empty" data-i18n-en="Sharing has not started yet. All remote activity will appear here in real time.">尚未开启共享，所有访问记录将在此实时展示。</div>
       </div>
     </section>
   </main>

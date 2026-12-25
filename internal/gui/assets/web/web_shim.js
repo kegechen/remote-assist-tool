@@ -12,6 +12,8 @@
 
   const nativeFetch = window.fetch.bind(window);
   const NativeEventSource = window.EventSource;
+  const i18nT = (zh, en) => (window.RatI18n ? window.RatI18n.t(zh, en) : zh);
+  const i18nTr = (s) => (window.RatI18n ? window.RatI18n.tr(s) : String(s || ''));
 
   let worker = null;
   let seq = 1;
@@ -239,7 +241,7 @@
         el.style.cssText = 'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:9999;max-width:90vw;padding:8px 14px;border-radius:8px;background:rgba(24,28,36,0.95);color:#f5f7fa;border:1px solid rgba(255,95,86,0.5);font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,0.4);pointer-events:none;transition:opacity 0.2s';
         document.body.appendChild(el);
       }
-      el.textContent = String(msg || '');
+      el.textContent = i18nTr(String(msg || ''));
       el.style.opacity = '1';
       clearTimeout(el.__hideTimer);
       el.__hideTimer = setTimeout(() => { el.style.opacity = '0'; }, 4000);
@@ -493,7 +495,7 @@
       }, signal);
       const d = r && r.data;
       if (!d || !d.ok) {
-        return new Response((d && d.error) || '读取远端文件失败', { status: 502 });
+        return new Response(i18nTr((d && d.error) || '读取远端文件失败'), { status: 502 });
       }
       const res = d.result || {};
       const b64 = res.bytes || res.bytes_b64 || res.content || res.data || '';
@@ -502,24 +504,24 @@
         try {
           bin = atob(b64);
         } catch (_) {
-          return new Response('远端文件数据解码失败', { status: 502 });
+          return new Response(i18nTr('远端文件数据解码失败'), { status: 502 });
         }
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         offset += bytes.length;
         if (offset > MAX_DOWNLOAD_BYTES) {
-          return new Response('文件超过纯浏览器下载上限（64 MiB），请使用本地客户端下载', { status: 413 });
+          return new Response(i18nTr('文件超过纯浏览器下载上限（64 MiB），请使用本地客户端下载'), { status: 413 });
         }
         parts.push(bytes);
         if (bytes.length === 0) {
           if (res.eof || (typeof res.total_size === 'number' && offset >= res.total_size)) break;
-          return new Response('远端文件读取意外中断（返回空分块）', { status: 502 });
+          return new Response(i18nTr('远端文件读取意外中断（返回空分块）'), { status: 502 });
         }
       } else {
         if (res.eof || (typeof res.total_size === 'number' ? offset >= res.total_size : offset === 0)) {
           break;
         }
-        return new Response('远端文件读取不完整', { status: 502 });
+        return new Response(i18nTr('远端文件读取不完整'), { status: 502 });
       }
       if (res.eof || (typeof res.total_size === 'number' && offset >= res.total_size)) break;
     }
@@ -694,7 +696,7 @@
       case '/api/upgrade/auto': {
         return jsonResponse({
           ok: false,
-          error: '纯浏览器应急模式暂不支持远端热升级，请使用本地客户端（remote-assist-webui）',
+          error: i18nTr('纯浏览器应急模式暂不支持远端热升级，请使用本地客户端（remote-assist-webui）'),
         }, 501);
       }
       case '/api/logs': {
@@ -705,7 +707,7 @@
         return jsonResponse({ ok: true, logs: logEntries.slice() }, 200);
       }
       default:
-        return jsonResponse({ ok: false, error: '应急 Web 模式不支持接口: ' + pathname }, 404);
+        return jsonResponse({ ok: false, error: i18nTr('应急 Web 模式不支持接口: ' + pathname) }, 404);
     }
   };
 
@@ -760,7 +762,8 @@
         js.src = '/assets/web/web_mobile.js';
         document.body.appendChild(js);
       }
-      document.title = 'Remote Assist Web (WASM 应急入口)';
+      document.title = i18nT('Remote Assist Web (WASM 应急入口)', 'Remote Assist Web (WASM Client)');
+      const hdr = document.querySelector('header');
       const brand = document.querySelector('#brand');
       if (brand && !brand.dataset.wasmTagged) {
         brand.dataset.wasmTagged = '1';
@@ -768,21 +771,46 @@
         tag.textContent = 'Web·WASM';
         tag.style.cssText = 'margin-left:6px;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;background:var(--accent-soft);color:var(--accent-hi);border:1px solid var(--accent-line)';
         brand.appendChild(tag);
-
+      }
+      if (hdr && !document.querySelector('#webShareLink')) {
         const shareLink = document.createElement('a');
+        shareLink.id = 'webShareLink';
+        shareLink.setAttribute('data-i18n-skip', '1');
         shareLink.href = '/share';
-        shareLink.textContent = '发起共享';
-        shareLink.title = '在浏览器中发起屏幕/文件共享并生成协助码';
-        shareLink.style.cssText = 'margin-left:8px;padding:2px 8px;border-radius:5px;font-size:11px;font-weight:550;text-decoration:none;color:var(--muted);border:1px solid var(--line-hi);transition:color .15s,border-color .15s';
-        shareLink.addEventListener('mouseenter', () => {
-          shareLink.style.color = 'var(--text)';
-          shareLink.style.borderColor = 'var(--accent-hi)';
+        shareLink.textContent = i18nT('发起共享', 'Share Screen');
+        shareLink.title = i18nT('在浏览器中发起屏幕/文件共享并生成协助码', 'Share your screen or files from the browser and generate an assist code');
+        if (brand && brand.parentNode === hdr) {
+          brand.insertAdjacentElement('afterend', shareLink);
+        } else {
+          hdr.appendChild(shareLink);
+        }
+      }
+      // 顶部栏注入中英文切换按钮（紧邻主题按钮；样式由 web_mobile.css 统一控制以兼容移动端），并启用 `/` 自动国际化
+      const themeBtn = document.querySelector('#themeBtn');
+      if (hdr && !document.querySelector('#langBtn')) {
+        const langBtn = document.createElement('button');
+        langBtn.type = 'button';
+        langBtn.id = 'langBtn';
+        langBtn.className = 'sm';
+        if (themeBtn && themeBtn.parentNode === hdr) {
+          hdr.insertBefore(langBtn, themeBtn);
+        } else {
+          hdr.appendChild(langBtn);
+        }
+        if (window.RatI18n) {
+          window.RatI18n.bindLangButton(langBtn);
+        }
+      }
+      if (window.RatI18n) {
+        window.RatI18n.onChange(() => {
+          document.title = i18nT('Remote Assist Web (WASM 应急入口)', 'Remote Assist Web (WASM Client)');
+          const sl = document.querySelector('#webShareLink');
+          if (sl) {
+            sl.textContent = i18nT('发起共享', 'Share Screen');
+            sl.title = i18nT('在浏览器中发起屏幕/文件共享并生成协助码', 'Share your screen or files from the browser and generate an assist code');
+          }
         });
-        shareLink.addEventListener('mouseleave', () => {
-          shareLink.style.color = 'var(--muted)';
-          shareLink.style.borderColor = 'var(--line-hi)';
-        });
-        brand.appendChild(shareLink);
+        window.RatI18n.enableAutoDom();
       }
       // 纯浏览器模式拦截「选择本地文件升级」（其底层走 XHR POST /api/upgrade，无法由 fetch shim 接管）
       const upSel = document.querySelector('#upgrade-select');
@@ -791,7 +819,7 @@
           ev.preventDefault();
           ev.stopImmediatePropagation();
           const msg = document.querySelector('#upgrade-msg');
-          if (msg) msg.textContent = '纯浏览器应急模式暂不支持远端热升级，请使用本地客户端（remote-assist-webui）';
+          if (msg) msg.textContent = i18nTr('纯浏览器应急模式暂不支持远端热升级，请使用本地客户端（remote-assist-webui）');
           pushLog('webui', '纯浏览器应急模式不支持远端热升级，请使用本地 WebUI', 'warn');
         }, true);
       }

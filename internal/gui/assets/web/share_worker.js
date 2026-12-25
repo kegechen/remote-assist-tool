@@ -423,6 +423,7 @@ async function handleStart(msg) {
     let ws;
     let wsUrl = '';
     let nodeLabel = '';
+    let nodeCode = '';
     let connectMs = 0;
 
     if (isAuto) {
@@ -439,12 +440,14 @@ async function handleStart(msg) {
         ws = picked.ws;
         wsUrl = picked.url;
         nodeLabel = picked.label;
+        nodeCode = picked.prefix || '';
         connectMs = picked.connectMs;
         emitLog('info', '已自动接入最快节点 ' + nodeLabel + ' (' + wsUrl + ' · ' + connectMs + ' ms)');
       } else {
-        const fallbackCand = candidates[0] || { url: normalizeWSUrl(''), label: '当前站点' };
+        const fallbackCand = candidates[0] || { url: normalizeWSUrl(''), label: '当前站点', prefix: '' };
         wsUrl = fallbackCand.url;
         nodeLabel = fallbackCand.label;
+        nodeCode = fallbackCand.prefix || '';
         emitLog('info', '正在连接中继 ' + wsUrl + ' ...');
         const t0 = Date.now();
         ws = await openWebSocket(wsUrl);
@@ -452,6 +455,19 @@ async function handleStart(msg) {
       }
     } else {
       wsUrl = normalizeWSUrl(rawRelay);
+      const cfg = await loadWebConfig();
+      if (cfg && cfg.nodes && typeof cfg.nodes === 'object') {
+        const labels = (cfg.nodeLabels && typeof cfg.nodeLabels === 'object') ? cfg.nodeLabels : {};
+        for (const prefix of Object.keys(cfg.nodes)) {
+          try {
+            if (normalizeWSUrl(cfg.nodes[prefix]) === wsUrl) {
+              nodeCode = String(prefix).toUpperCase();
+              nodeLabel = labels[prefix] || labels[nodeCode] || ('节点 ' + nodeCode);
+              break;
+            }
+          } catch (_) {}
+        }
+      }
       emitLog('info', '正在连接中继 ' + wsUrl + ' ...');
       const t0 = Date.now();
       ws = await openWebSocket(wsUrl);
@@ -530,6 +546,7 @@ async function handleStart(msg) {
     const parsed = JSON.parse(resultJSON);
     if (parsed.ok && myGen === shareGen) {
       if (parsed.result) {
+        if (nodeCode) parsed.result.node_code = nodeCode;
         if (nodeLabel) parsed.result.node_label = nodeLabel;
         if (connectMs > 0) parsed.result.connect_ms = connectMs;
       }

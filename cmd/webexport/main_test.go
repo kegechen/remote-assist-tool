@@ -45,18 +45,26 @@ func TestWebExportRunAndPreserveConfig(t *testing.T) {
 		t.Fatalf("run() failed: %v", err)
 	}
 
-	// 1. index.html 注入 web_shim.js
+	// 1. index.html 注入 web_i18n.js（必须位于 web_shim.js 之前）与 web_shim.js
 	indexHTML, err := os.ReadFile(filepath.Join(outDir, "index.html"))
 	if err != nil {
 		t.Fatalf("read index.html: %v", err)
 	}
-	if !bytes.Contains(indexHTML, []byte(`<script src="/assets/web/web_shim.js"></script>`)) {
+	i18nIdx := bytes.Index(indexHTML, []byte(`<script src="/assets/web/web_i18n.js"></script>`))
+	shimIdx := bytes.Index(indexHTML, []byte(`<script src="/assets/web/web_shim.js"></script>`))
+	if i18nIdx < 0 {
+		t.Fatalf("index.html missing web_i18n.js injection")
+	}
+	if shimIdx < 0 {
 		t.Fatalf("index.html missing web_shim.js injection")
 	}
+	if i18nIdx >= shimIdx {
+		t.Fatalf("expected web_i18n.js (%d) before web_shim.js (%d)", i18nIdx, shimIdx)
+	}
 
-	// 1b. share/index.html 正确导出，且不会重复暴露在 assets/web/share.html
+	// 1b. share/index.html 正确导出（含 web_i18n.js 与 share_app.js），且不会重复暴露在 assets/web/share.html
 	shareHTML, err := os.ReadFile(filepath.Join(outDir, "share", "index.html"))
-	if err != nil || !bytes.Contains(shareHTML, []byte(`/assets/web/share_app.js`)) {
+	if err != nil || !bytes.Contains(shareHTML, []byte(`/assets/web/web_i18n.js`)) || !bytes.Contains(shareHTML, []byte(`/assets/web/share_app.js`)) {
 		t.Fatalf("share/index.html missing or invalid: err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "assets", "web", "share.html")); err == nil {
@@ -68,6 +76,7 @@ func TestWebExportRunAndPreserveConfig(t *testing.T) {
 		"assets/xterm/xterm.js",
 		"assets/xterm/xterm.css",
 		"assets/pty/pty_term.js",
+		"assets/web/web_i18n.js",
 		"assets/web/web_shim.js",
 		"assets/web/web_worker.js",
 		"assets/web/share_app.js",

@@ -197,7 +197,7 @@ func run(outDir, wasmPath, defaultRelay, directoryURL, nodesRaw string) error {
 }
 
 func injectWebShim(raw []byte) []byte {
-	inject := []byte(`<script src="/assets/web/web_shim.js"></script>` + "\n")
+	inject := []byte(`<script src="/assets/web/web_i18n.js"></script>` + "\n" + `<script src="/assets/web/web_shim.js"></script>` + "\n")
 	marker := []byte("<head>")
 	if idx := bytes.Index(raw, marker); idx >= 0 {
 		pos := idx + len(marker)

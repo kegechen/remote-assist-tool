@@ -69,7 +69,7 @@ var (
 func buildWebIndexHTML() []byte {
 	webIndexOnce.Do(func() {
 		raw := assets.IndexHTML
-		inject := []byte(`<script src="/assets/web/web_shim.js"></script>` + "\n")
+		inject := []byte(`<script src="/assets/web/web_i18n.js"></script>` + "\n" + `<script src="/assets/web/web_shim.js"></script>` + "\n")
 		marker := []byte("<head>")
 		if idx := bytes.Index(raw, marker); idx >= 0 {
 			pos := idx + len(marker)

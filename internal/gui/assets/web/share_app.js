@@ -8,6 +8,11 @@
   'use strict';
 
   const $ = (s) => document.querySelector(s);
+  const i18nT = (zh, en) => (window.RatI18n ? window.RatI18n.t(zh, en) : zh);
+  const i18nTr = (s) => (window.RatI18n ? window.RatI18n.tr(s) : String(s || ''));
+  const i18nNodeLabel = (code, zhLabel, enMap) => (
+    window.RatI18n ? window.RatI18n.translateNodeLabel(code, zhLabel, enMap) : (zhLabel || ('节点 ' + code))
+  );
 
   const DESK_CODEC_JPEG = 1;
   const DESK_CODEC_H264 = 2;
@@ -45,6 +50,15 @@
   let shareStarting = false;
   let activeCode = '';
   let activeRelay = '';
+  let activeNodeLabel = '';
+  let activeNodeCode = '';
+  let activeConnectMs = 0;
+  let connStatusKey = 'idle'; // 'idle' | 'connecting' | 'waiting' | 'connected' | 'error'
+  let peerState = 'none'; // 'none' | 'active' | 'left'
+  let desktopNoticeInfo = null; // { kind: 'relay' | 'rtc', time?: string }
+  let startErrorRaw = null; // { zh, en } 或 string（用于切语言时同步重译已显示的错误）
+  let lastStreamStat = null; // { encLabel, isDirect, labelSuffix, fps, kbps }
+  let cachedRelayCfg = null;
   let mediaStream = null;
   let mediaKind = ''; // 'screen' | 'camera'
   let mediaGen = 0;
@@ -82,7 +96,7 @@
       dead.onmessage = dead.onerror = null;
       try { dead.terminate(); } catch (_) {}
     }
-    const errMsg = String(reason || 'WASM Worker 异常退出');
+    const errMsg = i18nTr(String(reason || i18nT('WASM Worker 异常退出', 'WASM Worker exited unexpectedly')));
     for (const [id, p] of pendingRpc) {
       pendingRpc.delete(id);
       try { p.resolve({ ok: false, error: errMsg }); } catch (_) {}
@@ -139,14 +153,14 @@
         return;
       }
       if (m.type === 'worker-error') {
-        appendLog('error', 'WASM Worker 异常: ' + (m.error || 'unknown'));
-        resetWorkerOnCrash('协议核心异常退出，请重新开启共享');
+        appendLog('error', i18nT('WASM Worker 异常: ', 'WASM Worker error: ') + (m.error || 'unknown'));
+        resetWorkerOnCrash(i18nT('协议核心异常退出，请重新开启共享', 'Protocol core exited unexpectedly. Please start sharing again.'));
       }
     };
     cur.onerror = (ev) => {
       if (worker !== cur) return;
-      appendLog('error', 'Worker 错误: ' + ((ev && ev.message) || 'unknown'));
-      resetWorkerOnCrash('浏览器 Worker 异常，请重新开启共享');
+      appendLog('error', i18nT('Worker 错误: ', 'Worker error: ') + ((ev && ev.message) || 'unknown'));
+      resetWorkerOnCrash(i18nT('浏览器 Worker 异常，请重新开启共享', 'Browser Worker error. Please start sharing again.'));
     };
     return cur;
   }
@@ -195,7 +209,7 @@
     t.textContent = '[' + nowHMS() + ']';
     const msg = document.createElement('span');
     msg.className = 'log-msg';
-    msg.textContent = String(text || '');
+    msg.textContent = i18nTr(String(text || ''));
     row.appendChild(t);
     row.appendChild(msg);
     box.appendChild(row);
@@ -210,17 +224,38 @@
   function showToast(msg) {
     const el = $('#toast');
     if (!el) return;
-    el.textContent = String(msg || '');
+    el.textContent = i18nTr(String(msg || ''));
     el.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
   }
 
-  function setConnStatus(state, text) {
+  function setConnStatus(state, text, key) {
     const el = $('#connStatus');
     const txt = $('#connStatusText');
+    if (key) connStatusKey = key;
     if (el) el.dataset.state = state;
     if (txt) txt.textContent = text;
+  }
+
+  function renderConnStatusByKey() {
+    switch (connStatusKey) {
+      case 'connecting':
+        setConnStatus('waiting', i18nT('正在连接中继…', 'Connecting to relay…'));
+        break;
+      case 'waiting':
+        setConnStatus('waiting', i18nT('等待协助端加入', 'Waiting for helper'));
+        break;
+      case 'connected':
+        setConnStatus('connected', i18nT('协助端已连接', 'Helper connected'));
+        break;
+      case 'error':
+        setConnStatus('error', i18nT('注册失败', 'Registration failed'));
+        break;
+      default:
+        setConnStatus('idle', i18nT('未开启共享', 'Not sharing'));
+        break;
+    }
   }
 
   function formatBytes(n) {
@@ -270,16 +305,10 @@
 
   // ---------------- 中继节点加载 ----------------
 
-  async function initRelaySelector() {
+  function renderRelayOptions(cfg) {
     const sel = $('#relaySelect');
-    const custom = $('#customRelay');
     if (!sel) return;
-
-    let cfg = null;
-    try {
-      const resp = await fetch('/web_config.json', { credentials: 'same-origin', cache: 'no-cache' });
-      if (resp.ok) cfg = await resp.json();
-    } catch (_) {}
+    const prevVal = sel.value;
 
     sel.innerHTML = '';
     const seen = new Set();
@@ -294,9 +323,10 @@
 
     const nodes = (cfg && cfg.nodes && typeof cfg.nodes === 'object') ? cfg.nodes : {};
     const nodeLabels = (cfg && cfg.nodeLabels && typeof cfg.nodeLabels === 'object') ? cfg.nodeLabels : {};
+    const nodeLabelsEn = (cfg && cfg.nodeLabelsEn && typeof cfg.nodeLabelsEn === 'object') ? cfg.nodeLabelsEn : {};
     const nodeKeys = Object.keys(nodes);
     if (nodeKeys.length > 1) {
-      addOpt('自动选优（国内节点优先）', '__auto__');
+      addOpt(i18nT('自动选优（国内节点优先）', 'Auto (Fastest Relay)'), '__auto__');
     }
     const orderedKeys = Array.isArray(cfg && cfg.autoOrder) && cfg.autoOrder.length
       ? cfg.autoOrder.concat(nodeKeys.filter((k) => !cfg.autoOrder.includes(k)))
@@ -305,18 +335,38 @@
       const upper = String(prefix || '').toUpperCase();
       const addr = nodes[prefix] || nodes[upper];
       if (addr) {
-        const tag = nodeLabels[prefix] || nodeLabels[upper] || ('节点 ' + upper);
+        const zhTag = nodeLabels[prefix] || nodeLabels[upper] || '';
+        const tag = i18nNodeLabel(upper, zhTag, nodeLabelsEn);
         addOpt(tag + ' (' + shortHost(addr) + ')', addr);
       }
     }
     if (cfg && cfg.defaultRelay) {
-      addOpt('默认节点 (' + shortHost(cfg.defaultRelay) + ')', cfg.defaultRelay);
+      addOpt(i18nT('默认节点 (', 'Default Relay (') + shortHost(cfg.defaultRelay) + ')', cfg.defaultRelay);
     }
     if (sel.options.length === 0) {
       const sameOriginWS = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
-      addOpt('当前站点 (' + location.host + ')', sameOriginWS);
+      addOpt(i18nT('当前站点 (', 'Current Site (') + location.host + ')', sameOriginWS);
     }
-    addOpt('自定义中继…', '__custom__');
+    addOpt(i18nT('自定义中继…', 'Custom Relay…'), '__custom__');
+
+    if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+    }
+  }
+
+  async function initRelaySelector() {
+    const sel = $('#relaySelect');
+    const custom = $('#customRelay');
+    if (!sel) return;
+
+    let cfg = null;
+    try {
+      const resp = await fetch('/web_config.json', { credentials: 'same-origin', cache: 'no-cache' });
+      if (resp.ok) cfg = await resp.json();
+    } catch (_) {}
+    cachedRelayCfg = cfg;
+
+    renderRelayOptions(cfg);
 
     sel.addEventListener('change', () => {
       custom.hidden = sel.value !== '__custom__';
@@ -350,16 +400,16 @@
     if (shareStarting) {
       btn.disabled = true;
       btn.className = 'btn primary';
-      btn.textContent = '正在生成协助码…';
+      btn.textContent = i18nT('正在生成协助码…', 'Generating Code…');
       return;
     }
     btn.disabled = false;
     if (shareActive) {
       btn.className = 'btn danger';
-      btn.textContent = '停止共享';
+      btn.textContent = i18nT('停止共享', 'Stop Sharing');
     } else {
       btn.className = 'btn primary';
-      btn.textContent = '开启共享';
+      btn.textContent = i18nT('开启共享', 'Start Sharing');
     }
   }
 
@@ -371,38 +421,101 @@
       if (mediaStream && mediaKind === 'screen') {
         btnScreen.disabled = false;
         btnScreen.className = 'btn danger';
-        btnScreen.textContent = '停止屏幕共享';
+        btnScreen.textContent = i18nT('停止屏幕共享', 'Stop Screen Share');
       } else {
         btnScreen.disabled = !canDisplay;
         btnScreen.className = 'btn secondary';
-        btnScreen.textContent = '共享屏幕 / 窗口';
+        btnScreen.textContent = i18nT('共享屏幕 / 窗口', 'Share Screen / Window');
       }
     }
     if (btnCam) {
       if (mediaStream && mediaKind === 'camera') {
         btnCam.className = 'btn danger';
-        btnCam.textContent = '停止摄像头';
+        btnCam.textContent = i18nT('停止摄像头', 'Stop Camera');
       } else {
         btnCam.className = 'btn ghost';
-        btnCam.textContent = '共享摄像头';
+        btnCam.textContent = i18nT('共享摄像头', 'Share Camera');
       }
     }
   }
 
+  function renderCodeMeta() {
+    const el = $('#codeMeta');
+    if (!el || !shareActive) return;
+    const enMap = cachedRelayCfg && cachedRelayCfg.nodeLabelsEn;
+    const localizedNode = activeNodeLabel
+      ? i18nNodeLabel(activeNodeCode, activeNodeLabel, enMap)
+      : '';
+    const relayDesc = (localizedNode ? (localizedNode + ' · ') : '') + shortHost(activeRelay) + (activeConnectMs > 0 ? (' · ' + activeConnectMs + ' ms') : '');
+    el.textContent = i18nT(
+      '中继 ' + relayDesc + ' · 若网络断开可重新点击开启共享',
+      'Relay ' + relayDesc + ' · Click Start Sharing again if disconnected'
+    );
+  }
+
+  function renderDesktopNotice() {
+    if (!desktopNoticeInfo) return;
+    const sub = $('#desktopNoticeSub');
+    if (!sub) return;
+    if (desktopNoticeInfo.kind === 'rtc') {
+      const pathTxt = i18nTr(rtcPathLabel || 'WebRTC直连');
+      sub.textContent = i18nT(
+        '正在经 ' + (rtcPathLabel || 'WebRTC直连') + ' 推送画面，可随时点击右侧按钮立即停止看屏。',
+        'Streaming via ' + pathTxt + '. Click the button on the right anytime to stop viewing immediately.'
+      );
+    } else {
+      const tStr = desktopNoticeInfo.time || nowHMS();
+      sub.textContent = i18nT(
+        '首次触发于 ' + tStr + '，可随时点击右侧按钮立即停止看屏。',
+        'Started at ' + tStr + '. Click the button on the right anytime to stop viewing immediately.'
+      );
+    }
+  }
+
+  function renderStartError() {
+    const errEl = $('#startError');
+    if (!errEl) return;
+    if (!startErrorRaw) {
+      errEl.hidden = true;
+      return;
+    }
+    errEl.textContent = typeof startErrorRaw === 'object'
+      ? i18nT(startErrorRaw.zh, startErrorRaw.en)
+      : i18nTr(startErrorRaw);
+    errEl.hidden = false;
+  }
+
+  function renderStreamStat() {
+    const el = $('#streamStat');
+    if (!el) return;
+    const hasStream = Array.from(activeCalls.values()).some((c) => c.kind === 'desktop_stream');
+    if (!hasStream || !lastStreamStat) {
+      el.textContent = i18nT('待机（无远端拉流）', 'Standby (no remote viewer)');
+      return;
+    }
+    const suffix = lastStreamStat.isDirect
+      ? i18nT(' · WebRTC直连', ' · WebRTC Direct')
+      : (lastStreamStat.labelSuffix || '');
+    el.textContent = i18nT('推流中 · ', 'Streaming · ') + lastStreamStat.encLabel + suffix + ' · ' + lastStreamStat.fps + ' fps · ' + lastStreamStat.kbps + ' kbps';
+  }
+
   async function startShare() {
     if (shareActive || shareStarting) return true;
-    const errEl = $('#startError');
-    errEl.hidden = true;
+    startErrorRaw = null;
+    renderStartError();
     const relay = getSelectedRelay();
     if ($('#relaySelect').value === '__custom__' && !relay) {
-      errEl.textContent = '请填写自定义中继 WSS 地址（例如 wss://relay.example.com:8443/ws）';
-      errEl.hidden = false;
+      startErrorRaw = {
+        zh: '请填写自定义中继 WSS 地址（例如 wss://relay.example.com:8443/ws）',
+        en: 'Please enter a custom relay WSS URL (e.g. wss://relay.example.com:8443/ws)',
+      };
+      renderStartError();
       return false;
     }
 
     shareStarting = true;
     renderShareToggleBtn();
-    setConnStatus('waiting', '正在连接中继…');
+    setConnStatus('waiting', i18nT('正在连接中继…', 'Connecting to relay…'), 'connecting');
 
     const res = await workerRpc('start', {
       relay,
@@ -413,20 +526,21 @@
     shareStarting = false;
 
     if (!res || !res.ok) {
-      const msg = (res && res.error) || '开启共享失败';
-      errEl.textContent = msg;
-      errEl.hidden = false;
+      startErrorRaw = (res && res.error) || { zh: '开启共享失败', en: 'Failed to start sharing' };
+      renderStartError();
+      const msg = $('#startError').textContent;
       renderShareToggleBtn();
-      setConnStatus('error', '注册失败');
-      appendLog('error', '注册失败: ' + msg);
+      setConnStatus('error', i18nT('注册失败', 'Registration failed'), 'error');
+      appendLog('error', i18nT('注册失败: ', 'Registration failed: ') + msg);
       return false;
     }
 
     shareActive = true;
     activeCode = (res.result && res.result.code) || '';
     activeRelay = (res.result && res.result.server) || relay;
-    const nodeLabel = (res.result && res.result.node_label) || '';
-    const connectMs = (res.result && res.result.connect_ms) || 0;
+    activeNodeLabel = (res.result && res.result.node_label) || '';
+    activeNodeCode = (res.result && res.result.node_code) || '';
+    activeConnectMs = (res.result && res.result.connect_ms) || 0;
     syncPolicy();
 
     $('#assistCode').textContent = activeCode;
@@ -434,10 +548,15 @@
     renderShareToggleBtn();
     $('#relaySelect').disabled = true;
     $('#customRelay').disabled = true;
-    const relayDesc = (nodeLabel ? (nodeLabel + ' · ') : '') + shortHost(activeRelay) + (connectMs > 0 ? (' · ' + connectMs + ' ms') : '');
-    $('#codeMeta').textContent = '中继 ' + relayDesc + ' · 若网络断开可重新点击开启共享';
-    setConnStatus('waiting', '等待协助端加入');
-    appendLog('info', '已分配协助码 ' + activeCode + '（' + relayDesc + '），等待协助端连接');
+    renderCodeMeta();
+    const enMap = cachedRelayCfg && cachedRelayCfg.nodeLabelsEn;
+    const localizedNode = activeNodeLabel ? i18nNodeLabel(activeNodeCode, activeNodeLabel, enMap) : '';
+    const relayDesc = (localizedNode ? (localizedNode + ' · ') : '') + shortHost(activeRelay) + (activeConnectMs > 0 ? (' · ' + activeConnectMs + ' ms') : '');
+    setConnStatus('waiting', i18nT('等待协助端加入', 'Waiting for helper'), 'waiting');
+    appendLog('info', i18nT(
+      '已分配协助码 ' + activeCode + '（' + relayDesc + '），等待协助端连接',
+      'Assist code assigned: ' + activeCode + ' (' + relayDesc + '), waiting for helper'
+    ));
     sendStatsEvent({ event: 'page_view', client_host: detectShareHost() });
     return true;
   }
@@ -447,7 +566,7 @@
     cancelAllActiveCalls();
     stopMediaShare(true);
     const wasActive = shareActive;
-    resetShareState(wasActive ? '已手动停止共享' : '');
+    resetShareState(wasActive ? i18nT('已手动停止共享', 'Sharing stopped by user') : '');
     await workerRpc('stop', {});
   }
 
@@ -461,16 +580,21 @@
     shareActive = false;
     shareStarting = false;
     activeCode = '';
+    activeNodeLabel = '';
+    activeNodeCode = '';
+    activeConnectMs = 0;
     rtcPeerGen = 0;
     rtcPeerBaseText = '';
+    peerState = 'none';
+    desktopNoticeInfo = null;
     $('#codePanel').hidden = true;
     renderShareToggleBtn();
     $('#relaySelect').disabled = false;
     $('#customRelay').disabled = false;
     $('#desktopNotice').hidden = true;
     $('#peerStatus').className = 'peer-empty';
-    $('#peerStatus').textContent = '暂无协助端连接';
-    setConnStatus('idle', '未开启共享');
+    $('#peerStatus').textContent = i18nT('暂无协助端连接', 'No helper connected');
+    setConnStatus('idle', i18nT('未开启共享', 'Not sharing'), 'idle');
     if (reason) {
       appendLog('warn', reason);
     }
@@ -478,11 +602,20 @@
 
   function refreshPeerStatusDisplay() {
     const el = $('#peerStatus');
-    if (!el || !rtcPeerBaseText) return;
-    el.className = 'peer-active';
-    el.textContent = rtcDirectActive
-      ? (rtcPeerBaseText + ' · ' + (rtcPathLabel || 'WebRTC直连'))
-      : rtcPeerBaseText;
+    if (!el) return;
+    if (peerState === 'active' && rtcPeerBaseText) {
+      el.className = 'peer-active';
+      const rtcLbl = i18nTr(rtcPathLabel || 'WebRTC直连');
+      el.textContent = rtcDirectActive
+        ? (rtcPeerBaseText + ' · ' + rtcLbl)
+        : rtcPeerBaseText;
+    } else if (peerState === 'left') {
+      el.className = 'peer-empty';
+      el.textContent = i18nT('协助端已离开，协助码仍有效', 'Helper disconnected; assist code is still valid');
+    } else {
+      el.className = 'peer-empty';
+      el.textContent = i18nT('暂无协助端连接', 'No helper connected');
+    }
   }
 
   function handleHostEvent(eventName, raw) {
@@ -492,12 +625,13 @@
     switch (eventName) {
       case 'peer_joined': {
         closeWebRTC(true);
-        const host = data.peer_host || data.peer_version || '远端协助者';
+        const host = data.peer_host || data.peer_version || i18nT('远端协助者', 'Remote Helper');
         rtcPeerGen = Number(data.peer_gen) || 0;
         rtcPeerBaseText = host + (data.peer_version ? ' · ' + data.peer_version : '');
+        peerState = 'active';
         refreshPeerStatusDisplay();
-        setConnStatus('connected', '协助端已连接');
-        appendLog('info', '协助端已接入: ' + host);
+        setConnStatus('connected', i18nT('协助端已连接', 'Helper connected'), 'connected');
+        appendLog('info', i18nT('协助端已接入: ', 'Helper connected: ') + host);
         break;
       }
       case 'peer_left': {
@@ -505,20 +639,25 @@
         cancelAllActiveCalls();
         rtcPeerGen = 0;
         rtcPeerBaseText = '';
+        peerState = 'left';
+        desktopNoticeInfo = null;
         $('#desktopNotice').hidden = true;
-        $('#peerStatus').className = 'peer-empty';
-        $('#peerStatus').textContent = '协助端已离开，协助码仍有效';
+        refreshPeerStatusDisplay();
         if (shareActive) {
-          setConnStatus('waiting', '等待协助端加入');
+          setConnStatus('waiting', i18nT('等待协助端加入', 'Waiting for helper'), 'waiting');
         }
-        appendLog('warn', data.reason || '协助端已断开');
+        appendLog('warn', data.reason || i18nT('协助端已断开', 'Helper disconnected'));
         break;
       }
       case 'desktop_notice': {
         if (!mediaStream || !shareActive) break;
+        desktopNoticeInfo = { kind: 'relay', time: data.time || nowHMS() };
         $('#desktopNotice').hidden = false;
-        $('#desktopNoticeSub').textContent = '首次触发于 ' + (data.time || nowHMS()) + '，可随时点击右侧按钮立即停止看屏。';
-        appendLog('warn', '远端已开始查看共享画面 (' + (data.tool || 'screen') + ')');
+        renderDesktopNotice();
+        appendLog('warn', i18nT(
+          '远端已开始查看共享画面 (' + (data.tool || 'screen') + ')',
+          'Remote helper started viewing shared screen (' + (data.tool || 'screen') + ')'
+        ));
         break;
       }
       case 'audit': {
@@ -531,7 +670,7 @@
       }
       case 'stopped': {
         if (shareActive) {
-          resetShareState(data.reason || '共享连接已断开');
+          resetShareState(data.reason || i18nT('共享连接已断开', 'Share connection closed'));
         }
         break;
       }
@@ -547,8 +686,22 @@
     if (!mediaStream || !video) return;
     const w = video.videoWidth || 0;
     const h = video.videoHeight || 0;
-    const label = mediaKind === 'screen' ? '屏幕共享' : '摄像头';
+    const label = mediaKind === 'screen' ? i18nT('屏幕共享', 'Screen Share') : i18nT('摄像头', 'Camera');
     $('#previewMeta').textContent = label + (w && h ? ' · ' + w + '×' + h : '');
+  }
+
+  function renderScreenPill() {
+    const pill = $('#screenPill');
+    if (!pill) return;
+    if (mediaStream) {
+      pill.className = 'pill on';
+      pill.textContent = mediaKind === 'screen'
+        ? i18nT('屏幕共享中', 'Sharing Screen')
+        : i18nT('摄像头共享中', 'Sharing Camera');
+    } else {
+      pill.className = 'pill off';
+      pill.textContent = i18nT('未开启', 'Off');
+    }
   }
 
   async function startMediaShare(kind) {
@@ -558,7 +711,10 @@
       let stream;
       if (kind === 'screen') {
         if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
-          showToast('当前浏览器不支持屏幕共享（手机浏览器可改用「共享摄像头」）');
+          showToast(i18nT(
+            '当前浏览器不支持屏幕共享（手机浏览器可改用「共享摄像头」）',
+            'Screen sharing is not supported in this browser (use "Share Camera" on mobile)'
+          ));
           return;
         }
         stream = await navigator.mediaDevices.getDisplayMedia({
@@ -567,7 +723,7 @@
         });
       } else {
         if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-          showToast('当前浏览器不支持摄像头采集');
+          showToast(i18nT('当前浏览器不支持摄像头采集', 'Camera capture is not supported in this browser'));
           return;
         }
         stream = await navigator.mediaDevices.getUserMedia({
@@ -596,7 +752,7 @@
         track.addEventListener('ended', () => {
           if (mediaStream !== stream) return;
           stopMediaShare(false);
-          appendLog('warn', '画面共享已在浏览器中停止');
+          appendLog('warn', i18nT('画面共享已在浏览器中停止', 'Media sharing was stopped in the browser'));
         });
       }
 
@@ -604,11 +760,12 @@
 
       $('#previewWrap').hidden = false;
       renderMediaBtns();
-      $('#screenPill').className = 'pill on';
-      $('#screenPill').textContent = kind === 'screen' ? '屏幕共享中' : '摄像头共享中';
+      renderScreenPill();
       syncPolicy();
       sendRtcControl({ type: 'desk_ready' });
-      appendLog('info', '已开启' + (kind === 'screen' ? '屏幕/窗口共享' : '摄像头共享'));
+      appendLog('info', kind === 'screen'
+        ? i18nT('已开启屏幕/窗口共享', 'Started screen/window sharing')
+        : i18nT('已开启摄像头共享', 'Started camera sharing'));
       // 若用户尚未点击开启共享，选完画面后顺手自动注册生成协助码
       if (!shareActive && !shareStarting) {
         await startShare();
@@ -616,10 +773,11 @@
     } catch (err) {
       if (myGen !== mediaGen) return;
       if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
-        appendLog('info', '已取消画面授权');
+        appendLog('info', i18nT('已取消画面授权', 'Media permission canceled'));
       } else {
-        appendLog('error', '开启画面共享失败: ' + ((err && err.message) || String(err)));
-        showToast('开启失败：' + ((err && err.message) || String(err)));
+        const msg = (err && err.message) || String(err);
+        appendLog('error', i18nT('开启画面共享失败: ', 'Failed to start media sharing: ') + msg);
+        showToast(i18nT('开启失败：', 'Failed to start: ') + msg);
       }
     }
   }
@@ -643,17 +801,18 @@
       mediaStream = null;
     }
     mediaKind = '';
+    desktopNoticeInfo = null;
+    lastStreamStat = null;
     const video = $('#previewVideo');
     if (video) video.srcObject = null;
     $('#previewWrap').hidden = true;
     renderMediaBtns();
     $('#desktopNotice').hidden = true;
-    $('#streamStat').textContent = '待机（无远端拉流）';
-    $('#screenPill').className = 'pill off';
-    $('#screenPill').textContent = '未开启';
+    renderStreamStat();
+    renderScreenPill();
     syncPolicy();
     if (!silent) {
-      appendLog('info', '已停止画面共享');
+      appendLog('info', i18nT('已停止画面共享', 'Stopped media sharing'));
     }
   }
 
@@ -920,7 +1079,7 @@
       }
       refreshPeerStatusDisplay();
       if (!silent) {
-        appendLog('warn', 'WebRTC 直连已断开，回退至中继通道');
+        appendLog('warn', i18nT('WebRTC 直连已断开，回退至中继通道', 'WebRTC direct connection dropped; fell back to relay'));
       }
     }
   }
@@ -980,7 +1139,10 @@
         worker.postMessage({ type: 'set-p2p', alive: true, path: 'direct', peerGen: rtcPeerGen });
       }
       refreshPeerStatusDisplay();
-      appendLog('info', '已建立 ' + rtcPathLabel + '（跳过中继服务器，低延迟直连推流已就绪）');
+      appendLog('info', i18nT(
+        '已建立 ' + rtcPathLabel + '（跳过中继服务器，低延迟直连推流已就绪）',
+        'Established ' + i18nTr(rtcPathLabel) + ' (bypassing relay, low-latency direct streaming ready)'
+      ));
     };
     dc.onopen = handleOpen;
     dc.onmessage = (ev) => {
@@ -1018,12 +1180,16 @@
           return;
         }
         rtcActiveSid = sid;
+        desktopNoticeInfo = { kind: 'rtc' };
         $('#desktopNotice').hidden = false;
-        $('#desktopNoticeSub').textContent = '正在经 ' + (rtcPathLabel || 'WebRTC直连') + ' 推送画面，可随时点击右侧按钮立即停止看屏。';
-        appendLog('warn', '远端已开始经 ' + (rtcPathLabel || 'WebRTC直连') + ' 查看共享画面');
+        renderDesktopNotice();
+        appendLog('warn', i18nT(
+          '远端已开始经 ' + (rtcPathLabel || 'WebRTC直连') + ' 查看共享画面',
+          'Remote helper started viewing shared screen via ' + i18nTr(rtcPathLabel || 'WebRTC直连')
+        ));
         runDesktopStreamEngine(RTC_STREAM_CALL_ID, m, {
           isDirect: true,
-          labelSuffix: ' · WebRTC直连',
+          labelSuffix: i18nT(' · WebRTC直连', ' · WebRTC Direct'),
           isCongested: (needKey) => dc.readyState !== 'open' || dc.bufferedAmount > (needKey ? WEBRTC_DC_KEY_MAX_BUFFERED : WEBRTC_DC_MAX_BUFFERED),
           sendFrame: (pkt, isKey) => sendRtcRATFFrame(dc, sid, pkt, isKey),
           onEnded: (reason) => {
@@ -1111,11 +1277,17 @@
       const ansSdp = pc.localDescription.sdp;
       const hostCnt = (ansSdp.match(/\btyp host\b/g) || []).length;
       const srflxCnt = (ansSdp.match(/\btyp srflx\b/g) || []).length;
-      appendLog('info', '已回应 WebRTC 直连信令（候选 host=' + hostCnt + ' / srflx=' + srflxCnt + '），等待直连握手…');
+      appendLog('info', i18nT(
+        '已回应 WebRTC 直连信令（候选 host=' + hostCnt + ' / srflx=' + srflxCnt + '），等待直连握手…',
+        'Answered WebRTC signaling (candidates host=' + hostCnt + ' / srflx=' + srflxCnt + '), awaiting handshake…'
+      ));
       rtcConnectTimer = setTimeout(() => {
         rtcConnectTimer = 0;
         if (myGen === rtcGen && !rtcDirectActive) {
-          appendLog('warn', 'WebRTC 直连握手超时（ice=' + pc.iceConnectionState + ' / conn=' + pc.connectionState + '），继续使用中继通道');
+          appendLog('warn', i18nT(
+            'WebRTC 直连握手超时（ice=' + pc.iceConnectionState + ' / conn=' + pc.connectionState + '），继续使用中继通道',
+            'WebRTC handshake timed out (ice=' + pc.iceConnectionState + ' / conn=' + pc.connectionState + '); continuing over relay'
+          ));
           closeWebRTC(true);
         }
       }, 10000);
@@ -1224,7 +1396,8 @@
         }
       }
       if (!hasOtherDesk) {
-        $('#streamStat').textContent = '待机（无远端拉流）';
+        lastStreamStat = null;
+        renderStreamStat();
       }
       if (resolveRun) resolveRun();
     };
@@ -1235,8 +1408,14 @@
     statTimer = setInterval(() => {
       if (stopped) return;
       const kbps = Math.round((bytesSent * 8) / 1000);
-      const suffix = (transport && transport.labelSuffix) || '';
-      $('#streamStat').textContent = '推流中 · ' + encLabel + suffix + ' · ' + frameSent + ' fps · ' + kbps + ' kbps';
+      lastStreamStat = {
+        encLabel,
+        isDirect: !!(transport && transport.isDirect),
+        labelSuffix: (transport && transport.labelSuffix) || '',
+        fps: frameSent,
+        kbps,
+      };
+      renderStreamStat();
       frameSent = 0;
       bytesSent = 0;
     }, 1000);
@@ -1582,7 +1761,10 @@
     $('#writeToggleWrap').hidden = false;
     updateFilesUI();
     syncPolicy();
-    appendLog('info', '已授权共享目录: ' + handle.name + (allowWrite ? '（读写）' : '（只读，按需懒加载）'));
+    appendLog('info', i18nT(
+      '已授权共享目录: ' + handle.name + (allowWrite ? '（读写）' : '（只读，按需懒加载）'),
+      'Shared folder granted: ' + handle.name + (allowWrite ? ' (read/write)' : ' (read-only, lazy-loaded)')
+    ));
   }
 
   function handlePickedFiles(fileList) {
@@ -1599,7 +1781,10 @@
     }
     updateFilesUI();
     syncPolicy();
-    appendLog('info', '已授权共享 ' + selectedFiles.size + ' 个文件/图片（只读）');
+    appendLog('info', i18nT(
+      '已授权共享 ' + selectedFiles.size + ' 个文件/图片（只读）',
+      'Shared ' + selectedFiles.size + ' file(s)/image(s) (read-only)'
+    ));
     if (!shareActive && !shareStarting) {
       startShare();
     }
@@ -1656,7 +1841,7 @@
         }
       } catch (err) {
         if (err && err.name === 'SecurityError') {
-          showToast('浏览器禁止直接授权该系统目录，请改选子目录');
+          showToast(i18nT('浏览器禁止直接授权该系统目录，请改选子目录', 'The browser blocked access to this system folder. Please pick a subfolder instead.'));
           return;
         }
       }
@@ -1697,7 +1882,7 @@
     }
 
     if (nextMap.size === 0) {
-      showToast('拖入的内容中没有可共享文件');
+      showToast(i18nT('拖入的内容中没有可共享文件', 'No shareable files found in dropped items'));
       return;
     }
     dirHandle = null;
@@ -1708,7 +1893,10 @@
     $('#writeToggleWrap').hidden = true;
     updateFilesUI();
     syncPolicy();
-    appendLog('info', '已通过拖放授权 ' + (rootName ? '文件夹 ' + rootName + '（' + selectedFiles.size + ' 个文件' + (limitState.truncated ? '，已截断上限 500' : '') + '）' : selectedFiles.size + ' 个文件') + '（只读）');
+    appendLog('info', i18nT(
+      '已通过拖放授权 ' + (rootName ? '文件夹 ' + rootName + '（' + selectedFiles.size + ' 个文件' + (limitState.truncated ? '，已截断上限 500' : '') + '）' : selectedFiles.size + ' 个文件') + '（只读）',
+      'Shared via drag & drop: ' + (rootName ? 'folder ' + rootName + ' (' + selectedFiles.size + ' files' + (limitState.truncated ? ', capped at 500' : '') + ')' : selectedFiles.size + ' file(s)') + ' (read-only)'
+    ));
     if (!shareActive && !shareStarting) {
       startShare();
     }
@@ -1722,7 +1910,7 @@
     $('#chkAllowWrite').checked = false;
     updateFilesUI();
     syncPolicy();
-    appendLog('info', '已撤销文件与目录授权');
+    appendLog('info', i18nT('已撤销文件与目录授权', 'Revoked file and folder access'));
   }
 
   function updateFilesUI() {
@@ -1732,17 +1920,19 @@
     $('#filesSummary').hidden = !enabled;
     $('#btnRevokeFiles').hidden = !enabled;
     $('#filesPill').className = enabled ? 'pill on' : 'pill off';
-    $('#filesPill').textContent = enabled ? (allowWrite ? '已授权·可写' : '已授权·只读') : '未授权';
+    $('#filesPill').textContent = enabled
+      ? (allowWrite ? i18nT('已授权·可写', 'Granted · RW') : i18nT('已授权·只读', 'Granted · RO'))
+      : i18nT('未授权', 'Not granted');
     if (hasDir) {
       $('#filesRootName').textContent = '📁 ' + dirHandle.name;
-      $('#filesRootDetail').textContent = allowWrite ? '目录读写权限' : '目录只读权限';
+      $('#filesRootDetail').textContent = allowWrite ? i18nT('目录读写权限', 'Folder read/write access') : i18nT('目录只读权限', 'Folder read-only access');
     } else if (hasFiles) {
       let total = 0;
       for (const f of selectedFiles.values()) total += f.size || 0;
       $('#filesRootName').textContent = virtualRootName
-        ? ('📁 ' + virtualRootName + '（' + selectedFiles.size + ' 个文件）')
-        : ('📄 已选 ' + selectedFiles.size + ' 个文件/图片');
-      $('#filesRootDetail').textContent = '总大小 ' + formatBytes(total) + ' · 只读';
+        ? i18nT('📁 ' + virtualRootName + '（' + selectedFiles.size + ' 个文件）', '📁 ' + virtualRootName + ' (' + selectedFiles.size + ' files)')
+        : i18nT('📄 已选 ' + selectedFiles.size + ' 个文件/图片', '📄 ' + selectedFiles.size + ' file(s)/image(s) selected');
+      $('#filesRootDetail').textContent = i18nT('总大小 ' + formatBytes(total) + ' · 只读', 'Total ' + formatBytes(total) + ' · Read-only');
     }
   }
 
@@ -2276,14 +2466,57 @@
 
   // ---------------- 事件绑定 ----------------
 
+  function applyShareLanguage(isInit) {
+    document.title = i18nT('Remote Assist Web · 发起共享 (Share)', 'Remote Assist Web · Browser Share');
+    if (isInit && window.RatI18n) {
+      window.RatI18n.applyI18nAttrs();
+      window.RatI18n.updateLangButtons();
+    }
+    if (cachedRelayCfg !== null || ($('#relaySelect') && $('#relaySelect').options.length > 0)) {
+      renderRelayOptions(cachedRelayCfg);
+    }
+    renderShareToggleBtn();
+    renderMediaBtns();
+    renderConnStatusByKey();
+    renderCodeMeta();
+    refreshPeerStatusDisplay();
+    renderScreenPill();
+    updatePreviewMeta();
+    updateFilesUI();
+    renderDesktopNotice();
+    renderStartError();
+    renderStreamStat();
+    const note = $('#screenSupportNote');
+    if (note && !note.hidden) {
+      note.textContent = i18nT(
+        '提示：当前浏览器（如移动端浏览器）不支持系统录屏，可使用「共享摄像头」或「选择文件 / 图片」。',
+        'Note: This browser (e.g. mobile) does not support screen capture. Use "Share Camera" or pick files/images instead.'
+      );
+    }
+    const emptyLog = $('#auditLog .log-empty');
+    if (emptyLog) {
+      emptyLog.textContent = emptyLog.dataset.cleared === '1'
+        ? i18nT('日志已清空。', 'Log cleared.')
+        : i18nT('尚未开启共享，所有访问记录将在此实时展示。', 'Sharing has not started yet. All remote activity will appear here in real time.');
+    }
+  }
+
   function init() {
+    if (window.RatI18n) {
+      window.RatI18n.bindLangButton($('#btnLang'));
+      window.RatI18n.onChange(() => applyShareLanguage(false));
+    }
+    applyShareLanguage(true);
     initRelaySelector();
 
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
       const note = $('#screenSupportNote');
       if (note) {
         note.hidden = false;
-        note.textContent = '提示：当前浏览器（如移动端浏览器）不支持系统录屏，可使用「共享摄像头」或「选择文件 / 图片」。';
+        note.textContent = i18nT(
+          '提示：当前浏览器（如移动端浏览器）不支持系统录屏，可使用「共享摄像头」或「选择文件 / 图片」。',
+          'Note: This browser (e.g. mobile) does not support screen capture. Use "Share Camera" or pick files/images instead.'
+        );
       }
       const btn = $('#btnShareScreen');
       if (btn) btn.disabled = true;
@@ -2298,9 +2531,9 @@
       if (!activeCode) return;
       try {
         await navigator.clipboard.writeText(activeCode);
-        showToast('已复制协助码：' + activeCode);
+        showToast(i18nT('已复制协助码：', 'Copied assist code: ') + activeCode);
       } catch (_) {
-        showToast('请手动复制协助码：' + activeCode);
+        showToast(i18nT('请手动复制协助码：', 'Please copy assist code manually: ') + activeCode);
       }
     });
 
@@ -2369,13 +2602,13 @@
           }
           if (perm !== 'granted') {
             ev.target.checked = false;
-            showToast('未获得目录写入权限，保持只读模式');
+            showToast(i18nT('未获得目录写入权限，保持只读模式', 'Write permission denied; staying read-only'));
             return;
           }
         } catch (err) {
           if (dirHandle !== targetHandle) return;
           ev.target.checked = false;
-          showToast('申请写入权限失败：' + err.message);
+          showToast(i18nT('申请写入权限失败：', 'Failed to request write permission: ') + err.message);
           return;
         }
       }
@@ -2383,11 +2616,17 @@
       allowWrite = want;
       updateFilesUI();
       syncPolicy();
-      appendLog(want ? 'warn' : 'info', want ? '已允许远端向授权目录写入文件' : '已切回只读模式');
+      appendLog(want ? 'warn' : 'info', want
+        ? i18nT('已允许远端向授权目录写入文件', 'Write access enabled for shared folder')
+        : i18nT('已切回只读模式', 'Switched back to read-only mode'));
     });
 
     $('#btnClearLog').addEventListener('click', () => {
-      $('#auditLog').innerHTML = '<div class="log-empty">日志已清空。</div>';
+      const empty = document.createElement('div');
+      empty.className = 'log-empty';
+      empty.dataset.cleared = '1';
+      empty.textContent = i18nT('日志已清空。', 'Log cleared.');
+      $('#auditLog').replaceChildren(empty);
     });
 
     window.addEventListener('beforeunload', () => {

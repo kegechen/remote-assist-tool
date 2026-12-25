@@ -12,6 +12,7 @@
   window.__RAT_WEB_MOBILE__ = true;
 
   const $ = (s) => document.querySelector(s);
+  const tr = (zh, en) => (window.RatI18n ? window.RatI18n.t(zh, en) : zh);
   const isTouchDevice = () =>
     (window.matchMedia && (matchMedia('(hover: none)').matches || matchMedia('(pointer: coarse)').matches)) ||
     ('ontouchstart' in window) ||
@@ -44,17 +45,29 @@
     btn.type = 'button';
     btn.id = 'mobOptsBtn';
     btn.className = 'sm';
-    btn.textContent = '选项 ▾';
-    btn.setAttribute('aria-expanded', 'false');
-    btn.addEventListener('click', () => {
-      const open = hdr.classList.toggle('mob-opts-open');
+    btn.setAttribute('data-i18n-skip', '1');
+    const syncOptsBtn = () => {
+      const open = hdr.classList.contains('mob-opts-open');
       btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-      btn.textContent = open ? '选项 ▴' : '选项 ▾';
+      btn.textContent = open ? tr('选项 ▴', 'Options ▴') : tr('选项 ▾', 'Options ▾');
+    };
+    syncOptsBtn();
+    btn.addEventListener('click', () => {
+      hdr.classList.toggle('mob-opts-open');
+      syncOptsBtn();
       syncHeaderHeightVar();
     });
+    if (window.RatI18n) {
+      window.RatI18n.onChange(() => {
+        syncOptsBtn();
+        syncHeaderHeightVar();
+      });
+    }
+    const langBtn = $('#langBtn');
     const themeBtn = $('#themeBtn');
-    if (themeBtn && themeBtn.parentNode === hdr) {
-      hdr.insertBefore(btn, themeBtn);
+    const anchor = (langBtn && langBtn.parentNode === hdr) ? langBtn : themeBtn;
+    if (anchor && anchor.parentNode === hdr) {
+      hdr.insertBefore(btn, anchor);
     } else {
       hdr.appendChild(btn);
     }
@@ -342,7 +355,7 @@
       }
       updateCursorDot();
       const zb = $('#mobDeskZoom');
-      if (zb) zb.textContent = zoomScale > 1.05 ? Math.round(zoomScale * 100) + '% ↺' : '缩放';
+      if (zb) zb.textContent = zoomScale > 1.05 ? Math.round(zoomScale * 100) + '% ↺' : tr('缩放', 'Zoom');
     }
 
     function clientToNorm(clientX, clientY) {
@@ -386,11 +399,11 @@
     const bar = document.createElement('div');
     bar.id = 'mobDeskBar';
     bar.innerHTML =
-      '<button type="button" id="mobDeskMode"></button>' +
+      '<button type="button" id="mobDeskMode" data-i18n-skip="1"></button>' +
       '<button type="button" id="mobDeskRClick">右键</button>' +
-      '<button type="button" id="mobDeskDrag">拖动</button>' +
+      '<button type="button" id="mobDeskDrag" data-i18n-skip="1">拖动</button>' +
       '<button type="button" id="mobDeskKb">键盘</button>' +
-      '<button type="button" id="mobDeskZoom">缩放</button>';
+      '<button type="button" id="mobDeskZoom" data-i18n-skip="1">缩放</button>';
     view.appendChild(bar);
 
     const modeBtn = bar.querySelector('#mobDeskMode');
@@ -400,11 +413,16 @@
     const zoomBtn = bar.querySelector('#mobDeskZoom');
 
     const syncModeBtn = () => {
-      modeBtn.textContent = touchMode === 'direct' ? '直触' : '触控板';
+      modeBtn.textContent = touchMode === 'direct' ? tr('直触', 'Touch') : tr('触控板', 'Trackpad');
       modeBtn.classList.toggle('on', touchMode === 'direct');
       updateCursorDot();
     };
-    syncModeBtn();
+    const syncDeskBarLabels = () => {
+      syncModeBtn();
+      dragBtn.textContent = dragLock ? tr('拖动中', 'Dragging') : tr('拖动', 'Drag');
+      zoomBtn.textContent = zoomScale > 1.05 ? Math.round(zoomScale * 100) + '% ↺' : tr('缩放', 'Zoom');
+    };
+    syncDeskBarLabels();
 
     function closeKbDrawer() {
       kbDrawer.classList.remove('open');
@@ -418,7 +436,7 @@
       const hadDirect = !!(g && g.directDown);
       dragLock = false;
       dragBtn.classList.remove('on');
-      dragBtn.textContent = '拖动';
+      dragBtn.textContent = tr('拖动', 'Drag');
       if (g && g.directDown) g.directDown = false;
       if (hadLock || hadDirect) {
         const pre = flushPendingMove();
@@ -449,7 +467,7 @@
       if (!dragLock && (!ctl || !ctl.checked)) return;
       dragLock = !dragLock;
       dragBtn.classList.toggle('on', dragLock);
-      dragBtn.textContent = dragLock ? '拖动中' : '拖动';
+      dragBtn.textContent = dragLock ? tr('拖动中', 'Dragging') : tr('拖动', 'Drag');
       const pre = flushPendingMove();
       if (dragLock) {
         sendDeskEvents(pre.concat([{ type: 'down', x: curX, y: curY, button: 'left' }]));
@@ -797,6 +815,11 @@
       syncHeaderHeightVar();
       updateCursorDot();
     });
+    if (window.RatI18n) {
+      window.RatI18n.onChange(() => {
+        syncDeskBarLabels();
+      });
+    }
   }
 
   function boot() {
